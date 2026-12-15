@@ -1,0 +1,11 @@
+{
+  "window": 1.5,
+  "ready": 4.0,
+  "cpu_ready": 2.0,
+  "peak_fp": 700,
+  "fp_end": 600,
+  "idle_cpu": 25.0,
+  "quit": 0.5,
+  "bundle": 40,
+  "stripped": 30
+}

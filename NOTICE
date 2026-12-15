@@ -1,0 +1,81 @@
+Rustbird — notices
+==================
+
+License
+-------
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+The full license text is in LICENSE. Every Rust source file in this
+repository carries the Exhibit A notice above. Repository files that do
+not carry the notice individually (documentation, benchmarks and
+scripts) are likewise distributed under MPL-2.0 unless otherwise noted
+in the file.
+
+Trademark
+---------
+Rustbird is an independent project. It is not affiliated with or
+endorsed by Mozilla, and Mozilla has not reviewed or approved it.
+"Thunderbird" and the Thunderbird logo are trademarks of the Mozilla
+Foundation. They are used here only to identify the software Rustbird
+is compatible with and compared against, and to credit the Thunderbird
+sources listed below. No Mozilla or Thunderbird trademark is used in
+Rustbird's own branding.
+
+Attribution — behaviour modelled on Mozilla Thunderbird (mailnews/)
+--------------------------------------------------------------------
+Rustbird is a from-scratch Rust implementation of a desktop mail
+engine (see docs/ARCHITECTURE.md). Where its logic ports the behaviour
+or APIs of Mozilla Thunderbird's mailnews/ subsystems, the source
+subsystem is credited in the Rust file's header, the file remains
+under MPL-2.0, and the mapping is:
+
+  Rustbird file(s)                                  Thunderbird source (mailnews/)
+  ----------------------------------------------    ----------------------------------------
+  crates/rustbird-core/src/lib.rs                   base/ (nsIMsgAccount, nsIMsgFolder,
+                                                    nsIMsgDBHdr); search and addrbook
+                                                    sections: search/ (nsMsgSearchTerm),
+                                                    addrbook/ (nsIAbCard)
+  crates/rustbird-core/src/spam.rs                  spam/ (adaptive junk controls)
+  crates/rustbird-mime/src/lib.rs                   mime/ (libmime); implemented from the
+                                                    RFCs directly, see the file's docs
+  crates/rustbird-store/src/lib.rs                  local/ (MaildirStore), export (mbox)
+  crates/rustbird-store/src/gloda.rs                db/gloda (Gloda global index)
+  crates/rustbird-store/src/condstore.rs            imap/ (CONDSTORE/QRESYNC flag sync)
+  crates/rustbird-proto/src/lib.rs                  imap/ (nsIMAPProtocol),
+                                                    protocols/pop3/, smtp/
+  crates/rustbird-mime build + crates/rustbird-app/src/send.rs
+                                                    compose/ (msgCompose; nsIMsgSend,
+                                                    nsIMsgCompDeliverMode)
+  crates/rustbird-app/src/lib.rs, sync.rs           mailnews service layer
+                                                    (nsIMsgAccountManager, nsIMsgSend,
+                                                    nsIMsgFolder::GetNewMessages)
+  crates/rustbird-app/src/accounts.rs               account wizard (ISPDB + OAuth2Module)
+  crates/rustbird-cli/src/main.rs                   application binary minus Gecko;
+                                                    commands map to mailnews subsystems
+  crates/rustbird-cli/src/tui.rs,
+  crates/rustbird-gui/src/main.rs                   XUL mail tab / jsaccount/
+
+Everything else (rustbird-calendar, rustbird-mcp, the CalDAV and OAuth
+clients in rustbird-proto, the HTML tokenizer in rustbird-mime, the
+remaining GUI modules, and the tests) is original Rust code in this
+repository, implemented from the relevant RFCs; no mailnews/ source is
+claimed for it.
+
+Thunderbird source: https://github.com/thunderbird/thunderbird-desktop
+(Mozilla Public License 2.0 — see LICENSE in that repository).
+
+Third-party dependencies
+------------------------
+Rustbird (MPL-2.0) is distributed as a Larger Work (MPL-2.0 s3.3)
+linked with permissive dependencies. The pinned allowlist of licence
+identifiers is in deny.toml; `cargo deny check licenses` must pass.
+In particular the GUI stack is Apache-2.0 only: gpui, gpui-kit,
+gpui-base and gpui-component declare `Apache-2.0` with no MIT dual
+licence, so Apache-2.0 is explicitly allowed. gpui-kit's bundled
+Lucide icons are ISC (Feather-derived icons MIT; see LICENSE-LUCIDE
+in the gpui-kit-assets crate). GPL-2.0-only and LGPL-2.1-or-later
+appear in the graph only as alternatives in OR expressions satisfied
+by a permissive licence (self_cell: Apache-2.0 OR GPL-2.0-only;
+r-efi: MIT OR Apache-2.0 OR LGPL-2.1-or-later) and are not allowed.

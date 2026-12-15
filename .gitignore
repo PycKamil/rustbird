@@ -1,0 +1,13 @@
+/target
+
+# benchmark scratch (generated mailbox, profiles, helper binary)
+bench/.build/
+
+# benchmark runs: ignore all, except the pair cited in README.md
+bench/results/*
+!bench/results/2026-12-15-1706.md
+!bench/results/2026-12-15-1706.json
+
+# local secrets (OAuth client etc.) — template is .env.example
+.env
+.DS_Store

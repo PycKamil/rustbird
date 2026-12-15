@@ -1,0 +1,12 @@
+[package]
+name = "rustbird-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rustbird use-case layer: sync, send and account provisioning shared by every frontend"
+
+[dependencies]
+rustbird-core = { path = "../rustbird-core" }
+rustbird-store = { path = "../rustbird-store" }
+rustbird-proto = { path = "../rustbird-proto" }
+rustbird-calendar = { path = "../rustbird-calendar" }

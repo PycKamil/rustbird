@@ -1,0 +1,31 @@
+[package]
+name = "rustbird-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "rustbird-gui"
+path = "src/main.rs"
+
+[dependencies]
+rustbird-core = { path = "../rustbird-core" }
+rustbird-mime = { path = "../rustbird-mime" }
+rustbird-store = { path = "../rustbird-store" }
+rustbird-proto = { path = "../rustbird-proto" }
+rustbird-calendar = { path = "../rustbird-calendar" }
+rustbird-mcp = { path = "../rustbird-mcp" }
+rustbird-app = { path = "../rustbird-app" }
+gpui-kit = "1"
+gpui-base = "1.0.0"
+rfd = "0.15"
+serde_json.workspace = true
+serde.workspace = true
+# Remote images, fetched only when the user clicks "Load remote images".
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "gzip"] }
+
+[features]
+# In-process UI driver for screenshots/automation (debug builds only):
+# GPUI_KIT_DRIVER=stdin cargo run -p rustbird-gui --features driver
+driver = ["gpui-kit/driver"]

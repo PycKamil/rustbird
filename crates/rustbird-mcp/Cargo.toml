@@ -1,0 +1,12 @@
+[package]
+name = "rustbird-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP (Model Context Protocol) server exposing Rustbird mail and calendar as read-only tools"
+
+[dependencies]
+rustbird-core = { path = "../rustbird-core" }
+rustbird-store = { path = "../rustbird-store" }
+rustbird-calendar = { path = "../rustbird-calendar" }
+serde_json.workspace = true

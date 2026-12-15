@@ -1,0 +1,21 @@
+[package]
+name = "rustbird-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "rustbird"
+path = "src/main.rs"
+
+[dependencies]
+rustbird-core = { path = "../rustbird-core" }
+rustbird-mime = { path = "../rustbird-mime" }
+rustbird-store = { path = "../rustbird-store" }
+rustbird-proto = { path = "../rustbird-proto" }
+rustbird-calendar = { path = "../rustbird-calendar" }
+rustbird-mcp = { path = "../rustbird-mcp" }
+rustbird-app = { path = "../rustbird-app" }
+crossterm.workspace = true
+serde_json.workspace = true

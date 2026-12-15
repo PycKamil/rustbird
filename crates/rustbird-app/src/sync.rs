@@ -1,0 +1,477 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Behaviour modelled on Mozilla Thunderbird's GetNewMessages sync
+// (mailnews service layer) (MPL-2.0); see NOTICE.
+
+//! Get Messages: IMAP (UIDVALIDITY-aware UID map + CONDSTORE flag
+//! sync), POP3 (UIDL-keyed map) and CalDAV, for every account.
+//!
+//! One implementation for `rustbird sync`, the GUI's "Get Messages"
+//! button and its IDLE-triggered refresh. Each account is synced under
+//! an exclusive lock on `<profile>/sync/<account>.lock`, so a cron'd CLI
+//! sync and the GUI never interleave writes to the same UID map (which
+//! is rewritten whole on save — concurrent writers would lose entries
+//! and re-download messages).
+
+use crate::{AppError, AppResult};
+use rustbird_core::*;
+use rustbird_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
+use rustbird_store::{Store, UidMap};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
+
+/// When CalDAV runs as part of a sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CalendarSync {
+    /// Mail only.
+    #[default]
+    Off,
+    /// Accounts whose IMAP uses OAuth (Google); failures are reported
+    /// as a [`SyncEvent::Calendar`] error and do not abort the sync.
+    OAuthAccounts,
+    /// Every selected account; the first failure aborts the sync.
+    Required,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncOptions {
+    /// Sync mail at all (false = calendar only).
+    pub mail: bool,
+    /// User explicitly asked for IMAP (suppresses the POP3 fallback).
+    pub explicit_imap: bool,
+    /// User explicitly asked for POP3 (skips IMAP, forces POP3).
+    pub explicit_pop3: bool,
+    pub calendar: CalendarSync,
+    /// POP3: DELE each message after it is stored locally.
+    pub delete_from_server: bool,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        SyncOptions {
+            mail: true,
+            explicit_imap: false,
+            explicit_pop3: false,
+            calendar: CalendarSync::Off,
+            delete_from_server: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailProtocol {
+    Imap,
+    Pop3,
+}
+
+impl std::fmt::Display for MailProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MailProtocol::Imap => "IMAP",
+            MailProtocol::Pop3 => "POP3",
+        })
+    }
+}
+
+/// Progress, emitted as each account/protocol finishes. `Display`
+/// renders the human status line both frontends show.
+#[derive(Clone, Debug)]
+pub enum SyncEvent {
+    Mail {
+        account: String,
+        protocol: MailProtocol,
+        new: usize,
+        junk: usize,
+    },
+    Calendar {
+        account: String,
+        result: Result<usize, String>,
+    },
+}
+
+impl std::fmt::Display for SyncEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncEvent::Mail {
+                account,
+                protocol,
+                new,
+                junk,
+            } => {
+                write!(f, "{} sync {}: {} new messages", protocol, account, new)?;
+                if *junk > 0 {
+                    write!(f, " ({} to Junk)", junk)?;
+                }
+                Ok(())
+            }
+            SyncEvent::Calendar {
+                account,
+                result: Ok(n),
+            } => write!(f, "CalDAV {}: {} calendar change(s) applied", account, n),
+            SyncEvent::Calendar {
+                account,
+                result: Err(e),
+            } => write!(f, "CalDAV {}: {}", account, e),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncTotals {
+    pub new: usize,
+    pub junk: usize,
+}
+
+/// Exclusive per-account sync lock; released on drop (or process exit).
+struct AccountLock(#[allow(dead_code)] File);
+
+fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<AccountLock> {
+    let dir = profile_dir.join("sync");
+    std::fs::create_dir_all(&dir)?;
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(format!("{}.lock", account_id)))?;
+    match f.try_lock() {
+        Ok(()) => Ok(AccountLock(f)),
+        Err(TryLockError::WouldBlock) => Err(AppError::Locked(format!(
+            "account {} is already being synced by another Rustbird process",
+            account_id
+        ))),
+        Err(TryLockError::Error(e)) => Err(AppError::Io(e)),
+    }
+}
+
+/// Sync `accounts` (normally `profile.accounts`, or one selected
+/// account). Stops at the first failing account; `on_event` has
+/// already seen everything that succeeded before it.
+pub fn sync_accounts(
+    store: &Store,
+    profile_dir: &Path,
+    accounts: &[Account],
+    opts: &SyncOptions,
+    on_event: &mut dyn FnMut(&SyncEvent),
+) -> AppResult<SyncTotals> {
+    let junk_filter = SpamFilter::load(profile_dir);
+    let whitelist = AddressBook::load(profile_dir);
+    let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
+    let mut totals = SyncTotals::default();
+    for acc in accounts {
+        let _lock = lock_account(profile_dir, &acc.id)?;
+        let mut mail = |protocol: MailProtocol, (new, junked): (usize, usize)| {
+            totals.new += new;
+            totals.junk += junked;
+            on_event(&SyncEvent::Mail {
+                account: acc.id.clone(),
+                protocol,
+                new,
+                junk: junked,
+            });
+        };
+        if opts.mail && !opts.explicit_pop3 {
+            if let Some(cfg) = &acc.imap {
+                let r = sync_imap(store, profile_dir, acc, cfg, junk)
+                    .map_err(|e| context("IMAP", &acc.id, e))?;
+                mail(MailProtocol::Imap, r);
+            }
+        }
+        // POP3 only as fallback when IMAP isn't configured (or POP3 was
+        // asked for explicitly): both deliver the same mailbox, so
+        // syncing both duplicates Inbox. See Account::should_sync_pop3.
+        if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
+            if let Some(cfg) = &acc.pop3 {
+                let r = sync_pop3(store, profile_dir, acc, cfg, junk, opts.delete_from_server)
+                    .map_err(|e| context("POP3", &acc.id, e))?;
+                mail(MailProtocol::Pop3, r);
+            }
+        }
+        let calendar = match opts.calendar {
+            CalendarSync::Off => false,
+            CalendarSync::OAuthAccounts => acc.imap.as_ref().is_some_and(|c| c.oauth.is_some()),
+            CalendarSync::Required => true,
+        };
+        if calendar {
+            let result = rustbird_calendar::sync::sync_account(profile_dir, acc);
+            if opts.calendar == CalendarSync::Required {
+                if let Err(e) = &result {
+                    return Err(AppError::Msg(format!(
+                        "CalDAV sync {} failed: {}",
+                        acc.id, e
+                    )));
+                }
+            }
+            on_event(&SyncEvent::Calendar {
+                account: acc.id.clone(),
+                result,
+            });
+        }
+    }
+    Ok(totals)
+}
+
+fn context(kind: &str, account: &str, e: AppError) -> AppError {
+    match e {
+        AppError::Locked(_) => e,
+        e => AppError::Msg(format!("{} sync {} failed: {}", kind, account, e)),
+    }
+}
+
+fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()> {
+    if cfg.oauth.is_some() || cfg.password().is_some() {
+        return Ok(());
+    }
+    Err(AppError::Msg(format!(
+        "{} password for account {} unavailable: set the env var named by password_env (--password-env)",
+        kind, acct
+    )))
+}
+
+type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;
+
+/// Returns (new messages, of which classified as junk).
+fn sync_imap(
+    store: &Store,
+    profile_dir: &Path,
+    acc: &Account,
+    cfg: &ServerConfig,
+    junk: Junk,
+) -> AppResult<(usize, usize)> {
+    require_password(cfg, "IMAP", &acc.id)?;
+    let mut client = connect_imap(cfg)?;
+    authenticate_imap(&mut client, cfg, profile_dir)?;
+    let caps = client.capabilities().unwrap_or_default();
+    let remote = client.list_folders_detailed()?;
+    let map_path = profile_dir
+        .join("sync")
+        .join(format!("{}-imap.json", acc.id));
+    let mut uidmap = UidMap::load(&map_path);
+    let cond_path = profile_dir
+        .join("sync")
+        .join(format!("{}-condstore.json", acc.id));
+    let mut cond_state = rustbird_store::condstore::CondstoreState::load(&cond_path);
+    let mut total = 0usize;
+    let mut total_junk = 0usize;
+    for (rf, flags) in &remote {
+        if folder_excluded(rf, &acc.sync_exclude_folders) {
+            continue;
+        }
+        if flags.to_ascii_lowercase().contains("\\noselect") {
+            continue;
+        }
+        let local = local_folder_for_remote(rf);
+        if !store.folder_exists(&local) {
+            store.create_folder(&local)?;
+        }
+        let info = match client.select(rf) {
+            Ok(info) => info,
+            Err(e) if e.to_string().contains("NONEXISTENT") => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let prefix = format!("{}#{}#", rf, info.uidvalidity.unwrap_or(0));
+        // Invalidate stale-UIDVALIDITY entries for this folder.
+        let folder_prefix = format!("{}#", rf);
+        uidmap
+            .entries
+            .retain(|k, _| !k.starts_with(&folder_prefix) || k.starts_with(&prefix));
+        let uids = client.search_uids("ALL")?;
+        let _ = rustbird_store::condstore::sync_folder(
+            store,
+            &mut client,
+            rf,
+            &local,
+            &mut uidmap,
+            &mut cond_state,
+            &uids,
+            &caps,
+        );
+        let mut probe = prefix.clone();
+        let mut missing: Vec<u32> = Vec::new();
+        for u in uids {
+            probe.truncate(prefix.len());
+            use std::fmt::Write as _;
+            let _ = write!(probe, "{}", u);
+            if !uidmap.entries.contains_key(&probe) {
+                missing.push(u);
+            }
+        }
+        // Size prefetch (no literals), then byte-bounded batches
+        // (≤8 MiB; oversized messages alone) fetched one literal at a
+        // time straight into Maildir tmp/.
+        let sizes: std::collections::HashMap<u32, u64> = client
+            .fetch_uids(&missing, "(UID FLAGS RFC822.SIZE)")?
+            .iter()
+            .filter_map(|m| m.uid.map(|u| (u, m.size.unwrap_or(0))))
+            .collect();
+        for batch in rustbird_proto::batches_by_bytes(
+            &missing,
+            |u| sizes.get(&u).copied().unwrap_or(0),
+            8 * 1024 * 1024,
+        ) {
+            client.fetch_uids_each(
+                &batch,
+                "(UID FLAGS INTERNALDATE BODY.PEEK[])",
+                |meta, reader| {
+                    let Some(uid) = meta.uid else { return Ok(()) };
+                    let key = store
+                        .add_message_reader(&local, reader, meta.flags)
+                        .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
+                    if let Some((filter, whitelist)) = junk {
+                        if store
+                            .classify_new_message(filter, whitelist, &local, &key)
+                            .unwrap_or(false)
+                        {
+                            total_junk += 1;
+                        }
+                    }
+                    uidmap.entries.insert(format!("{}{}", prefix, uid), key);
+                    total += 1;
+                    Ok(())
+                },
+            )?;
+        }
+        // Persist progress per folder so a later failure cannot force a
+        // re-download of everything already synced.
+        uidmap.save(&map_path)?;
+        let _ = cond_state.save(&cond_path);
+    }
+    uidmap.save(&map_path)?;
+    let _ = client.logout();
+    Ok((total, total_junk))
+}
+
+/// Returns (new messages, of which classified as junk).
+fn sync_pop3(
+    store: &Store,
+    profile_dir: &Path,
+    acc: &Account,
+    cfg: &ServerConfig,
+    junk: Junk,
+    delete_from_server: bool,
+) -> AppResult<(usize, usize)> {
+    require_password(cfg, "POP3", &acc.id)?;
+    if !store.folder_exists(FOLDER_INBOX) {
+        store.create_folder(FOLDER_INBOX)?;
+    }
+    let map_path = profile_dir
+        .join("sync")
+        .join(format!("{}-pop3.json", acc.id));
+    let mut uidmap = UidMap::load(&map_path);
+    let mut client = connect_pop3(cfg)?;
+    authenticate_pop3(&mut client, cfg, profile_dir)?;
+    let uidls = client.uidl()?;
+    let mut total = 0usize;
+    let mut total_junk = 0usize;
+    for (num, uidl) in &uidls {
+        if uidmap.entries.contains_key(uidl) {
+            continue;
+        }
+        let raw = client.retr(*num)?;
+        let key = store.add_message(FOLDER_INBOX, &raw, Flags::default())?;
+        if let Some((filter, whitelist)) = junk {
+            if store
+                .classify_new_message(filter, whitelist, FOLDER_INBOX, &key)
+                .unwrap_or(false)
+            {
+                total_junk += 1;
+            }
+        }
+        uidmap.entries.insert(uidl.clone(), key);
+        total += 1;
+        if delete_from_server {
+            let _ = client.dele(*num);
+        }
+    }
+    uidmap.save(&map_path)?;
+    let _ = client.quit();
+    Ok((total, total_junk))
+}
+
+/// Background IMAP IDLE watcher (INBOX only): blocks in IDLE per
+/// account; on any notification, signals the caller (which runs a
+/// normal sync) and re-IDLEs. Exits when the receiver is dropped or the
+/// profile snapshot has no IMAP accounts. Accounts added after the
+/// watcher starts are picked up when it is restarted.
+pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Sender<()>) {
+    let accounts: Vec<Account> = profile
+        .accounts
+        .iter()
+        .filter(|a| a.imap.is_some())
+        .cloned()
+        .collect();
+    if accounts.is_empty() {
+        return;
+    }
+    'outer: loop {
+        for acc in &accounts {
+            let Some(cfg) = &acc.imap else { continue };
+            let Ok(mut client) = connect_imap(cfg) else {
+                continue;
+            };
+            if authenticate_imap(&mut client, cfg, profile_dir).is_err() {
+                continue;
+            }
+            let caps = client.capabilities().unwrap_or_default();
+            if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
+                continue;
+            }
+            if client.select("INBOX").is_err() {
+                continue;
+            }
+            match client.idle(std::time::Duration::from_secs(25 * 60)) {
+                Ok(lines) if !lines.is_empty() => {
+                    let _ = client.logout();
+                    if tx.send(()).is_err() {
+                        return;
+                    }
+                    continue 'outer;
+                }
+                _ => {
+                    let _ = client.logout();
+                }
+            }
+        }
+        // Nothing notified (timeouts / unreachable / no IDLE support):
+        // back off instead of busy-looping reconnects.
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!("rustbird-app-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = lock_account(&dir, "acct").expect("first lock");
+        match lock_account(&dir, "acct") {
+            Err(AppError::Locked(_)) => {}
+            other => panic!("second lock should be refused, got {:?}", other.map(|_| ())),
+        }
+        // Other accounts are independent.
+        let _other = lock_account(&dir, "other").expect("independent account");
+        drop(first);
+        lock_account(&dir, "acct").expect("re-lock after release");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_lines_match_cli_output() {
+        let e = SyncEvent::Mail {
+            account: "a".into(),
+            protocol: MailProtocol::Imap,
+            new: 3,
+            junk: 1,
+        };
+        assert_eq!(e.to_string(), "IMAP sync a: 3 new messages (1 to Junk)");
+        let e = SyncEvent::Calendar {
+            account: "a".into(),
+            result: Ok(2),
+        };
+        assert_eq!(e.to_string(), "CalDAV a: 2 calendar change(s) applied");
+    }
+}

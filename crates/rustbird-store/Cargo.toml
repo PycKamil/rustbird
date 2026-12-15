@@ -1,0 +1,17 @@
+[package]
+name = "rustbird-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+rustbird-core = { path = "../rustbird-core" }
+rustbird-mime = { path = "../rustbird-mime" }
+rustbird-proto = { path = "../rustbird-proto" }
+serde.workspace = true
+serde_json.workspace = true
+# >=0.41 bundles libsqlite3-sys >=0.39 (SQLite >=3.54): fixes
+# RUSTSEC-2026-0459 / CVE-2026-119375 (WAL page-size memory exposure;
+# gloda.sqlite3 is opened in WAL mode). rusqlite 0.32 bundled 0.30.1.
+rusqlite = { version = "0.41", features = ["bundled"] }
