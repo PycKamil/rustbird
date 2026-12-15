@@ -1808,7 +1808,12 @@ impl RustbirdApp {
         };
         let raw = rustbird_mime::build_message(&msg);
         match action {
-            ComposeAction::Draft => match rustbird_app::send::save_draft(&self.store, &raw) {
+            ComposeAction::Draft => match rustbird_app::send::save_draft(
+                &self.store,
+                &self.profile_dir,
+                Some(&account),
+                &raw,
+            ) {
                 Ok(_) => {
                     self.set_status("Draft saved");
                     self.compose = None;
@@ -1844,6 +1849,7 @@ impl RustbirdApp {
                 }
                 let store = self.store.clone();
                 let profile_dir = self.profile_dir.clone();
+                let reply_source = self.compose.as_ref().and_then(|c| c.reply_source.clone());
                 let (tx, rx) = channel::<String>();
                 thread::spawn(move || {
                     let text = match rustbird_app::send::send_message(
@@ -1853,7 +1859,12 @@ impl RustbirdApp {
                         &msg,
                         &raw,
                     ) {
-                        Ok(sent) => format!("OK: Sent — {}", sent.server_reply),
+                        Ok(sent) => {
+                            if let Some((folder, id)) = &reply_source {
+                                let _ = store.add_flags(folder, id, Flags::ANSWERED);
+                            }
+                            format!("OK: Sent — {}", sent.server_reply)
+                        }
                         Err(e) => format!("ERR: {}", e),
                     };
                     let _ = tx.send(text);

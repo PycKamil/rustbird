@@ -41,6 +41,23 @@ fn run_ok(profile: &PathBuf, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Like `serve_one` but keeps accepting sequential connections
+/// (thread is detached: it never joins, it dies with the process).
+fn serve_many<F>(handler: F) -> (u16, thread::JoinHandle<()>)
+where
+    F: Fn(TcpStream) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = Arc::new(handler);
+    let handle = thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            handler(stream);
+        }
+    });
+    (port, handle)
+}
+
 fn serve_one<F>(handler: F) -> (u16, thread::JoinHandle<()>)
 where
     F: FnOnce(TcpStream) + Send + 'static,
@@ -168,11 +185,9 @@ fn full_cli_journey() {
     assert!(prof.join("Mail/Inbox").is_dir());
 
     let (smtp_port, captured, smtp_server) = smtp_capture_mock();
-    let (imap_port, imap_server) = serve_one(imap_mock);
-    // Second sync must also succeed: serve_one accepts once per listener,
-    // and sync opens one connection each run — so the IMAP mock above
-    // handles run #1; run #2 gets a fresh listener created after run #1
-    // (account's port is fixed, so re-point via account add between runs).
+    // Multi-accept: this journey opens several IMAP connections to
+    // the same listener (draft APPEND, send APPEND, sync run #1).
+    let (imap_port, _imap_server) = serve_many(imap_mock);
 
     run_ok(
         &prof,
@@ -311,7 +326,7 @@ fn full_cli_journey() {
     // IMAP sync (run 1 against the first mock listener).
     let out = run_ok(&prof, &["sync", "--imap"]);
     assert!(out.contains("1 new"), "sync1: {}", out);
-    imap_server.join().unwrap();
+    // (_imap_server detached: serve_many loop never ends)
     let inbox = run_ok(&prof, &["--json", "mail", "list", "--folder", "Inbox"]);
     assert!(inbox.contains("Synced from IMAP"), "{}", inbox);
 

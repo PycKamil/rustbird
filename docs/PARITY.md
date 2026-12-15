@@ -37,13 +37,14 @@ by design or pending.
 
 | Item | Status | Notes |
 |---|---|---|
-| IMAP4rev1 core: LOGIN, CAPABILITY, LIST, SELECT, UID SEARCH/FETCH (literals), STORE, COPY, APPEND, EXPUNGE, LOGOUT | Done | |
+| IMAP4rev1 core: LOGIN, CAPABILITY, LIST, SELECT, UID SEARCH/FETCH (literals), STORE, COPY, MOVE, APPEND, EXPUNGE, UID EXPUNGE, CREATE/DELETE folder, LOGOUT | Done | |
 | POP3: USER/PASS, STAT, LIST, UIDL, RETR, TOP, DELE, CAPA, dot-unstuffing | Done | |
 | SMTP: EHLO extensions, AUTH PLAIN/LOGIN, MAIL/RCPT, dot-stuffed DATA | Done | |
 | Implicit TLS (993/995/465) via native-tls | Done | |
 | OAuth2/XOAUTH2 for Google: loopback + PKCE sign-in, refresh-token rotation | Done | Tokens in `oauth.json` (0600); client secret via env var only; bring your own Google OAuth client |
 | STARTTLS upgrade (IMAP/POP3/SMTP) | Done | Plaintext greeting + capability/EHLO check, then rustls upgrade on the same socket (`connect_imap`/`connect_pop3`/`connect_smtp`); refuses to downgrade when STARTTLS is not advertised; implicit TLS stays on native-tls |
 | IMAP IDLE push, CONDSTORE/QRESYNC | Done | GUI INBOX IDLE watcher triggers a normal sync on notifications; CONDSTORE/QRESYNC sync applies server flag changes and vanished messages without re-downloading bodies (state in `sync/<acct>-condstore.json`); poll-on-demand remains the fallback |
+| Two-way flag + outbound-op sync | Done | Local read/star/answer changes push as `UID STORE` diffs against the last-synced flag baseline; move/delete/junk and folder create/delete are journaled in the store (`outbound-journal.json`) and replayed at sync (UID MOVE, else COPY+\Deleted+EXPUNGE; folder CREATE/DELETE), updating the UID map in place. Sent/Drafts copies are APPENDed to the server (UIDPLUS APPENDUID registered in the UID map). Local folder names resolve to remote ones via the server list + special-folder matching (`[Gmail]/Trash`, `[Gmail]/Spam`, …) |
 | Incremental IMAP sync (UIDVALIDITY-aware UID maps) | Done | Re-running sync downloads only new mail |
 | Incremental POP3 sync (UIDL maps, optional delete-from-server) | Done | |
 | Per-account remote folder exclusions | Done | E.g. `[Gmail]/All Mail`, which would otherwise duplicate every message |

@@ -142,6 +142,16 @@ impl RustbirdApp {
         !self.settings.hidden_calendars.iter().any(|h| h == id)
     }
 
+    /// CalDAV-mirrored calendars (a `<id>.caldav.json` sync-state
+    /// file sits next to the .ics) are read-only mirrors: local
+    /// edits would never reach the server, so the editor refuses.
+    fn cal_is_mirrored(&self, id: &str) -> bool {
+        self.profile_dir
+            .join("Calendars")
+            .join(format!("{}.caldav.json", rustbird_calendar::slugify(id)))
+            .exists()
+    }
+
     fn save_calendar(&mut self, id: &str) {
         if let Some(cal) = self.calendars.iter().find(|c| c.id == id).cloned() {
             if let Err(e) = CalendarStore::new(&self.profile_dir).save(&cal) {
@@ -430,6 +440,16 @@ impl RustbirdApp {
         } else {
             self.selected_calendar.clone()
         };
+        if self.cal_is_mirrored(&target)
+            || f.orig_calendar
+                .as_deref()
+                .is_some_and(|o| o != target && self.cal_is_mirrored(o))
+        {
+            self.cal_form.error =
+                "This calendar is read-only (synced from CalDAV). Create a local calendar to edit events."
+                    .into();
+            return;
+        }
         if let Some(orig) = f.orig_calendar.as_deref().filter(|o| *o != target) {
             let orig = orig.to_string();
             if let Some(cal) = self.calendars.iter_mut().find(|c| c.id == orig) {
@@ -455,6 +475,10 @@ impl RustbirdApp {
     }
 
     fn cal_delete_event(&mut self, cal_id: &str, uid: &str) {
+        if self.cal_is_mirrored(cal_id) {
+            self.set_status("Calendar is read-only (synced from CalDAV); event not deleted.");
+            return;
+        }
         if let Some(cal) = self.calendars.iter_mut().find(|c| c.id == cal_id) {
             cal.events.retain(|e| e.uid != uid);
         }

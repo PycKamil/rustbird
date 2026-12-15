@@ -19,6 +19,7 @@ use crate::{AppError, AppResult};
 use rustbird_core::*;
 use rustbird_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
 use rustbird_store::{Store, UidMap};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
@@ -125,9 +126,9 @@ pub struct SyncTotals {
 }
 
 /// Exclusive per-account sync lock; released on drop (or process exit).
-struct AccountLock(#[allow(dead_code)] File);
+pub(crate) struct AccountLock(#[allow(dead_code)] File);
 
-fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<AccountLock> {
+pub(crate) fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<AccountLock> {
     let dir = profile_dir.join("sync");
     std::fs::create_dir_all(&dir)?;
     let f = OpenOptions::new()
@@ -209,6 +210,30 @@ pub fn sync_accounts(
             });
         }
     }
+    // Drop journaled message ops whose key is now known to no
+    // account and no longer present locally (POP3/local-only
+    // messages, ops superseded before any IMAP sync).
+    if !store.journal_ops().is_empty() {
+        let mut known: HashSet<String> = HashSet::new();
+        if let Ok(folders) = store.list_folders() {
+            for f in &folders {
+                if let Ok(m) = store.flags_by_key(f) {
+                    known.extend(m.into_keys());
+                }
+            }
+        }
+        for acc in accounts {
+            if acc.imap.is_some() {
+                let m = UidMap::load(
+                    &profile_dir
+                        .join("sync")
+                        .join(format!("{}-imap.json", acc.id)),
+                );
+                known.extend(m.entries.into_values());
+            }
+        }
+        rustbird_store::condstore::prune_journal(store, &known);
+    }
     Ok(totals)
 }
 
@@ -243,7 +268,7 @@ fn sync_imap(
     let mut client = connect_imap(cfg)?;
     authenticate_imap(&mut client, cfg, profile_dir)?;
     let caps = client.capabilities().unwrap_or_default();
-    let remote = client.list_folders_detailed()?;
+    let mut remote = client.list_folders_detailed()?;
     let map_path = profile_dir
         .join("sync")
         .join(format!("{}-imap.json", acc.id));
@@ -252,6 +277,32 @@ fn sync_imap(
         .join("sync")
         .join(format!("{}-condstore.json", acc.id));
     let mut cond_state = rustbird_store::condstore::CondstoreState::load(&cond_path);
+    // Replay journaled folder CREATE/DELETE ops first, then refresh
+    // the folder list so this same sync sees the results.
+    {
+        let names: Vec<String> = remote.iter().map(|(n, _)| n.clone()).collect();
+        if rustbird_store::condstore::execute_folder_ops(
+            store,
+            &mut client,
+            &names,
+            &mut uidmap,
+            &mut cond_state,
+        ) > 0
+        {
+            remote = client.list_folders_detailed()?;
+        }
+    }
+    let remote_names: Vec<String> = remote.iter().map(|(n, _)| n.clone()).collect();
+    // Current local folder of every message (filename scan), for
+    // resolving journaled moves to their present location.
+    let mut local_locations: HashMap<String, (String, Flags)> = HashMap::new();
+    for f in store.list_folders().unwrap_or_default() {
+        if let Ok(m) = store.flags_by_key(&f) {
+            for (k, fl) in m {
+                local_locations.insert(k, (f.clone(), fl));
+            }
+        }
+    }
     let mut total = 0usize;
     let mut total_junk = 0usize;
     for (rf, flags) in &remote {
@@ -276,7 +327,40 @@ fn sync_imap(
         uidmap
             .entries
             .retain(|k, _| !k.starts_with(&folder_prefix) || k.starts_with(&prefix));
-        let uids = client.search_uids("ALL")?;
+        let mut uids = client.search_uids("ALL")?;
+        // Replay journaled move/delete ops sourced from this folder
+        // before anything reads the folder's UIDs again (a moved-out
+        // UID would otherwise look "missing" and be re-downloaded).
+        if info.read_write {
+            let executed = rustbird_store::condstore::execute_message_ops(
+                store,
+                &mut client,
+                &caps,
+                &remote_names,
+                rf,
+                &mut uidmap,
+                &mut cond_state,
+                &mut local_locations,
+            );
+            if executed > 0 {
+                uids = client.search_uids("ALL")?;
+            }
+        }
+        // Push local flag changes (e.g. read/star in the GUI) before
+        // pulling server changes, so the pull cannot clobber a
+        // not-yet-uploaded local toggle. Best-effort, like the pull.
+        if info.read_write {
+            let _ = rustbird_store::condstore::push_folder_flags(
+                store,
+                &mut client,
+                rf,
+                &local,
+                &uidmap,
+                &mut cond_state,
+                info.uidvalidity.unwrap_or(0),
+                &uids,
+            );
+        }
         let _ = rustbird_store::condstore::sync_folder(
             store,
             &mut client,
@@ -310,6 +394,8 @@ fn sync_imap(
             |u| sizes.get(&u).copied().unwrap_or(0),
             8 * 1024 * 1024,
         ) {
+            let rf_key = rf.to_string();
+            let uv = info.uidvalidity.unwrap_or(0);
             client.fetch_uids_each(
                 &batch,
                 "(UID FLAGS INTERNALDATE BODY.PEEK[])",
@@ -326,6 +412,9 @@ fn sync_imap(
                             total_junk += 1;
                         }
                     }
+                    // The flags just downloaded are the baseline a
+                    // later local toggle is diffed against.
+                    cond_state.record_flags(&rf_key, uv, uid, meta.flags);
                     uidmap.entries.insert(format!("{}{}", prefix, uid), key);
                     total += 1;
                     Ok(())

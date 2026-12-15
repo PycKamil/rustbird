@@ -648,6 +648,7 @@ fn folder_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 .get(1)
                 .ok_or_else(|| usage_err("folder create needs NAME"))?;
             ctx.store.create_folder(name)?;
+            ctx.store.record_folder_create(name);
             ctx.out(&format!("created folder {}", name));
             Ok(())
         }
@@ -1092,7 +1093,7 @@ fn compose_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
     let raw = rustbird_mime::build_message(&compose);
 
     if args.has("draft") {
-        let key = send::save_draft(&ctx.store, &raw)?;
+        let key = send::save_draft(&ctx.store, &ctx.profile_dir, Some(account), &raw)?;
         ctx.out(&format!("saved draft {} in {}", key, FOLDER_DRAFTS));
         return Ok(());
     }
@@ -1107,6 +1108,9 @@ fn compose_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         ));
     }
     let sent = send::send_message(&ctx.store, &ctx.profile_dir, account, &compose, &raw)?;
+    if let Some(m) = &reply_msg {
+        let _ = ctx.store.add_flags(&m.folder, &m.id, Flags::ANSWERED);
+    }
     ctx.out(&format!(
         "sent (SMTP: {}) stored as {}:{} in {}",
         sent.server_reply, FOLDER_SENT, sent.sent_key, FOLDER_SENT

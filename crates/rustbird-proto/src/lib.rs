@@ -595,12 +595,42 @@ pub struct SelectInfo {
     pub highest_modseq: Option<u64>,
 }
 
+/// How [`ImapClient::uid_store`] applies flags: add only the named
+/// flags, remove only the named flags, or replace the full list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreMode {
+    Add,
+    Remove,
+    Replace,
+}
+
 /// Result of a QRESYNC select: UIDs that vanished since the known
 /// state, plus FETCH entries for messages changed since then.
 #[derive(Clone, Debug, Default)]
 pub struct QResyncDelta {
     pub vanished: Vec<u32>,
     pub changed: Vec<FetchedMessage>,
+}
+
+/// Format UIDs as an IMAP uid-set (`1,3,5` list form).
+fn uid_set_str(uids: &[u32]) -> String {
+    uids.iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Parse a UIDPLUS tagged response code like `[COPYUID 4242 77]` (or
+/// `[APPENDUID 4242 77]`) into (uidvalidity, uid). Ranges in either
+/// position yield the first value.
+fn parse_tagged_uid_pair(text: &str, keyword: &str) -> Option<(u32, u32)> {
+    let start = text.find(keyword)? + keyword.len();
+    let mut nums = text[start..]
+        .split(|c: char| !c.is_ascii_digit() && c != ':')
+        .filter(|t| !t.is_empty());
+    let first = nums.next()?.split(':').next()?.parse::<u32>().ok()?;
+    let second = nums.next()?.split(':').next()?.parse::<u32>().ok()?;
+    Some((first, second))
 }
 
 /// Parse a UID set (`1,3,5:9`) from a VANISHED line. Range expansion
@@ -1036,6 +1066,30 @@ impl ImapClient {
             .collect())
     }
 
+    /// UID STORE for `uids`: set message flags on the server. The
+    /// `.SILENT` variants suppress untagged FETCH replies (callers
+    /// already know the flags they sent). `Add`/`Remove` touch only
+    /// the named flags, preserving any others (e.g. custom keywords);
+    /// `Replace` sets the full flag list.
+    pub fn uid_store(&mut self, uids: &[u32], mode: StoreMode, flags: Flags) -> ProtoResult<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let op = match mode {
+            StoreMode::Add => "+FLAGS.SILENT",
+            StoreMode::Remove => "-FLAGS.SILENT",
+            StoreMode::Replace => "FLAGS.SILENT",
+        };
+        let set = uids
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let flag_list = flags.to_imap().join(" ");
+        self.command(&format!("UID STORE {} {} ({})", set, op, flag_list))?
+            .check()
+    }
+
     /// IDLE for up to `timeout`: waits for untagged notifications
     /// (EXISTS/RECENT/VANISHED/FETCH...), then ends IDLE with DONE and
     /// returns the notification lines received (empty on timeout).
@@ -1276,7 +1330,63 @@ impl ImapClient {
         }
     }
 
-    pub fn append(&mut self, folder: &str, raw: &[u8], flags: Flags) -> ProtoResult<()> {
+    /// UID COPY `uids` to `folder`. Returns the destination
+    /// (UIDVALIDITY, UID) pair from a UIDPLUS `COPYUID` response
+    /// code when the server sends one (single-UID copies report
+    /// the new UID directly).
+    pub fn uid_copy(&mut self, uids: &[u32], folder: &str) -> ProtoResult<Option<(u32, u32)>> {
+        let resp = self.command(&format!(
+            "UID COPY {} {}",
+            uid_set_str(uids),
+            quote_imap(folder)
+        ))?;
+        resp.check()?;
+        Ok(parse_tagged_uid_pair(&resp.tagged_text, "COPYUID"))
+    }
+
+    /// UID MOVE `uids` to `folder` (RFC 6851; requires the MOVE
+    /// capability). Returns the COPYUID pair like [`Self::uid_copy`].
+    pub fn uid_move(&mut self, uids: &[u32], folder: &str) -> ProtoResult<Option<(u32, u32)>> {
+        let resp = self.command(&format!(
+            "UID MOVE {} {}",
+            uid_set_str(uids),
+            quote_imap(folder)
+        ))?;
+        resp.check()?;
+        Ok(parse_tagged_uid_pair(&resp.tagged_text, "COPYUID"))
+    }
+
+    /// UID EXPUNGE `uids` (RFC 4315 UIDPLUS): permanently remove
+    /// only these UIDs, unlike plain EXPUNGE which removes every
+    /// \Deleted message in the selected folder.
+    pub fn uid_expunge(&mut self, uids: &[u32]) -> ProtoResult<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.command(&format!("UID EXPUNGE {}", uid_set_str(uids)))?
+            .check()
+    }
+
+    /// CREATE a mailbox.
+    pub fn create_folder(&mut self, folder: &str) -> ProtoResult<()> {
+        self.command(&format!("CREATE {}", quote_imap(folder)))?
+            .check()
+    }
+
+    /// DELETE a mailbox and all its messages.
+    pub fn delete_folder(&mut self, folder: &str) -> ProtoResult<()> {
+        self.command(&format!("DELETE {}", quote_imap(folder)))?
+            .check()
+    }
+
+    /// APPEND `raw` to `folder`. Returns the (UIDVALIDITY, UID)
+    /// pair from a UIDPLUS `APPENDUID` response code when sent.
+    pub fn append(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: Flags,
+    ) -> ProtoResult<Option<(u32, u32)>> {
         let tag = self.next_tag();
         let fl = flags.to_imap();
         let flag_part = if fl.is_empty() {
@@ -1302,14 +1412,15 @@ impl ImapClient {
             // Server answered tagged immediately (literal not expected).
             let status = cont[tag.len()..].split_whitespace().next().unwrap_or("");
             if status.eq_ignore_ascii_case("OK") {
-                return Ok(());
+                return Ok(parse_tagged_uid_pair(&cont, "APPENDUID"));
             }
             return Err(ProtoError::Protocol(format!("APPEND failed: {}", cont)));
         }
         self.ch.write_all(raw)?;
         self.ch.write_all(b"\r\n")?;
         let resp = self.read_response(&tag)?;
-        resp.check()
+        resp.check()?;
+        Ok(parse_tagged_uid_pair(&resp.tagged_text, "APPENDUID"))
     }
 
     pub fn expunge(&mut self) -> ProtoResult<()> {

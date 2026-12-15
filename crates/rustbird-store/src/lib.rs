@@ -224,6 +224,9 @@ impl Store {
             return Err(StoreError::NotFound(format!("folder {}", name)));
         }
         std::fs::remove_dir_all(dir)?;
+        self.record_op(OutboundOp::FolderDelete {
+            name: name.to_string(),
+        });
         Ok(())
     }
 
@@ -855,6 +858,27 @@ impl Store {
         Ok(())
     }
 
+    /// Flags of every message in `folder`, keyed by message key.
+    /// Filename-only (one directory scan, no header reads), so sync
+    /// can diff local flags against the server without parsing mail.
+    pub fn flags_by_key(
+        &self,
+        folder: &str,
+    ) -> StoreResult<std::collections::HashMap<String, Flags>> {
+        let mut out = std::collections::HashMap::new();
+        for p in self.scan_folder(folder)? {
+            let (key, flags) = match Self::parse_filename_ref(&p) {
+                Some((k, f, _)) => (k.to_string(), f),
+                None => {
+                    let (k, f, _) = Self::parse_filename(&p);
+                    (k, f)
+                }
+            };
+            out.insert(key, flags);
+        }
+        Ok(out)
+    }
+
     pub fn set_flags(&self, folder: &str, id: &str, flags: Flags) -> StoreResult<()> {
         let path = self.path_for_key(folder, id)?;
         let (key, _, _) = Self::parse_filename(&path);
@@ -870,6 +894,8 @@ impl Store {
     }
 
     /// Move to another folder, preserving flags. Returns new key (same key).
+    /// Records an outbound journal entry so the move is replayed on
+    /// the server at the next IMAP sync (see `OutboundOp`).
     pub fn move_message(&self, from: &str, id: &str, to: &str) -> StoreResult<()> {
         let path = self.path_for_key(from, id)?;
         let (key, flags, _) = Self::parse_filename(&path);
@@ -885,6 +911,11 @@ impl Store {
             dest_dir.join("new").join(&key)
         };
         std::fs::rename(&path, &dest)?;
+        self.record_op(OutboundOp::Move {
+            key: key.clone(),
+            from: from.to_string(),
+            to: to.to_string(),
+        });
         Ok(())
     }
 
@@ -948,9 +979,7 @@ impl Store {
     /// Thunderbird delete = move to Trash. Expunge = unlink for good.
     pub fn delete_message(&self, folder: &str, id: &str) -> StoreResult<()> {
         if folder.eq_ignore_ascii_case(FOLDER_TRASH) {
-            let path = self.path_for_key(folder, id)?;
-            std::fs::remove_file(path)?;
-            Ok(())
+            self.expunge_message(folder, id)
         } else {
             if !self.folder_exists(FOLDER_TRASH) {
                 self.create_folder(FOLDER_TRASH)?;
@@ -959,10 +988,36 @@ impl Store {
         }
     }
 
+    /// Unlink a message for good and journal the deletion so the
+    /// server copy is removed at the next IMAP sync.
     pub fn expunge_message(&self, folder: &str, id: &str) -> StoreResult<()> {
+        self.expunge_inner(folder, id, true)
+    }
+
+    /// Unlink without journaling: for server-originated removals
+    /// (CONDSTORE vanished), where the server already agrees.
+    pub(crate) fn expunge_message_local(&self, folder: &str, id: &str) -> StoreResult<()> {
+        self.expunge_inner(folder, id, false)
+    }
+
+    fn expunge_inner(&self, folder: &str, id: &str, record: bool) -> StoreResult<()> {
         let path = self.path_for_key(folder, id)?;
+        let key = Self::parse_filename(&path).0;
         std::fs::remove_file(path)?;
+        if record {
+            self.record_op(OutboundOp::Delete { key });
+        }
         Ok(())
+    }
+
+    /// Set flag bits (additive; unlike `toggle_flags` this never
+    /// clears). Returns the resulting flags.
+    pub fn add_flags(&self, folder: &str, id: &str, mask: Flags) -> StoreResult<Flags> {
+        let path = self.path_for_key(folder, id)?;
+        let (key, mut flags, _) = Self::parse_filename(&path);
+        flags.insert(mask);
+        self.rename_with_flags(folder, &path, &key, flags)?;
+        Ok(flags)
     }
 }
 
@@ -1170,6 +1225,103 @@ impl UidMap {
         }
         write_atomic(path, &serde_json::to_vec(self).unwrap())?;
         Ok(())
+    }
+}
+
+/// One user-initiated outbound operation recorded by the store, to
+/// be replayed against the owning IMAP account at the next sync
+/// (see `condstore::execute_message_ops`). Folder names inside ops
+/// are local display names; sync resolves them to remote names.
+/// Flag changes need no journal entry: the condstore baseline diff
+/// in `push_folder_flags` already captures them.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OutboundOp {
+    Move {
+        key: String,
+        from: String,
+        to: String,
+    },
+    Delete {
+        key: String,
+    },
+    FolderCreate {
+        name: String,
+    },
+    FolderDelete {
+        name: String,
+    },
+}
+
+/// A journaled op with its sequence number (monotonic per journal
+/// file; execution drops entries by seq so ops appended by another
+/// process mid-sync survive the rewrite).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JournalEntry {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub op: OutboundOp,
+}
+
+impl Store {
+    fn journal_path(&self) -> PathBuf {
+        self.root.join("outbound-journal.json")
+    }
+
+    /// Current outbound journal (empty when none recorded yet).
+    pub fn journal_ops(&self) -> Vec<JournalEntry> {
+        match std::fs::read(self.journal_path()) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Replace the journal with `ops` (file removed when empty).
+    pub fn rewrite_journal(&self, ops: &[JournalEntry]) -> StoreResult<()> {
+        let path = self.journal_path();
+        if ops.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        }
+        write_atomic(&path, &serde_json::to_vec_pretty(ops).unwrap())?;
+        Ok(())
+    }
+
+    /// Drop journal entries by seq (reloads first, so entries
+    /// appended concurrently are preserved).
+    pub fn drop_journal_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let ops: Vec<JournalEntry> = self
+            .journal_ops()
+            .into_iter()
+            .filter(|e| !seqs.contains(&e.seq))
+            .collect();
+        let _ = self.rewrite_journal(&ops);
+    }
+
+    fn append_journal(&self, op: OutboundOp) -> StoreResult<u64> {
+        let mut ops = self.journal_ops();
+        let seq = ops.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+        ops.push(JournalEntry { seq, op });
+        self.rewrite_journal(&ops)?;
+        Ok(seq)
+    }
+
+    fn record_op(&self, op: OutboundOp) {
+        // Best-effort: the local mutation already happened; a failed
+        // journal write must not reclassify it as failed.
+        let _ = self.append_journal(op);
+    }
+
+    /// Journal a user-created folder for server-side CREATE.
+    /// (`create_folder` itself stays silent: sync mimics remote
+    /// folders through it and must not echo them back.)
+    pub fn record_folder_create(&self, name: &str) {
+        self.record_op(OutboundOp::FolderCreate {
+            name: name.to_string(),
+        });
     }
 }
 

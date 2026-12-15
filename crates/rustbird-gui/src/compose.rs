@@ -94,6 +94,9 @@ pub struct ComposeState {
     pub attachments: Vec<ComposeAttachment>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    /// (folder, key) of the message being replied to, set on
+    /// successful send so it gains \Answered.
+    pub reply_source: Option<(String, String)>,
     pub error: String,
 }
 
@@ -111,6 +114,7 @@ impl ComposeState {
             error: String::new(),
             in_reply_to: None,
             references: Vec::new(),
+            reply_source: None,
         }
     }
 
@@ -201,6 +205,7 @@ pub fn reply_state(account_id: String, msg: &Message, reply_all: bool) -> Compos
     let (in_reply_to, references) = reply_threading(msg);
     s.in_reply_to = in_reply_to;
     s.references = references;
+    s.reply_source = Some((msg.folder.clone(), msg.id.clone()));
     s
 }
 

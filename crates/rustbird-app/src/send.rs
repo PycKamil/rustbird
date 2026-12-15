@@ -11,8 +11,8 @@
 
 use crate::{AppError, AppResult};
 use rustbird_core::*;
-use rustbird_proto::{authenticate_smtp, connect_smtp};
-use rustbird_store::Store;
+use rustbird_proto::{authenticate_imap, authenticate_smtp, connect_imap, connect_smtp};
+use rustbird_store::{Store, UidMap};
 use std::path::Path;
 
 /// Result of a successful SMTP send.
@@ -60,15 +60,99 @@ pub fn send_message(
     let server_reply = client.data(raw)?.trim().to_string();
     let _ = client.quit();
     let sent_key = file_in(store, FOLDER_SENT, raw, Flags::SEEN)?;
+    append_to_imap(
+        profile_dir,
+        account,
+        FOLDER_SENT,
+        &sent_key,
+        raw,
+        Flags::SEEN,
+    );
     Ok(Sent {
         server_reply,
         sent_key,
     })
 }
 
-/// Save as a draft; returns the Maildir key.
-pub fn save_draft(store: &Store, raw: &[u8]) -> AppResult<String> {
-    file_in(store, FOLDER_DRAFTS, raw, Flags::DRAFT | Flags::SEEN)
+/// Save as a draft; returns the Maildir key. When an IMAP account
+/// is given, the draft is also APPENDed to the server Drafts
+/// folder (best-effort, see `append_to_imap`).
+pub fn save_draft(
+    store: &Store,
+    profile_dir: &Path,
+    account: Option<&Account>,
+    raw: &[u8],
+) -> AppResult<String> {
+    let key = file_in(store, FOLDER_DRAFTS, raw, Flags::DRAFT | Flags::SEEN)?;
+    if let Some(acc) = account {
+        append_to_imap(
+            profile_dir,
+            acc,
+            FOLDER_DRAFTS,
+            &key,
+            raw,
+            Flags::SEEN | Flags::DRAFT,
+        );
+    }
+    Ok(key)
+}
+
+/// APPEND the just-filed local Sent/Drafts copy to the server so
+/// other clients see it. Best-effort by design: SMTP delivery (for
+/// Sent) has already happened, so any IMAP failure — including the
+/// per-account sync lock being held by a running sync, whose UID
+/// map rewrite we must not race — leaves the local copy only
+/// (a later sync may then download a second server copy if the
+/// APPEND actually landed). On success the new UID is registered
+/// in the account UID map + flag baseline under the sync lock.
+fn append_to_imap(
+    profile_dir: &Path,
+    account: &Account,
+    local_folder: &str,
+    key: &str,
+    raw: &[u8],
+    flags: Flags,
+) {
+    let Some(cfg) = &account.imap else { return };
+    let Ok(_lock) = crate::sync::lock_account(profile_dir, &account.id) else {
+        return;
+    };
+    let Ok(mut client) = connect_imap(cfg) else {
+        return;
+    };
+    if authenticate_imap(&mut client, cfg, profile_dir).is_err() {
+        return;
+    }
+    let remote_list: Vec<String> = client
+        .list_folders_detailed()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let Some(remote) = rustbird_store::condstore::resolve_remote_folder(
+        local_folder,
+        &remote_list,
+        Some(&mut client),
+    ) else {
+        return;
+    };
+    let pair = client.append(&remote, raw, flags).unwrap_or(None);
+    let _ = client.logout();
+    let Some((uv, uid)) = pair else { return };
+    let map_path = profile_dir
+        .join("sync")
+        .join(format!("{}-imap.json", account.id));
+    let mut uidmap = UidMap::load(&map_path);
+    uidmap
+        .entries
+        .insert(format!("{}#{}#{}", remote, uv, uid), key.to_string());
+    let _ = uidmap.save(&map_path);
+    let cond_path = profile_dir
+        .join("sync")
+        .join(format!("{}-condstore.json", account.id));
+    let mut state = rustbird_store::condstore::CondstoreState::load(&cond_path);
+    state.record_flags(&remote, uv, uid, flags);
+    let _ = state.save(&cond_path);
 }
 
 /// Queue in the Outbox for Send Later; returns the Maildir key.

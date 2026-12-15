@@ -88,7 +88,7 @@ fn imap_mock(stream: TcpStream, captured: Arc<Mutex<Vec<u8>>>) {
             *captured.lock().unwrap() = buf;
             let mut crlf = [0u8; 2];
             r.read_exact(&mut crlf).unwrap();
-            w.write_all(format!("{} OK APPEND completed\r\n", tag).as_bytes())
+            w.write_all(format!("{} OK [APPENDUID 4242 77] APPEND completed\r\n", tag).as_bytes())
                 .unwrap();
         } else if upper.starts_with("EXPUNGE") {
             w.write_all(format!("{} OK EXPUNGE completed\r\n", tag).as_bytes())
@@ -141,7 +141,10 @@ fn imap_round_trip() {
     assert_eq!(fetched[0].raw.as_deref(), Some(IMAP_MSG));
     assert_eq!(fetched[1].raw.as_deref(), Some(b"hello".as_slice()));
     let raw = b"From: me@example.com\r\nSubject: appended\r\n\r\nhello\r\n";
-    c.append("Sent", raw, Flags::SEEN).unwrap();
+    assert_eq!(
+        c.append("Sent", raw, Flags::SEEN).unwrap(),
+        Some((4242, 77))
+    );
     assert_eq!(captured.lock().unwrap().as_slice(), raw);
     c.expunge().unwrap();
     c.logout().unwrap();
@@ -671,6 +674,141 @@ fn imap_idle_receives_notifications() {
     assert!(lines.iter().any(|l| l.contains("1 RECENT")), "{lines:?}");
     c.logout().unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn imap_uid_store_modes() {
+    let lines_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_lines = lines_seen.clone();
+    let (port, server) = spawn(move |stream| {
+        let (mut w, mut r) = serve(stream);
+        w.write_all(b"* OK ready\r\n").unwrap();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let line = line.trim_end().to_string();
+            let tag = line.split_whitespace().next().unwrap_or("a1").to_string();
+            if line.contains(" STORE ") || line.contains(" LOGOUT") {
+                srv_lines.lock().unwrap().push(line.clone());
+            }
+            if line.contains("LOGOUT") {
+                w.write_all(format!("{tag} OK\r\n").as_bytes()).unwrap();
+                break;
+            }
+            w.write_all(format!("{tag} OK STORE done\r\n").as_bytes())
+                .unwrap();
+            w.flush().unwrap();
+        }
+    });
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut c = ImapClient::new(Box::new(stream)).unwrap();
+    c.login("alice", "secret").unwrap();
+    c.uid_store(
+        &[101, 102],
+        rustbird_proto::StoreMode::Add,
+        Flags::SEEN | Flags::FLAGGED,
+    )
+    .unwrap();
+    c.uid_store(&[101], rustbird_proto::StoreMode::Remove, Flags::SEEN)
+        .unwrap();
+    c.uid_store(&[103], rustbird_proto::StoreMode::Replace, Flags::default())
+        .unwrap();
+    // Empty UID set is a no-op: no command is sent.
+    c.uid_store(&[], rustbird_proto::StoreMode::Add, Flags::SEEN)
+        .unwrap();
+    c.logout().unwrap();
+    server.join().unwrap();
+    let lines = lines_seen.lock().unwrap();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(
+        lines[0].contains("UID STORE 101,102 +FLAGS.SILENT (\\Seen \\Flagged)"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("UID STORE 101 -FLAGS.SILENT (\\Seen)"),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("UID STORE 103 FLAGS.SILENT ()"),
+        "{}",
+        lines[2]
+    );
+}
+
+#[test]
+fn imap_copy_move_expunge_and_folder_ops() {
+    let lines_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_lines = lines_seen.clone();
+    let (port, server) = spawn(move |stream| {
+        let (mut w, mut r) = serve(stream);
+        w.write_all(b"* OK ready\r\n").unwrap();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let line = line.trim_end().to_string();
+            let tag = line.split_whitespace().next().unwrap_or("a1").to_string();
+            srv_lines.lock().unwrap().push(line.clone());
+            if line.contains("LOGOUT") {
+                w.write_all(format!("{tag} OK\r\n").as_bytes()).unwrap();
+                break;
+            } else if line.contains("UID COPY") {
+                w.write_all(format!("{tag} OK [COPYUID 555 9] COPY done\r\n").as_bytes())
+                    .unwrap();
+            } else if line.contains("UID MOVE") {
+                w.write_all(format!("{tag} OK [COPYUID 555 10] MOVE done\r\n").as_bytes())
+                    .unwrap();
+            } else {
+                w.write_all(format!("{tag} OK done\r\n").as_bytes())
+                    .unwrap();
+            }
+            w.flush().unwrap();
+        }
+    });
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut c = ImapClient::new(Box::new(stream)).unwrap();
+    c.login("alice", "secret").unwrap();
+    assert_eq!(c.uid_copy(&[101], "Archive").unwrap(), Some((555, 9)));
+    assert_eq!(
+        c.uid_move(&[102], "[Gmail]/Trash").unwrap(),
+        Some((555, 10))
+    );
+    c.uid_expunge(&[101]).unwrap();
+    c.uid_expunge(&[]).unwrap();
+    c.create_folder("Archive").unwrap();
+    c.delete_folder("Old").unwrap();
+    c.logout().unwrap();
+    server.join().unwrap();
+    let lines = lines_seen.lock().unwrap();
+    assert!(
+        lines.iter().any(|l| l.contains("UID COPY 101 \"Archive\"")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("UID MOVE 102 \"[Gmail]/Trash\"")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("UID EXPUNGE 101")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("CREATE \"Archive\"")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("DELETE \"Old\"")),
+        "{lines:?}"
+    );
+    // Empty UID EXPUNGE sends nothing.
+    assert_eq!(lines.iter().filter(|l| l.contains("EXPUNGE")).count(), 1);
 }
 
 #[test]
