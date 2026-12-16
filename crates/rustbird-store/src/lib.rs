@@ -498,7 +498,9 @@ impl Store {
             }
         }
         if let Some(ct) = get("Content-Type") {
-            if ct.contains("name=") && !ct.contains("text/") {
+            // `text/calendar` is an attachment even without a disposition
+            // (iTIP invitations), matching `parse_part`.
+            if ct.contains("text/calendar") || (ct.contains("name=") && !ct.contains("text/")) {
                 return true;
             }
         }

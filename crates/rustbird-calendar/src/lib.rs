@@ -19,6 +19,7 @@
 use rustbird_core::{civil_from_days, days_from_civil, weekday_from_days};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+pub mod imip;
 pub mod sync;
 pub mod tz;
 
@@ -473,7 +474,7 @@ fn parse_dt_value(v: &str) -> Option<(i64, bool)> {
 /// `Z` suffix = UTC as-is; `TZID` param = that zone's wall clock;
 /// floating = system local zone. Unknown zones fall back to the
 /// naive value (previous behavior).
-fn dt_to_epoch(
+pub(crate) fn dt_to_epoch(
     value: &str,
     params: &HashMap<String, String>,
 ) -> Option<(i64, bool, Option<String>)> {
@@ -574,7 +575,7 @@ struct ParsedCalendar {
     pub events: Vec<CalendarEvent>,
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
@@ -591,7 +592,7 @@ fn unescape(s: &str) -> String {
     out
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -606,7 +607,7 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unfold(text: &str) -> Vec<String> {
+pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -621,8 +622,21 @@ fn unfold(text: &str) -> Vec<String> {
 }
 
 /// Split `NAME;PARAM=VAL;OTHER=x:value` into (name, params, value).
-fn split_prop(line: &str) -> Option<(String, HashMap<String, String>, String)> {
-    let (head, value) = line.split_once(':')?;
+pub(crate) fn split_prop(line: &str) -> Option<(String, HashMap<String, String>, String)> {
+    // First colon OUTSIDE a quoted parameter value: `CN="Bob: Smith"` must
+    // not end the head.
+    let mut in_quotes = false;
+    let colon = line
+        .char_indices()
+        .find(|(_, c)| {
+            if *c == '"' {
+                in_quotes = !in_quotes;
+            }
+            !in_quotes && *c == ':'
+        })
+        .map(|(i, _)| i)?;
+    let (head, value) = line.split_at(colon);
+    let value = &value[1..];
     let mut parts = head.split(';');
     let name = parts.next()?.trim().to_ascii_uppercase();
     let mut params = HashMap::new();
@@ -715,7 +729,7 @@ fn parse_ics(text: &str) -> Result<ParsedCalendar, String> {
 }
 
 // ------------------------------------------------------------------- build
-fn fold_line(line: &str) -> Vec<String> {
+pub(crate) fn fold_line(line: &str) -> Vec<String> {
     // RFC 5545: content lines SHOULD NOT exceed 75 octets.
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -931,6 +945,21 @@ impl CalendarStore {
         }
         self.save(&cals[idx])?;
         Ok(n)
+    }
+
+    /// Remove the event with this UID from the first calendar holding it
+    /// (iMIP cancel). Returns whether an event was removed.
+    pub fn remove_event(&self, uid: &str) -> bool {
+        let mut cals = self.list();
+        for c in cals.iter_mut() {
+            let before = c.events.len();
+            c.events.retain(|e| e.uid != uid);
+            if c.events.len() != before {
+                let _ = self.save(c);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn export(&self, id: &str) -> Result<String, String> {
@@ -1169,6 +1198,19 @@ mod tests {
         assert!(exported.contains("SUMMARY:A"));
         store.delete(&cal.id);
         assert!(store.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_event_by_uid() {
+        let dir = std::env::temp_dir().join(format!("rustbird-cal-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CalendarStore::new(&dir);
+        let cal = store.ensure_default();
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:rm-1\nDTSTART:20260105T090000Z\nSUMMARY:Gone\nEND:VEVENT\nEND:VCALENDAR\n";
+        store.import_into(&cal.id, ics).unwrap();
+        assert!(store.remove_event("rm-1"));
+        assert!(!store.remove_event("rm-1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

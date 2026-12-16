@@ -884,8 +884,11 @@ fn parse_part(raw: &[u8], out: &mut ParseOut, depth: usize, mode: AttachmentMode
         .get("filename")
         .cloned()
         .or_else(|| params.get("name").cloned());
-    let is_attachment =
-        disp_kind.starts_with("attachment") || (filename.is_some() && !ctype.starts_with("text/"));
+    // `text/calendar` is an attachment even without a disposition: that
+    // is how iTIP meeting invitations arrive (Thunderbird: invite.ics).
+    let is_attachment = disp_kind.starts_with("attachment")
+        || (filename.is_some() && !ctype.starts_with("text/"))
+        || ctype == "text/calendar";
     // Skip materializing attachment bytes the caller did not ask for;
     // the decoded length is still computed exactly (see `decoded_len`).
     let ordinal = out.attachments.len();
@@ -1113,7 +1116,7 @@ pub fn parts_have_attachment<R: std::io::Read>(body: R, boundary: &str) -> bool 
             }
         } else if is_ctype {
             let v = String::from_utf8_lossy(t).to_ascii_lowercase();
-            if v.contains("name=") && !v.contains("text/") {
+            if (v.contains("name=") && !v.contains("text/")) || v.contains("text/calendar") {
                 return true;
             }
         }
@@ -1494,6 +1497,16 @@ mod tests {
         assert_eq!(m.attachments.len(), 1);
         assert_eq!(m.attachments[0].filename.as_deref(), Some("note.txt"));
         assert_eq!(m.attachments[0].data, b"payload");
+    }
+
+    #[test]
+    fn text_calendar_is_an_attachment() {
+        let raw = b"Subject: Invite\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nLunch.\r\n--B\r\nContent-Type: text/calendar; method=request; name=invite.ics\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n--B--\r\n";
+        let m = parse_message_mode(raw, AttachmentMode::Lazy);
+        assert_eq!(m.text_body.trim(), "Lunch.");
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].filename.as_deref(), Some("invite.ics"));
+        assert_eq!(m.attachments[0].content_type, "text/calendar");
     }
 
     #[test]

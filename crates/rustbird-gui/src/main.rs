@@ -40,8 +40,8 @@ use gpui_kit::component::{
     theme::{Theme, ThemeMode},
     ActiveTheme, Disableable, Icon, Sizable, TitleBar,
 };
-use rustbird_app::sync::{CalendarSync, SyncOptions};
-use rustbird_calendar::{CalendarEvent, CalendarStore, StoredCalendar};
+use rustbird_app::sync::{CalendarSync, SyncEvent, SyncOptions};
+use rustbird_calendar::{imip, CalendarEvent, CalendarStore, StoredCalendar};
 use rustbird_core::*;
 use rustbird_store::Store;
 use std::collections::HashMap;
@@ -140,6 +140,29 @@ fn folder_icon(name: &str) -> KitIcon {
         KitIcon::Clock
     } else {
         KitIcon::Folder
+    }
+}
+/// "Tue 16 Dec 09:30–10:30" for the invitation bar.
+fn invite_when(start: i64, end: i64, all_day: bool) -> String {
+    let day = |ts: i64| {
+        let f = rustbird_mime::format_date(ts);
+        let t: Vec<&str> = f.split(' ').collect();
+        (
+            format!("{} {} {}", t[0].trim_end_matches(','), t[1], t[2]),
+            t.get(4)
+                .map(|s| s.get(..5).unwrap_or(s).to_string())
+                .unwrap_or_default(),
+        )
+    };
+    let (sd, st) = day(start);
+    if all_day {
+        return sd;
+    }
+    let (ed, et) = day(end);
+    if sd == ed {
+        format!("{} {}–{}", sd, st, et)
+    } else {
+        format!("{} {} – {} {}", sd, st, ed, et)
     }
 }
 fn fmt_size(n: u64) -> String {
@@ -682,6 +705,11 @@ struct GuiSettings {
     confirm_delete: bool,
     /// Sync all accounts once when the app starts.
     auto_sync_on_startup: bool,
+    /// Background sync: check every account for new messages every
+    /// N minutes (Thunderbird's per-account biff interval, applied to
+    /// all accounts); 0 = off. New mail raises a desktop notification.
+    #[serde(default)]
+    sync_interval_minutes: u32,
     /// Expand the HTML-source block in the reading pane by default.
     show_html_default: bool,
     /// Reading pane body view: false = render the HTML part when present
@@ -729,6 +757,7 @@ impl Default for GuiSettings {
             mark_read_on_open: true,
             confirm_delete: true,
             auto_sync_on_startup: false,
+            sync_interval_minutes: 0,
             show_html_default: false,
             body_as_plain_text: false,
             junk_filter_enabled: true,
@@ -765,6 +794,17 @@ impl GuiSettings {
         }
     }
 }
+
+/// Result of a background job (sync / send / sign-in) delivered over
+/// the `pending` channel. `new_mail` carries per-account new-message
+/// counts from a sync; `notify` asks for a desktop notification when
+/// they are non-zero (background syncs only — a manual Get Messages
+/// stays quiet, like Thunderbird's biff).
+struct PendingResult {
+    text: String,
+    new_mail: Vec<(String, usize)>,
+    notify: bool,
+}
 /// Cached reading-pane rendering for one message: the body as display
 /// HTML for the rich text view (sanitized HTML, or plain text converted),
 /// the subject wrapped at one pane width, and the HTML source capped at
@@ -779,6 +819,10 @@ struct ReadingCache {
     subject: SharedString,
     html: Option<SharedString>,
     html_truncated: bool,
+    /// First `text/calendar` attachment parsed as an iTIP invitation.
+    invitation: Option<imip::Invitation>,
+    /// Local response recorded for it, if any.
+    invite_partstat: Option<String>,
 }
 
 const HTML_SOURCE_CAP: usize = 64 * 1024;
@@ -909,8 +953,11 @@ struct RustbirdApp {
     contact_name: String,
     contact_email: String,
     contact_phone: String,
-    pending: Option<Receiver<String>>,
+    pending: Option<Receiver<PendingResult>>,
     pending_label: String,
+    /// Generation of the background-sync timer loop; each restart
+    /// bumps it and the previous loop exits on its next tick.
+    sync_timer_gen: u64,
     /// Wrapped reading-pane paragraphs for the open message, rebuilt
     /// only when the message or pane width changes (not per frame).
     reading_cache: Option<ReadingCache>,
@@ -1031,6 +1078,7 @@ impl RustbirdApp {
             pending: None,
             idle_rx: None,
             pending_label: String::new(),
+            sync_timer_gen: 0,
             reading_cache: None,
             pending_mailto: Default::default(),
             remote: None,
@@ -1059,6 +1107,7 @@ impl RustbirdApp {
             app.start_mcp();
         }
         app.start_startup_load(cx, startup_rx);
+        app.restart_sync_timer(cx);
         app
     }
 
@@ -1089,6 +1138,48 @@ impl RustbirdApp {
         }));
         self.start_poll(cx);
         self.start_idle_watcher();
+    }
+
+    /// (Re)start the background-sync timer for the current interval
+    /// (Thunderbird's biff: check every account every N minutes).
+    /// Each start bumps `sync_timer_gen`; a previous loop exits on its
+    /// next tick when it sees a stale generation.
+    fn restart_sync_timer(&mut self, cx: &mut Context<Self>) {
+        self.sync_timer_gen += 1;
+        let gen = self.sync_timer_gen;
+        let minutes = self.settings.sync_interval_minutes;
+        if minutes == 0 {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(u64::from(minutes) * 60))
+                    .await;
+                let alive = this
+                    .update(cx, |app, cx| {
+                        if app.sync_timer_gen != gen {
+                            return false;
+                        }
+                        // A sync already running covers this tick.
+                        if app.pending.is_none() && !app.profile.accounts.is_empty() {
+                            app.start_sync(cx, true);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn set_sync_interval(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        self.settings.sync_interval_minutes = minutes;
+        self.save_settings();
+        self.restart_sync_timer(cx);
     }
 
     fn start_mcp(&mut self) {
@@ -1557,7 +1648,7 @@ impl RustbirdApp {
             }
         }
         if idle_hit {
-            self.start_sync(cx);
+            self.start_sync(cx, true);
             return true;
         }
         // Deferred startup load lands here (folders/calendars always apply;
@@ -1655,11 +1746,11 @@ impl RustbirdApp {
             return false;
         };
         match rx.try_recv() {
-            Ok(result) => {
+            Ok(res) => {
                 self.pending = None;
                 let was_sending = self.pending_label.starts_with("Sending");
                 self.pending_label.clear();
-                if let Some(rest) = result.strip_prefix("OK:") {
+                if let Some(rest) = res.text.strip_prefix("OK:") {
                     self.set_status(rest.trim().to_string());
                     if was_sending {
                         self.compose = None;
@@ -1668,9 +1759,10 @@ impl RustbirdApp {
                     self.refresh_folders();
                     self.refresh_messages();
                 } else {
-                    let err = result
+                    let err = res
+                        .text
                         .strip_prefix("ERR:")
-                        .unwrap_or(&result)
+                        .unwrap_or(&res.text)
                         .trim()
                         .to_string();
                     self.set_status(format!("Failed: {}", err));
@@ -1679,6 +1771,12 @@ impl RustbirdApp {
                             c.error = err;
                         }
                     }
+                }
+                // Background sync that found new mail: desktop
+                // notification (Thunderbird's biff notification).
+                if res.notify && !res.new_mail.is_empty() {
+                    let (title, body) = new_mail_notification(&res.new_mail);
+                    post_new_mail_notification(&title, &body);
                 }
                 true
             }
@@ -1731,7 +1829,10 @@ impl RustbirdApp {
         .detach();
     }
 
-    fn start_sync(&mut self, cx: &mut Context<Self>) {
+    /// Sync all accounts. `notify` raises a desktop notification for
+    /// new mail when the sync finishes — background syncs (startup,
+    /// IDLE push, interval timer) set it; the manual button does not.
+    fn start_sync(&mut self, cx: &mut Context<Self>, notify: bool) {
         if self.pending.is_some() {
             return;
         }
@@ -1740,7 +1841,7 @@ impl RustbirdApp {
             self.set_status("No accounts configured — add one in Account Settings");
             return;
         }
-        let (tx, rx) = channel::<String>();
+        let (tx, rx) = channel::<PendingResult>();
         let dir = self.profile_dir.clone();
         let profile = self.profile.clone();
         let store = self.store.clone();
@@ -1750,12 +1851,20 @@ impl RustbirdApp {
                 ..SyncOptions::default()
             };
             let mut parts: Vec<String> = Vec::new();
+            let mut new_mail: Vec<(String, usize)> = Vec::new();
             let result = rustbird_app::sync::sync_accounts(
                 &store,
                 &dir,
                 &profile.accounts,
                 &opts,
-                &mut |ev| parts.push(ev.to_string()),
+                &mut |ev| {
+                    parts.push(ev.to_string());
+                    if let SyncEvent::Mail { account, new, .. } = ev {
+                        if *new > 0 {
+                            new_mail.push((account.clone(), *new));
+                        }
+                    }
+                },
             );
             let text = match result {
                 Err(e) => format!("ERR: {}", e),
@@ -1764,7 +1873,7 @@ impl RustbirdApp {
                 }
                 Ok(_) => parts.join(" · "),
             };
-            let _ = tx.send(text);
+            let _ = tx.send(PendingResult { text, new_mail, notify });
         });
         self.pending = Some(rx);
         self.pending_label = "Get Messages…".to_string();
@@ -1850,7 +1959,7 @@ impl RustbirdApp {
                 let store = self.store.clone();
                 let profile_dir = self.profile_dir.clone();
                 let reply_source = self.compose.as_ref().and_then(|c| c.reply_source.clone());
-                let (tx, rx) = channel::<String>();
+                let (tx, rx) = channel::<PendingResult>();
                 thread::spawn(move || {
                     let text = match rustbird_app::send::send_message(
                         &store,
@@ -1867,7 +1976,11 @@ impl RustbirdApp {
                         }
                         Err(e) => format!("ERR: {}", e),
                     };
-                    let _ = tx.send(text);
+                    let _ = tx.send(PendingResult {
+                        text,
+                        new_mail: Vec::new(),
+                        notify: false,
+                    });
                 });
                 self.pending = Some(rx);
                 self.pending_label = "Sending…".to_string();
@@ -2122,7 +2235,7 @@ impl RustbirdApp {
             }
         };
         let profile_dir = self.profile_dir.clone();
-        let (tx, rx) = channel::<String>();
+        let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
             let result = rustbird_proto::oauth::run_loopback_oauth(&client_id, &secret, |_url| {});
             let text = match result {
@@ -2137,7 +2250,11 @@ impl RustbirdApp {
                 }
                 Err(e) => format!("ERR: Google sign-in failed: {}", e),
             };
-            let _ = tx.send(text);
+            let _ = tx.send(PendingResult {
+                text,
+                new_mail: Vec::new(),
+                notify: false,
+            });
         });
         self.pending = Some(rx);
         self.pending_label = "Google sign-in…".to_string();
@@ -2167,7 +2284,7 @@ impl RustbirdApp {
                 return;
             }
         };
-        let (tx, rx) = channel::<String>();
+        let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
             let text = match signin.run(|_url| {}) {
                 Ok(acc) => format!(
@@ -2176,7 +2293,11 @@ impl RustbirdApp {
                 ),
                 Err(e) => format!("ERR: Gmail sign-in failed: {}", e),
             };
-            let _ = tx.send(text);
+            let _ = tx.send(PendingResult {
+                text,
+                new_mail: Vec::new(),
+                notify: false,
+            });
         });
         self.pending = Some(rx);
         self.pending_label = "Gmail sign-in…".to_string();
@@ -3010,7 +3131,7 @@ impl RustbirdApp {
                 BtnStyle::Normal,
                 !busy && has_account,
                 cx,
-                |app, cx| app.start_sync(cx),
+                |app, cx| app.start_sync(cx, false),
             ))
             .into_any_element()
     }
@@ -3498,6 +3619,331 @@ impl RustbirdApp {
             .into_any_element()
     }
 
+    /// iTIP invitation bar at the top of the reading pane: Accept /
+    /// Tentative / Decline for a REQUEST, attendee responses for a REPLY,
+    /// and calendar removal for a CANCEL of a known invitation.
+    fn invitation_bar(&self, p: &Palette, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (inv, partstat) = {
+            let c = self.reading_cache.as_ref()?;
+            (c.invitation.clone()?, c.invite_partstat.clone())
+        };
+        let when = invite_when(inv.start, inv.end, inv.all_day);
+        let where_ = if inv.location.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", inv.location)
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.accent.opacity(0.35))
+            .bg(p.accent.opacity(0.06))
+            .px(px(14.0))
+            .py(px(12.0));
+        match inv.method.as_str() {
+            "REQUEST" => {
+                let who = if inv.organizer.cn.is_empty() {
+                    inv.organizer.email.clone()
+                } else {
+                    inv.organizer.cn.clone()
+                };
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(KitIcon::CalendarDays).text_color(p.accent))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(format!("{} invites you to “{}”", who, inv.summary)),
+                        ),
+                );
+                col = col
+                    .child(div().text_xs().text_color(p.muted).child(format!(
+                        "{}{}",
+                        when, where_
+                    )))
+                    .child({
+                        let cur = partstat.unwrap_or_else(|| "NEEDS-ACTION".into());
+                        let style = |want: &str| {
+                            if cur == want {
+                                BtnStyle::Primary
+                            } else {
+                                BtnStyle::Quiet
+                            }
+                        };
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .pt(px(2.0))
+                            .child(Self::action_button(
+                                "inv-accept",
+                                KitIcon::CalendarDays,
+                                "Accept",
+                                style("ACCEPTED"),
+                                true,
+                                cx,
+                                |app, cx| app.respond_invite("ACCEPTED", cx),
+                            ))
+                            .child(Self::action_button(
+                                "inv-tentative",
+                                KitIcon::Clock,
+                                "Tentative",
+                                style("TENTATIVE"),
+                                true,
+                                cx,
+                                |app, cx| app.respond_invite("TENTATIVE", cx),
+                            ))
+                            .child(Self::action_button(
+                                "inv-decline",
+                                KitIcon::Trash,
+                                "Decline",
+                                style("DECLINED"),
+                                true,
+                                cx,
+                                |app, cx| app.respond_invite("DECLINED", cx),
+                            ))
+                    });
+            }
+            "CANCEL" => {
+                col = col
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(KitIcon::CalendarDays).text_color(p.muted))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(format!("“{}” was cancelled", inv.summary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .pt(px(2.0))
+                            .child(Self::action_button(
+                                "inv-remove",
+                                KitIcon::Trash,
+                                "Remove from calendar",
+                                BtnStyle::Quiet,
+                                true,
+                                cx,
+                                |app, _cx| app.remove_invite_event(),
+                            )),
+                    );
+            }
+            "REPLY" => {
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::new(KitIcon::CalendarDays).text_color(p.accent))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(format!("Responses to “{}”", inv.summary)),
+                        ),
+                );
+                for a in &inv.attendees {
+                    let who = if a.cn.is_empty() {
+                        a.email.clone()
+                    } else {
+                        a.cn.clone()
+                    };
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().text_color(p.fg).child(who))
+                            .child(div().text_color(p.muted).child(a.partstat.clone())),
+                    );
+                }
+            }
+            _ => return None,
+        }
+        Some(col.into_any_element())
+    }
+
+    /// iTIP reply: send METHOD:REPLY with `partstat` to the organizer,
+    /// record the response, and (on ACCEPT) add the event to the default
+    /// calendar.
+    fn respond_invite(&mut self, partstat: &str, cx: &mut Context<Self>) {
+        let Some(inv) = self.reading_cache.as_ref().and_then(|c| c.invitation.clone()) else {
+            return;
+        };
+        let Some(msg) = self.message.clone() else {
+            return;
+        };
+        // Prefer the attendee-matched account when it can actually send;
+        // otherwise any account with SMTP.
+        let account = self
+            .profile
+            .accounts
+            .iter()
+            .find(|a| {
+                a.smtp.is_some()
+                    && inv
+                        .attendees
+                        .iter()
+                        .any(|t| t.email.eq_ignore_ascii_case(&a.email))
+            })
+            .or_else(|| self.profile.accounts.iter().find(|a| a.smtp.is_some()))
+            .or_else(|| {
+                self.profile.accounts.iter().find(|a| {
+                    inv.attendees
+                        .iter()
+                        .any(|t| t.email.eq_ignore_ascii_case(&a.email))
+                })
+            })
+            .cloned();
+        let Some(account) = account else {
+            self.set_status("No account to reply from");
+            return;
+        };
+        let from = account.identity();
+        let reply_ics = imip::build_reply(
+            &inv,
+            &from.email,
+            from.name.as_deref(),
+            partstat,
+            rustbird_mime::now_unix(),
+        );
+        let mut c = ComposeMessage::default();
+        c.from = from.clone();
+        c.to = vec![MailAddress {
+            name: if inv.organizer.cn.is_empty() {
+                None
+            } else {
+                Some(inv.organizer.cn.clone())
+            },
+            email: inv.organizer.email.clone(),
+        }];
+        c.subject = if msg.subject.to_ascii_lowercase().starts_with("re:") {
+            msg.subject.clone()
+        } else {
+            format!("Re: {}", msg.subject)
+        };
+        c.text_body = format!("{}: {}", partstat, inv.summary);
+        c.attachments = vec![Attachment {
+            filename: Some("invite.ics".into()),
+            content_type: "text/calendar; method=REPLY".into(),
+            data: reply_ics.into_bytes(),
+            content_id: None,
+            decoded_size: None,
+            part_index: None,
+        }];
+        c.in_reply_to = msg.message_id.clone();
+        if let Some(mid) = &msg.message_id {
+            c.references = vec![mid.clone()];
+        }
+        let ts = rustbird_mime::now_unix();
+        c.date = Some(ts);
+        c.message_id = Some(rustbird_mime::make_message_id(
+            ts,
+            (ts as u64).wrapping_mul(0x9E3779B97F4A7C15),
+            &account.email,
+        ));
+        let raw = rustbird_mime::build_message(&c);
+
+        // Guards first: a recorded partstat or imported event must mean the
+        // reply actually went out.
+        if inv.organizer.email.is_empty() {
+            self.set_status("Invitation has no organizer");
+            return;
+        }
+        if account.smtp.is_none() {
+            self.set_status("Account has no SMTP server configured");
+            return;
+        }
+        if self.pending.is_some() {
+            return;
+        }
+
+        let mut invites = imip::InviteStore::load(&self.profile_dir);
+        invites.upsert(imip::InviteRecord {
+            uid: inv.uid.clone(),
+            method: inv.method.clone(),
+            organizer: inv.organizer.email.clone(),
+            organizer_cn: inv.organizer.cn.clone(),
+            summary: inv.summary.clone(),
+            location: inv.location.clone(),
+            start: inv.start,
+            end: inv.end,
+            all_day: inv.all_day,
+            partstat: partstat.to_string(),
+            sequence: inv.sequence,
+            message: format!("{}#{}", msg.folder, msg.id),
+            updated: rustbird_mime::now_unix(),
+        });
+        if partstat == "ACCEPTED" {
+            let cal = CalendarStore::new(&self.profile_dir);
+            let def = cal.ensure_default();
+            let _ = cal.import_into(&def.id, &inv.raw);
+        }
+        self.reading_cache = None;
+
+        let store = self.store.clone();
+        let profile_dir = self.profile_dir.clone();
+        let (tx, rx) = channel::<PendingResult>();
+        thread::spawn(move || {
+            let text = match rustbird_app::send::send_message(
+                &store, &profile_dir, &account, &c, &raw,
+            ) {
+                Ok(sent) => format!("OK: Sent — {}", sent.server_reply),
+                Err(e) => format!("ERR: {}", e),
+            };
+            let _ = tx.send(PendingResult {
+                text,
+                new_mail: Vec::new(),
+                notify: false,
+            });
+        });
+        self.pending = Some(rx);
+        // Not "Sending…": `poll_pending` treats a `Sending` prefix as a
+        // compose send and would close an open compose window.
+        self.pending_label = "Replying…".to_string();
+        self.start_poll(cx);
+    }
+
+    /// iMIP cancel: drop the event from the calendar and forget the record.
+    fn remove_invite_event(&mut self) {
+        let Some(inv) = self.reading_cache.as_ref().and_then(|c| c.invitation.clone()) else {
+            return;
+        };
+        let cal = CalendarStore::new(&self.profile_dir);
+        let removed = cal.remove_event(&inv.uid);
+        let mut invites = imip::InviteStore::load(&self.profile_dir);
+        invites.remove(&inv.uid);
+        self.reading_cache = None;
+        self.set_status(if removed {
+            "Removed from calendar"
+        } else {
+            "Invitation removed"
+        });
+    }
     fn reading_pane(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let Some(msg) = self.message.as_ref() else {
@@ -3665,6 +4111,33 @@ impl RustbirdApp {
                 .reading_cache
                 .as_ref()
                 .filter(|c| c.folder == msg.folder && c.id == msg.id);
+            // First text/calendar attachment that parses as an iTIP
+            // invitation, plus the local response recorded for it.
+            let invitation = msg.attachments.iter().enumerate().find_map(|(idx, att)| {
+                let ct = att.content_type.to_ascii_lowercase();
+                let named_ics = att
+                    .filename
+                    .as_deref()
+                    .map(|f| f.to_ascii_lowercase().ends_with(".ics"))
+                    .unwrap_or(false);
+                if !ct.starts_with("text/calendar") && !named_ics {
+                    return None;
+                }
+                let data = if att.is_lazy() {
+                    match self.store.read_attachment(&msg.folder, &msg.id, idx) {
+                        Ok(a) => a,
+                        Err(_) => return None,
+                    }
+                } else {
+                    att.clone()
+                };
+                imip::parse_invitation(&String::from_utf8_lossy(&data.data)).ok()
+            });
+            let invite_partstat = invitation.as_ref().and_then(|inv| {
+                imip::InviteStore::load(&self.profile_dir)
+                    .get(&inv.uid)
+                    .map(|r| r.partstat.clone())
+            });
             let (body_html, remote_urls) = match same_msg {
                 Some(c) => (c.body_html.clone(), c.remote_urls.clone()),
                 None => {
@@ -3699,6 +4172,8 @@ impl RustbirdApp {
                 subject: SharedString::from(wrap_line(&subject_text, subject_max_em).join("\n")),
                 html,
                 html_truncated,
+                invitation,
+                invite_partstat,
             });
         }
         let subject_cached = self
@@ -3717,6 +4192,9 @@ impl RustbirdApp {
             .text_sm()
             .text_color(p.fg)
             .line_height(px(22.0));
+        if let Some(bar) = self.invitation_bar(&p, cx) {
+            body_col = body_col.child(bar);
+        }
         let body_html = self
             .reading_cache
             .as_ref()
@@ -4769,6 +5247,54 @@ impl RustbirdApp {
             .into_any_element()
     }
 
+    /// Background-sync interval picker (Thunderbird's biff interval).
+    fn sync_interval_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        let current = self.settings.sync_interval_minutes;
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px(px(12.0))
+            .py(px(9.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(div().text_sm().text_color(p.fg).child("Background sync"))
+                    .child(div().text_xs().text_color(p.muted).child("Check every account for new messages on a timer; new mail raises a desktop notification.")),
+            );
+        for (minutes, label) in [
+            (0u32, "Off"),
+            (5, "5 min"),
+            (10, "10 min"),
+            (15, "15 min"),
+            (30, "30 min"),
+            (60, "60 min"),
+        ] {
+            let id = match minutes {
+                0 => "sync-interval-off",
+                5 => "sync-interval-5",
+                10 => "sync-interval-10",
+                15 => "sync-interval-15",
+                30 => "sync-interval-30",
+                _ => "sync-interval-60",
+            };
+            row = row.child(self.chip(
+                id,
+                label,
+                current == minutes,
+                cx,
+                move |app, cx| app.set_sync_interval(minutes, cx),
+            ));
+        }
+        row.into_any_element()
+    }
+
     fn settings_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let s = &self.settings;
@@ -4808,6 +5334,7 @@ impl RustbirdApp {
                 }
                 app.save_settings();
             }))
+            .child(self.sync_interval_row(cx))
             .child(self.toggle_row("set-html-default", "Show HTML source by default", "Expand the HTML source block in the reading pane.", s.show_html_default, cx, |app, _cx| {
                 app.settings.show_html_default = !app.settings.show_html_default;
                 app.show_html_source = app.settings.show_html_default;
@@ -4998,7 +5525,7 @@ impl Render for RustbirdApp {
         if self.settings.auto_sync_on_startup && !self.auto_sync_done {
             self.auto_sync_done = true;
             if !self.profile.accounts.is_empty() {
-                self.start_sync(cx);
+                self.start_sync(cx, true);
             }
         }
         // Resolve the theme preference against the live window appearance
@@ -5097,18 +5624,54 @@ impl Render for RustbirdApp {
     }
 }
 
-/// macOS Dock badge (app-icon count): GPUI 0.3 exposes no dock-badge API,
-/// so drive `NSApp.dockTile.badgeLabel` directly. No-op elsewhere.
+/// Desktop-notification title/body for a background sync's new mail:
+/// one line per account that received mail.
+fn new_mail_notification(new_mail: &[(String, usize)]) -> (String, String) {
+    let total: usize = new_mail.iter().map(|(_, n)| n).sum();
+    let title = if total == 1 {
+        "Rustbird — 1 new message".to_string()
+    } else {
+        format!("Rustbird — {total} new messages")
+    };
+    let body = if new_mail.len() == 1 {
+        new_mail[0].0.clone()
+    } else {
+        new_mail
+            .iter()
+            .map(|(account, n)| format!("{account}: {n}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    (title, body)
+}
+
+/// macOS platform glue driven through libobjc directly (GPUI 0.3
+/// exposes neither a dock-badge nor a notification API): the Dock
+/// badge and new-mail notifications. No-op elsewhere.
 #[cfg(target_os = "macos")]
-fn set_dock_badge(label: Option<&str>) {
+mod macos {
     use std::ffi::{c_char, c_void, CString};
+
     // Fixed (non-variadic) prototypes: on Darwin arm64 a variadic call
     // passes trailing args on the stack, but objc_msgSend reads them
     // from registers — calling it variadic segfaults.
     type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
     type MsgSend1 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    /// (recv, sel, NSUInteger, ptr) — requestAuthorizationWithOptions:completionHandler:
     type MsgSend2 =
         unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_void) -> *mut c_void;
+    /// (recv, sel, ptr, ptr) — addNotificationRequest:withCompletionHandler:
+    type MsgSend2Ptr =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    /// (recv, sel, ptr, ptr, ptr) — requestWithIdentifier:content:trigger:
+    type MsgSend3 = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void;
+
     #[link(name = "Foundation", kind = "framework")]
     #[link(name = "objc", kind = "dylib")]
     unsafe extern "C" {
@@ -5118,118 +5681,263 @@ fn set_dock_badge(label: Option<&str>) {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         static _NSConcreteStackBlock: c_void;
     }
-    unsafe {
-        // Resolve objc_msgSend via dlopen/dlsym instead of declaring it:
-        // a `fn() -> !` declaration lets LTO assume noreturn when the
-        // address folds to a fixed-prototype call (segfaulted release),
-        // and dlsym(RTLD_DEFAULT) misses libobjc (loaded RTLD_LOCAL).
-        const RTLD_NOW: i32 = 2;
-        let lib = dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr().cast(), RTLD_NOW);
-        if lib.is_null() {
-            return;
+
+    /// Resolved objc_msgSend + class/selector/NSString helpers.
+    struct Objc {
+        send0: MsgSend0,
+        send1: MsgSend1,
+        send2: MsgSend2,
+        send2ptr: MsgSend2Ptr,
+        send3: MsgSend3,
+    }
+
+    impl Objc {
+        fn load() -> Option<Objc> {
+            // Resolve objc_msgSend via dlopen/dlsym instead of declaring it:
+            // a `fn() -> !` declaration lets LTO assume noreturn when the
+            // address folds to a fixed-prototype call (segfaulted release),
+            // and dlsym(RTLD_DEFAULT) misses libobjc (loaded RTLD_LOCAL).
+            const RTLD_NOW: i32 = 2;
+            let lib = unsafe { dlopen(c"/usr/lib/libobjc.A.dylib".as_ptr().cast(), RTLD_NOW) };
+            if lib.is_null() {
+                return None;
+            }
+            let addr = unsafe { dlsym(lib, c"objc_msgSend".as_ptr().cast()) };
+            if addr.is_null() {
+                return None;
+            }
+            Some(Objc {
+                send0: unsafe { std::mem::transmute(addr) },
+                send1: unsafe { std::mem::transmute(addr) },
+                send2: unsafe { std::mem::transmute(addr) },
+                send2ptr: unsafe { std::mem::transmute(addr) },
+                send3: unsafe { std::mem::transmute(addr) },
+            })
         }
-        let addr = dlsym(lib, c"objc_msgSend".as_ptr().cast());
-        if addr.is_null() {
-            return;
+
+        fn sel(&self, s: &[u8]) -> *mut c_void {
+            unsafe { sel_registerName(s.as_ptr().cast()) }
         }
-        let send0: MsgSend0 = std::mem::transmute(addr);
-        let send1: MsgSend1 = std::mem::transmute(addr);
-        let sel = |s: &[u8]| sel_registerName(s.as_ptr().cast());
-        // Request notification authorization including the badge option,
-        // once: macOS hides NSDockTile.badgeLabel for bundles authorized
-        // without .badge, and GPUI's own system-notification request is
-        // Alert|Sound only (anomalyco/rune#1305).
-        if label.is_some() {
-            static AUTH_ONCE: std::sync::Once = std::sync::Once::new();
-            AUTH_ONCE.call_once(|| {
-                unsafe extern "C" fn on_authorized(
-                    _blk: *const c_void,
-                    _granted: bool,
-                    _err: *mut c_void,
-                ) {
+
+        fn class(&self, name: &[u8]) -> *mut c_void {
+            unsafe { objc_getClass(name.as_ptr().cast()) }
+        }
+
+        /// `UNUserNotificationCenter.currentNotificationCenter`. Requires a
+        /// bundle identifier: the bare dev binary (target/release/rustbird-gui,
+        /// not inside a .app) has none and the call throws
+        /// NSInternalInconsistencyException. Null when unbundled.
+        fn notification_center(&self) -> *mut c_void {
+            unsafe {
+                let bundle_cls = self.class(b"NSBundle\0");
+                if bundle_cls.is_null() {
+                    return std::ptr::null_mut();
                 }
-                #[repr(C)]
-                struct BlockDesc {
-                    reserved: usize,
-                    size: usize,
+                let main = (self.send0)(bundle_cls, self.sel(b"mainBundle\0"));
+                if main.is_null() {
+                    return std::ptr::null_mut();
                 }
-                #[repr(C)]
-                struct Block {
-                    isa: *const c_void,
-                    flags: i32,
-                    reserved: i32,
-                    invoke: usize,
-                    desc: *const BlockDesc,
+                let id = (self.send0)(main, self.sel(b"bundleIdentifier\0"));
+                if id.is_null() {
+                    return std::ptr::null_mut();
                 }
-                static DESC: BlockDesc = BlockDesc {
-                    reserved: 0,
-                    size: std::mem::size_of::<Block>(),
-                };
-                let mut blk = Block {
-                    isa: std::ptr::addr_of!(_NSConcreteStackBlock),
-                    flags: 0,
-                    reserved: 0,
-                    invoke: on_authorized as *const () as usize,
-                    desc: &DESC,
-                };
-                let cls = objc_getClass(c"UNUserNotificationCenter".as_ptr().cast());
-                if cls.is_null() {
-                    return;
+                let center_cls = self.class(b"UNUserNotificationCenter\0");
+                if center_cls.is_null() {
+                    return std::ptr::null_mut();
                 }
-                let center = send0(cls, sel(b"currentNotificationCenter\0"));
-                if center.is_null() {
-                    return;
-                }
-                let send2: MsgSend2 = std::mem::transmute(addr);
-                // UNAuthorizationOptionBadge|Sound|Alert = 1|2|4
-                send2(
+                (self.send0)(center_cls, self.sel(b"currentNotificationCenter\0"))
+            }
+        }
+
+        /// NSString for a Rust string (autoreleased; read-only use).
+        fn ns_string(&self, s: &str) -> *mut c_void {
+            let Ok(ctext) = CString::new(s) else {
+                return std::ptr::null_mut();
+            };
+            let ns_cls = self.class(b"NSString\0");
+            if ns_cls.is_null() {
+                return std::ptr::null_mut();
+            }
+            unsafe {
+                (self.send1)(
+                    ns_cls,
+                    self.sel(b"stringWithUTF8String:\0"),
+                    ctext.as_ptr() as *mut c_void,
+                )
+            }
+        }
+    }
+
+    /// Request UNUserNotificationCenter authorization (alert + sound +
+    /// badge) once: macOS hides NSDockTile.badgeLabel for bundles
+    /// authorized without .badge, and GPUI's own system-notification
+    /// request is Alert|Sound only (anomalyco/rune#1305).
+    fn request_notification_auth(o: &Objc) {
+        static AUTH_ONCE: std::sync::Once = std::sync::Once::new();
+        AUTH_ONCE.call_once(|| {
+            unsafe extern "C" fn on_authorized(
+                _blk: *const c_void,
+                _granted: bool,
+                _err: *mut c_void,
+            ) {
+            }
+            #[repr(C)]
+            struct BlockDesc {
+                reserved: usize,
+                size: usize,
+            }
+            #[repr(C)]
+            struct Block {
+                isa: *const c_void,
+                flags: i32,
+                reserved: i32,
+                invoke: usize,
+                desc: *const BlockDesc,
+            }
+            static DESC: BlockDesc = BlockDesc {
+                reserved: 0,
+                size: std::mem::size_of::<Block>(),
+            };
+            let mut blk = Block {
+                isa: std::ptr::addr_of!(_NSConcreteStackBlock),
+                flags: 0,
+                reserved: 0,
+                invoke: on_authorized as *const () as usize,
+                desc: &DESC,
+            };
+            let center = o.notification_center();
+            if center.is_null() {
+                return;
+            }
+            // UNAuthorizationOptionBadge|Sound|Alert = 1|2|4
+            unsafe {
+                (o.send2)(
                     center,
-                    sel(b"requestAuthorizationWithOptions:completionHandler:\0"),
+                    o.sel(b"requestAuthorizationWithOptions:completionHandler:\0"),
                     7,
                     &mut blk as *mut Block as *mut c_void,
-                );
-            });
+                )
+            };
+        });
+    }
+
+    /// macOS Dock badge (app-icon count): drive `NSApp.dockTile.badgeLabel`.
+    pub fn set_dock_badge(label: Option<&str>) {
+        let Some(o) = Objc::load() else {
+            return;
+        };
+        if label.is_some() {
+            request_notification_auth(&o);
         }
-        let app_cls = objc_getClass(c"NSApplication".as_ptr().cast());
+        let app_cls = o.class(b"NSApplication\0");
         if app_cls.is_null() {
             return;
         }
-        let app = send0(app_cls, sel(b"sharedApplication\0"));
-        let tile = send0(app, sel(b"dockTile\0"));
+        let app = unsafe { (o.send0)(app_cls, o.sel(b"sharedApplication\0")) };
+        let tile = unsafe { (o.send0)(app, o.sel(b"dockTile\0")) };
         if tile.is_null() {
             return;
         }
-        let set_badge = sel(b"setBadgeLabel:\0");
+        let set_badge = o.sel(b"setBadgeLabel:\0");
         match label {
             Some(text) => {
-                let Ok(ctext) = CString::new(text) else {
-                    return;
-                };
-                let ns_cls = objc_getClass(c"NSString".as_ptr().cast());
-                let ns = send1(
-                    ns_cls,
-                    sel(b"stringWithUTF8String:\0"),
-                    ctext.as_ptr() as *mut c_void,
-                );
+                let ns = o.ns_string(text);
                 if !ns.is_null() {
-                    send1(
-                        tile,
-                        sel(b"setShowsApplicationBadge:\0"),
-                        std::ptr::dangling_mut::<c_void>(),
-                    );
-                    send1(tile, set_badge, ns);
+                    unsafe {
+                        (o.send1)(
+                            tile,
+                            o.sel(b"setShowsApplicationBadge:\0"),
+                            std::ptr::dangling_mut::<c_void>(),
+                        );
+                        (o.send1)(tile, set_badge, ns);
+                    }
                 }
             }
-            None => {
-                send1(tile, set_badge, std::ptr::null_mut());
-            }
+            None => unsafe { (o.send1)(tile, set_badge, std::ptr::null_mut()); },
         }
-        send0(tile, sel(b"display\0"));
+        unsafe { (o.send0)(tile, o.sel(b"display\0")) };
     }
+
+    /// Post a new-mail notification. Fixed identifier: a later post
+    /// replaces the previous one instead of stacking.
+    pub fn post_new_mail_notification(title: &str, body: &str) {
+        let Some(o) = Objc::load() else {
+            return;
+        };
+        request_notification_auth(&o);
+        unsafe {
+            // content = [[UNMutableNotificationContent alloc] init]
+            let cls = o.class(b"UNMutableNotificationContent\0");
+            if cls.is_null() {
+                return;
+            }
+            let content = (o.send0)(cls, o.sel(b"alloc\0"));
+            if content.is_null() {
+                return;
+            }
+            let content = (o.send0)(content, o.sel(b"init\0"));
+            if content.is_null() {
+                return;
+            }
+            let title_ns = o.ns_string(title);
+            let body_ns = o.ns_string(body);
+            if title_ns.is_null() || body_ns.is_null() {
+                return;
+            }
+            (o.send1)(content, o.sel(b"setTitle:\0"), title_ns);
+            (o.send1)(content, o.sel(b"setBody:\0"), body_ns);
+            // Default notification sound.
+            let sound_cls = o.class(b"UNNotificationSound\0");
+            if !sound_cls.is_null() {
+                let sound = (o.send0)(sound_cls, o.sel(b"defaultSound\0"));
+                if !sound.is_null() {
+                    (o.send1)(content, o.sel(b"setSound:\0"), sound);
+                }
+            }
+            // request = [UNNotificationRequest requestWithIdentifier:content:trigger:]
+            let req_cls = o.class(b"UNNotificationRequest\0");
+            if req_cls.is_null() {
+                return;
+            }
+            let request = (o.send3)(
+                req_cls,
+                o.sel(b"requestWithIdentifier:content:trigger:\0"),
+                o.ns_string("rustbird-new-mail"),
+                content,
+                std::ptr::null_mut(),
+            );
+            if request.is_null() {
+                return;
+            }
+            let center = o.notification_center();
+            if center.is_null() {
+                return;
+            }
+            (o.send2ptr)(
+                center,
+                o.sel(b"addNotificationRequest:withCompletionHandler:\0"),
+                request,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_dock_badge(label: Option<&str>) {
+    macos::set_dock_badge(label)
+}
+
+#[cfg(target_os = "macos")]
+fn post_new_mail_notification(title: &str, body: &str) {
+    macos::post_new_mail_notification(title, body)
 }
 
 #[cfg(not(target_os = "macos"))]
 fn set_dock_badge(_label: Option<&str>) {}
+
+#[cfg(not(target_os = "macos"))]
+fn post_new_mail_notification(_title: &str, _body: &str) {}
 
 fn open_main_window(profile_dir: PathBuf, cx: &mut App, startup_rx: Option<Receiver<StartupData>>) {
     let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
@@ -5430,5 +6138,34 @@ mod tests {
         assert!(!s.body_as_plain_text);
         assert!(s.junk_filter_enabled);
         assert_eq!(s.mcp_port, rustbird_mcp::DEFAULT_HTTP_PORT);
+        // Background sync defaults off for pre-biff settings files.
+        assert_eq!(s.sync_interval_minutes, 0);
+    }
+
+    #[test]
+    fn sync_interval_parses() {
+        let s: GuiSettings = serde_json::from_str(
+            r#"{"mark_read_on_open":true,"confirm_delete":true,"auto_sync_on_startup":false,"show_html_default":false,"sync_interval_minutes":10}"#,
+        )
+        .unwrap();
+        assert_eq!(s.sync_interval_minutes, 10);
+    }
+
+    #[test]
+    fn new_mail_notification_text() {
+        let (title, body) = new_mail_notification(&[("alice@gmail.com".to_string(), 3usize)]);
+        assert_eq!(title, "Rustbird — 3 new messages");
+        assert_eq!(body, "alice@gmail.com");
+
+        let (title, body) = new_mail_notification(&[("a@x.com".to_string(), 1usize)]);
+        assert_eq!(title, "Rustbird — 1 new message");
+        assert_eq!(body, "a@x.com");
+
+        let (title, body) = new_mail_notification(&[
+            ("a@x.com".to_string(), 2usize),
+            ("b@y.com".to_string(), 1usize),
+        ]);
+        assert_eq!(title, "Rustbird — 3 new messages");
+        assert_eq!(body, "a@x.com: 2 · b@y.com: 1");
     }
 }

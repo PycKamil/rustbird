@@ -22,7 +22,7 @@ Gecko dependency.
 | `db/` (mbox folders, Gloda global index) | Maildir + SQLite FTS5 (`rustbird-store::gloda`) | `<profile>/gloda.sqlite3` external-content FTS5 over subject/sender/body, reconciled incrementally (size+mtime) on each search; candidates verified by the exact matcher, full-scan fallback on any index failure; listings read only header blocks |
 | Mail service layer (nsIMsgAccountManager, nsIMsgSend, GetNewMessages) | `rustbird-app` | One implementation of sync (IMAP/POP3/CalDAV, exclusive `<profile>/sync/<account>.lock` so CLI and GUI never sync the same account concurrently), SMTP send + Sent/Drafts/Outbox filing, and Gmail provisioning; CLI, TUI and GUI only parse input and render progress |
 | `import/`/`export/` | `rustbird-store` mbox + CLI | One-shot mbox ⇄ Maildir conversion |
-| XUL mail tab, `jsaccount/` | `rustbird-gui` (GPUI) + `rustbird-cli`/`tui` | Desktop GUI: toolbar, folder pane, message list, reading pane, compose + account + address-book dialogs; CLI (`--json`) and crossterm TUI share the same store |
+| XUL mail tab, `jsaccount/` | `rustbird-gui` (GPUI) + `rustbird-cli`/`tui` | Desktop GUI: toolbar, folder pane, message list, reading pane, compose + account + address-book dialogs; CLI (`--json`) and crossterm TUI share the same store; the GUI adds a background-sync timer (biff) + macOS new-mail notifications |
 | Account manager / prefs | `accounts.json` in the profile | Passwords referenced by env-var name (checked first) or macOS Keychain item name (service `rustbird`); secrets never in the profile (see README security notes) |
 
 ## Design choices
@@ -64,3 +64,8 @@ Gecko dependency.
   recipient parsing, Bcc never emitted) and account-form endpoint
   parsing; the app itself was launched on macOS and screenshot-verified
   (folder pane with live unread counts, message list, reading pane).
+- iMIP: unit tests for the iTIP layer (invitation parse, reply build,
+  partstat store) plus a live smoke: an invitation mbox imported into
+  the profile, Accept clicked in the reading pane — the bar flips to
+  Accepted, `invites.json` records the partstat, and the event lands
+  in `Calendars/calendar.ics`.

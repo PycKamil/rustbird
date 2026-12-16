@@ -71,7 +71,7 @@ by design or pending.
 | Calendar GUI (Day/Week/Month) and recurrence | Done | Daily/Weekly/Monthly/Yearly with `COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY` |
 | Timezone conversion (`TZID`) | Done | TZif zoneinfo parser; `TZID` wall times convert to UTC instants, floating times use the system local zone, recurrence expands in wall-clock space (stays put across DST); offsets beyond the last TZif transition use its last type |
 | CalDAV sync (Google Calendar, read-only) | Done | `sync-collection` mirror into local `.ics` calendars via `rustbird-proto::caldav` + `rustbird-calendar::sync`; needs the calendar OAuth scope (re-sign-in for tokens granted before it was added) |
-| Meeting invitations from mail | Left out | `text/calendar`/`invite.ics` parts are not extracted into calendars |
+| Meeting invitations from mail | Done | `text/calendar` parts extract as attachments (the organizer's filename is kept); the reading pane shows an iTIP bar (Accept/Tentative/Decline) that replies via SMTP with an `invite.ics` part and imports the event into the calendar; `<profile>/invites.json` tracks the partstat per UID |
 | Tasks (VTODO), alarms/reminders | Left out | |
 
 ### Interfaces — XUL mail tab, `jsaccount/`, preferences
@@ -81,6 +81,7 @@ by design or pending.
 | Desktop GUI: three-pane mail window, compose/account/address-book dialogs | Done | Native GPUI (`rustbird-gui`) replaces the XUL tab; same profile/Maildir as the CLI |
 | CLI with `--json`, plus three-pane terminal UI | Done | Scriptable; ids may be unique prefixes of the Maildir key |
 | Rendered HTML mail | Done | Sanitized rich-text rendering of the `text/html` part (`<head>`/`<style>`/`<script>`/hidden preheaders dropped, `cid:` images inlined, remote images blocked until requested); plain-text-only mail stays plain; persisted "View as plain text" override (reading pane + Settings) |
+| Background sync (biff) + new-mail notifications | Done | Timer check of every account (Settings: Off/5/10/15/30/60 min); new mail raises a macOS notification (fixed identifier, replaces rather than stacks); IDLE push and startup sync notify, manual Get Messages stays quiet |
 | Localisation infrastructure (Fluent) | Left out | UI strings are English-only |
 | Thunderbird themes | Left out | GUI appearance is System/Light/Dark only |
 

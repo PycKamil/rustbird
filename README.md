@@ -67,14 +67,14 @@ Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
 ## Coverage
 
 <!-- coverage:start -->
-**35 of 46 items done (76%).** 35 match Thunderbird's behaviour, 0 work with open gaps, and 11 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
+**38 of 48 items done (79%).** 38 match Thunderbird's behaviour, 0 work with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
 pie showData
-    "Matches Thunderbird" : 35
+    "Matches Thunderbird" : 38
     "Works, with open gaps" : 0
-    "Left out / not yet ported" : 11
+    "Left out / not yet ported" : 10
 ```
 
 <details><summary>By area</summary>
@@ -83,20 +83,20 @@ pie showData
 |---|---:|---:|---:|---|
 | Mail accounts & store: Maildir, mbox, folders, search index | 5 | 0 | 1 | `█████████████████░░░` 83% |
 | MIME: parse/build, RFC 2047, HTML→text | 4 | 0 | 0 | `████████████████████` 100% |
-| Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 10 | 0 | 0 | `████████████████████` 100% |
+| Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 11 | 0 | 0 | `████████████████████` 100% |
 | Compose & search: editor, drafts/outbox, threading | 5 | 0 | 1 | `█████████████████░░░` 83% |
-| Address book & calendar: local contacts, .ics, recurrence | 6 | 0 | 3 | `█████████████░░░░░░░` 67% |
-| Interfaces: GPUI GUI, CLI, TUI, HTML mail | 3 | 0 | 2 | `████████████░░░░░░░░` 60% |
+| Address book & calendar: local contacts, .ics, recurrence | 7 | 0 | 2 | `████████████████░░░░` 78% |
+| Interfaces: GPUI GUI, CLI, TUI, HTML mail | 4 | 0 | 2 | `█████████████░░░░░░░` 67% |
 | Security & platform: passwords, encryption, add-ons | 2 | 0 | 4 | `███████░░░░░░░░░░░░░` 33% |
 | Rustbird-only: MCP server for agents | 1 | 0 | 0 | `████████████████████` 100% |
-| **All** | **35** | **0** | **11** | `███████████████░░░░░` 76% |
+| **All** | **38** | **0** | **10** | `████████████████░░░░` 79% |
 
 "Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. No partial items remain — every ledger row either matches Thunderbird or is listed as left out below.
 
 </details>
 <!-- coverage:end -->
 
-Left out on purpose or not yet ported: the Gecko/XUL runtime (replaced by GPUI), Thunderbird profile import, CardDAV/LDAP, meeting invitations, tasks/alarms, OpenPGP/S-MIME, add-ons, chat/RSS/NNTP, EWS/MAPI/mobile sync, Fluent localisation, Thunderbird themes, and saved searches/virtual folders — every row is in [docs/PARITY.md](docs/PARITY.md), nothing is stubbed silently.
+Left out on purpose or not yet ported: the Gecko/XUL runtime (replaced by GPUI), Thunderbird profile import, CardDAV/LDAP, tasks/alarms, OpenPGP/S-MIME, add-ons, chat/RSS/NNTP, EWS/MAPI/mobile sync, Fluent localisation, Thunderbird themes, and saved searches/virtual folders — every row is in [docs/PARITY.md](docs/PARITY.md), nothing is stubbed silently.
 
 ## Build & test
 ```sh
@@ -167,6 +167,11 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
 - Sync and SMTP send run on background threads; the status bar shows
   progress and results. All state lives in the same profile/Maildir
   as the CLI — the two front-ends are interchangeable.
+- Background sync (Settings → General → Background sync): every
+  account is checked on a timer (Off/5/10/15/30/60 min — Thunderbird's
+  biff interval); new mail raises a macOS notification (fixed
+  identifier, so it replaces rather than stacks). IDLE push and the
+  startup sync notify too; the manual Get Messages button stays quiet.
 
 ## Quick start
 
