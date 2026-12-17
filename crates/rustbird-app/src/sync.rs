@@ -463,6 +463,17 @@ fn sync_imap(
                 info.uidvalidity.unwrap_or(0),
                 &uids,
             );
+            // Tags travel as IMAP keywords, diffed the same way.
+            let _ = rustbird_store::condstore::push_folder_keywords(
+                store,
+                &mut client,
+                rf,
+                &local,
+                &uidmap,
+                &mut cond_state,
+                &info,
+                &uids,
+            );
         }
         let _ = rustbird_store::condstore::sync_folder(
             store,
@@ -524,10 +535,19 @@ fn sync_imap(
                     let key = store
                         .add_message_reader(&local, reader, meta.flags)
                         .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
+                    // Server keywords become tags before filters run, so
+                    // filter conditions and actions see them.
+                    let kws = rustbird_core::tags::tag_keywords(
+                        meta.keywords.iter().map(|k| k.as_str()),
+                    );
+                    if !kws.is_empty() {
+                        let _ = store.set_tags(&key, &kws);
+                    }
                     process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
                     // The flags just downloaded are the baseline a
                     // later local toggle is diffed against.
                     cond_state.record_flags(&rf_key, uv, uid, meta.flags);
+                    cond_state.record_keywords(&rf_key, uv, uid, &kws);
                     uidmap.entries.insert(format!("{}{}", prefix, uid), key);
                     Ok(())
                 },

@@ -71,20 +71,41 @@ struct FolderFingerprint {
 #[derive(Debug)]
 struct CachedFolder {
     fingerprint: FolderFingerprint,
+    /// Tag-sidecar stamp the metas' `tags` were filled from.
+    tag_stamp: TagStamp,
     metas: Arc<Vec<MessageMeta>>,
+}
+
+/// mtime (sec, nanos) + length of the tag sidecar; `None` when absent.
+type TagStamp = Option<(i64, u32, u64)>;
+
+type TagMap = HashMap<String, Vec<String>>;
+
+#[derive(Debug, Default)]
+struct TagCache {
+    stamp: TagStamp,
+    loaded: bool,
+    map: Arc<TagMap>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
     cache: Arc<Mutex<HashMap<String, CachedFolder>>>,
+    tags: Arc<Mutex<TagCache>>,
 }
+
+/// File (under the store root) holding per-message tag keywords,
+/// keyed by Maildir key. Keys survive moves between folders, so tags
+/// follow a message without rewriting the file.
+pub const MESSAGE_TAGS_FILE: &str = "message-tags.json";
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Store {
             root: root.into(),
             cache: Arc::new(Mutex::new(HashMap::new())),
+            tags: Arc::new(Mutex::new(TagCache::default())),
         }
     }
     pub fn root(&self) -> &Path {
@@ -111,24 +132,157 @@ impl Store {
         }
     }
 
-    fn cached_metas(&self, folder: &str) -> Option<Arc<Vec<MessageMeta>>> {
-        let fp = self.folder_fingerprint(folder);
+    fn cached_metas(
+        &self,
+        folder: &str,
+        fp: &FolderFingerprint,
+    ) -> Option<(Arc<Vec<MessageMeta>>, TagStamp)> {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache
             .get(folder)
-            .filter(|c| c.fingerprint == fp)
-            .map(|c| Arc::clone(&c.metas))
+            .filter(|c| &c.fingerprint == fp)
+            .map(|c| (Arc::clone(&c.metas), c.tag_stamp))
     }
 
-    fn put_cached_metas(&self, folder: &str, fp: FolderFingerprint, metas: Arc<Vec<MessageMeta>>) {
+    fn put_cached_metas(
+        &self,
+        folder: &str,
+        fp: FolderFingerprint,
+        tag_stamp: TagStamp,
+        metas: Arc<Vec<MessageMeta>>,
+    ) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.insert(
             folder.to_string(),
             CachedFolder {
                 fingerprint: fp,
+                tag_stamp,
                 metas,
             },
         );
+    }
+
+    // ------------------------------------------------------------ tags
+
+    fn tags_path(&self) -> PathBuf {
+        self.root.join(MESSAGE_TAGS_FILE)
+    }
+
+    fn tag_file_stamp(&self) -> TagStamp {
+        let md = std::fs::metadata(self.tags_path()).ok()?;
+        let d = md
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((d.as_secs() as i64, d.subsec_nanos(), md.len()))
+    }
+
+    /// Current tag map and the sidecar stamp it was read at; re-read
+    /// when another process (CLI vs GUI) changed the file.
+    fn tag_snapshot(&self) -> (Arc<TagMap>, TagStamp) {
+        let stamp = self.tag_file_stamp();
+        let mut c = self.tags.lock().unwrap_or_else(|p| p.into_inner());
+        if !c.loaded || c.stamp != stamp {
+            c.map = Arc::new(Self::read_tag_file(&self.tags_path()));
+            c.stamp = stamp;
+            c.loaded = true;
+        }
+        (Arc::clone(&c.map), c.stamp)
+    }
+
+    fn read_tag_file(path: &Path) -> TagMap {
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Every message key with tags, mapped to its keywords.
+    pub fn tag_map(&self) -> Arc<HashMap<String, Vec<String>>> {
+        self.tag_snapshot().0
+    }
+
+    /// Tag keywords of the message with Maildir key `key`.
+    pub fn tags_of(&self, key: &str) -> Vec<String> {
+        self.tag_map().get(key).cloned().unwrap_or_default()
+    }
+
+    /// Read-modify-write of the sidecar under the cache lock, always
+    /// starting from the file on disk so concurrent writers lose as
+    /// little as possible. `f` returns false to skip the write.
+    fn update_tag_map(&self, f: impl FnOnce(&mut TagMap) -> bool) -> StoreResult<()> {
+        let mut c = self.tags.lock().unwrap_or_else(|p| p.into_inner());
+        let path = self.tags_path();
+        let mut map = Self::read_tag_file(&path);
+        if !f(&mut map) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.root)?;
+        write_atomic(&path, &serde_json::to_vec(&map).unwrap())?;
+        c.map = Arc::new(map);
+        c.stamp = self.tag_file_stamp();
+        c.loaded = true;
+        Ok(())
+    }
+
+    /// Replace the tags of message `key` (normalized: valid keywords,
+    /// de-duplicated, sorted; empty removes the entry). Returns the
+    /// stored list. Tags reach IMAP servers as keywords at the next
+    /// sync (diffed against the last-synced baseline, like flags).
+    pub fn set_tags<S: AsRef<str>>(&self, key: &str, tags: &[S]) -> StoreResult<Vec<String>> {
+        let tags = tags::normalize_tags(tags);
+        let stored = tags.clone();
+        self.update_tag_map(|map| {
+            if map.get(key) == Some(&tags) || (tags.is_empty() && !map.contains_key(key)) {
+                return false;
+            }
+            if tags.is_empty() {
+                map.remove(key);
+            } else {
+                map.insert(key.to_string(), tags);
+            }
+            true
+        })?;
+        Ok(stored)
+    }
+
+    /// Add `tags` to message `key`, keeping its others.
+    pub fn add_tags<S: AsRef<str>>(&self, key: &str, tags: &[S]) -> StoreResult<Vec<String>> {
+        let mut cur = self.tags_of(key);
+        cur.extend(tags.iter().map(|t| t.as_ref().to_string()));
+        self.set_tags(key, &cur)
+    }
+
+    /// Remove `tag` from message `key`.
+    pub fn remove_tag(&self, key: &str, tag: &str) -> StoreResult<Vec<String>> {
+        let mut cur = self.tags_of(key);
+        cur.retain(|t| !t.eq_ignore_ascii_case(tag));
+        self.set_tags(key, &cur)
+    }
+
+    /// Toggle `tag` on message `key`; returns true when now tagged.
+    pub fn toggle_tag(&self, key: &str, tag: &str) -> StoreResult<bool> {
+        let cur = self.tags_of(key);
+        if cur.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            self.remove_tag(key, tag)?;
+            Ok(false)
+        } else {
+            self.add_tags(key, &[tag])?;
+            Ok(true)
+        }
+    }
+
+    /// Copy of `metas` with `tags` refilled from `map`.
+    fn with_tags(metas: &[MessageMeta], map: &TagMap) -> Vec<MessageMeta> {
+        metas
+            .iter()
+            .map(|m| {
+                let mut m = m.clone();
+                m.tags = map.get(&m.id).cloned().unwrap_or_default();
+                m
+            })
+            .collect()
     }
 
     /// Create root with Thunderbird's default Local Folders set.
@@ -578,14 +732,26 @@ impl Store {
     }
 
     fn load_metas(&self, folder: &str) -> StoreResult<Arc<Vec<MessageMeta>>> {
-        if let Some(cached) = self.cached_metas(folder) {
-            return Ok(cached);
-        }
         let fp = self.folder_fingerprint(folder);
+        let (tag_map, tag_stamp) = self.tag_snapshot();
+        if let Some((cached, cached_stamp)) = self.cached_metas(folder, &fp) {
+            if cached_stamp == tag_stamp {
+                return Ok(cached);
+            }
+            // Only tags changed: refill them without rescanning headers.
+            let arc = Arc::new(Self::with_tags(&cached, &tag_map));
+            self.put_cached_metas(folder, fp, tag_stamp, Arc::clone(&arc));
+            return Ok(arc);
+        }
         let mut out = self.scan_metas(folder, self.scan_folder(folder)?)?;
         out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
+        for m in &mut out {
+            if let Some(t) = tag_map.get(&m.id) {
+                m.tags = t.clone();
+            }
+        }
         let arc = Arc::new(out);
-        self.put_cached_metas(folder, fp, Arc::clone(&arc));
+        self.put_cached_metas(folder, fp, tag_stamp, Arc::clone(&arc));
         Ok(arc)
     }
 
@@ -677,6 +843,7 @@ impl Store {
         let (key, flags, _) = Self::parse_filename(&path);
         let bytes = std::fs::read(&path)?;
         let mut m = rustbird_mime::parse_message_lazy_attachments(&bytes);
+        m.tags = self.tags_of(&key);
         m.id = key;
         m.folder = folder.to_string();
         m.flags = flags;
@@ -753,6 +920,7 @@ impl Store {
     ) -> StoreResult<(Vec<MessageMeta>, bool)> {
         let mut out: Vec<MessageMeta> = Vec::new();
         let mut truncated = false;
+        let tag_map = self.tag_map();
         let paths = match self.gloda_paths(folder, q) {
             Some(p) => p,
             None => self.scan_folder(folder)?,
@@ -780,6 +948,7 @@ impl Store {
             };
             let msg = rustbird_mime::parse_message_meta(&head);
             let mut meta = msg.meta();
+            meta.tags = tag_map.get(&key).cloned().unwrap_or_default();
             meta.id = key;
             meta.folder = Arc::from(folder);
             meta.flags = flags;
@@ -805,6 +974,7 @@ impl Store {
             meta.has_attachments = !full.attachments.is_empty();
             let mut view = full;
             view.flags = flags;
+            view.tags = meta.tags.clone();
             if q.matches_message(&view) {
                 out.push(meta);
             }
@@ -978,6 +1148,9 @@ impl Store {
         if new_flags != msg.flags {
             self.set_flags(folder, id, new_flags)?;
         }
+        if !plan.add_tags.is_empty() {
+            self.add_tags(&msg.id, &plan.add_tags)?;
+        }
         if !dest.eq_ignore_ascii_case(folder) {
             if !self.folder_exists(&dest) {
                 self.create_folder(&dest)?;
@@ -1071,6 +1244,9 @@ impl Store {
         let path = self.path_for_key(folder, id)?;
         let key = Self::parse_filename(&path).0;
         std::fs::remove_file(path)?;
+        if self.tag_map().contains_key(&key) {
+            let _ = self.set_tags::<&str>(&key, &[]);
+        }
         if record {
             self.record_op(OutboundOp::Delete { key });
         }
@@ -1404,6 +1580,60 @@ mod tests {
 
     fn raw(subj: &str, from: &str) -> Vec<u8> {
         format!("From: {} <{}>\r\nTo: me@example.com\r\nSubject: {}\r\nDate: Fri, 21 Nov 1997 09:55:06 -0600\r\nMessage-ID: <{}@example.com>\r\n\r\nBody of {}\r\n", from.split('@').next().unwrap(), from, subj, subj.replace(' ', "-"), subj).into_bytes()
+    }
+
+    #[test]
+    fn tags_follow_moves_and_refresh_listings() {
+        let root = temp_root("tags");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let a = s.add_message("Inbox", &raw("alpha", "a@x.org"), Flags::SEEN).unwrap();
+        let b = s.add_message("Inbox", &raw("beta", "b@x.org"), Flags::SEEN).unwrap();
+        // Warm the listing cache, then change only tags.
+        assert!(s.list_messages("Inbox").unwrap().iter().all(|m| m.tags.is_empty()));
+        assert_eq!(s.set_tags(&a, &["work", "$label1", "WORK", "bad tag"]).unwrap(), vec!["$label1", "work"]);
+        let l = s.list_messages("Inbox").unwrap();
+        assert_eq!(l.iter().find(|m| m.id == a).unwrap().tags, vec!["$label1", "work"]);
+        // Another Store on the same root (CLI vs GUI) sees the change.
+        let other = Store::new(&root);
+        assert!(other.toggle_tag(&b, "todo").unwrap());
+        assert_eq!(s.list_messages("Inbox").unwrap().iter().find(|m| m.id == b).unwrap().tags, vec!["todo"]);
+        assert!(!other.toggle_tag(&b, "TODO").unwrap());
+        assert!(s.tags_of(&b).is_empty());
+        // Search: tag terms, also combined with others.
+        let q = SearchQuery::parse("tag:work alpha");
+        assert_eq!(s.search_folder("Inbox", &q).unwrap().len(), 1);
+        let q = SearchQuery::parse("tag:\"to do\"").resolve_tags(&TagSet::default());
+        assert!(s.search_all(&q).unwrap().is_empty());
+        // Tags follow a move (keys are stable) and appear on read.
+        s.move_message("Inbox", &a, "Archive").unwrap();
+        assert_eq!(s.read_message("Archive", &a).unwrap().tags, vec!["$label1", "work"]);
+        assert_eq!(s.list_messages("Archive").unwrap()[0].tags, vec!["$label1", "work"]);
+        // Expunge forgets them.
+        s.expunge_message("Archive", &a).unwrap();
+        assert!(!s.tag_map().contains_key(&a));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_add_tags() {
+        let root = temp_root("filtertags");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let a = s.add_message("Inbox", &raw("invoice 7", "billing@x.org"), Flags::default()).unwrap();
+        let rules = vec![filters::FilterRule {
+            name: "bills".into(),
+            enabled: true,
+            accounts: vec![],
+            match_any: false,
+            conditions: vec![filters::parse_condition("subject contains invoice").unwrap()],
+            actions: vec![filters::parse_action("tag receipts").unwrap()],
+        }];
+        let (plan, dest) = s.apply_filters(&rules, None, "Inbox", &a, false).unwrap();
+        assert_eq!(plan.add_tags, vec!["receipts"]);
+        assert_eq!(dest, "Inbox");
+        assert_eq!(s.tags_of(&a), vec!["receipts"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

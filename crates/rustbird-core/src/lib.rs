@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 
 pub mod filters;
 pub mod spam;
+pub mod tags;
 pub use spam::{junk_filter_enabled, sender_whitelisted, SpamFilter};
+pub use tags::{TagDef, TagSet};
 
 // ---------------------------------------------------------------- dates
 
@@ -309,6 +311,9 @@ pub struct Message {
     /// Original unfolded headers, original key casing preserved.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// Tag keywords (see [`tags`]); filled in by the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Message {
@@ -337,6 +342,7 @@ impl Message {
             subject: self.subject.clone(),
             date: self.date,
             has_attachments: !self.attachments.is_empty(),
+            tags: self.tags.clone(),
         }
     }
 }
@@ -360,6 +366,9 @@ pub struct MessageMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<i64>,
     pub has_attachments: bool,
+    /// Tag keywords (see [`tags`]); filled in by the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl MessageMeta {
@@ -368,6 +377,9 @@ impl MessageMeta {
     }
     pub fn effective_date(&self) -> i64 {
         self.date.or(self.internal_date).unwrap_or(0)
+    }
+    pub fn has_tag(&self, key: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(key))
     }
     /// One-line sender label for listings: display name if present.
     pub fn sender_label(&self) -> &str {
@@ -832,6 +844,9 @@ pub enum SearchTerm {
     Read,
     Flagged,
     Deleted,
+    /// `tag:NAME` — a tag keyword (or, before [`SearchQuery::resolve_tags`],
+    /// a display name).
+    Tag(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -915,6 +930,8 @@ impl SearchQuery {
                 terms.push(SearchTerm::Flagged);
             } else if lower == "is:deleted" {
                 terms.push(SearchTerm::Deleted);
+            } else if lower.starts_with("tag:") && t.len() > 4 {
+                terms.push(SearchTerm::Tag(t[4..].to_string()));
             } else {
                 terms.push(SearchTerm::Text(t));
             }
@@ -924,6 +941,16 @@ impl SearchQuery {
 
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
+    }
+
+    /// Map `tag:` display names (`tag:"to do"`) to their keywords.
+    pub fn resolve_tags(mut self, defs: &TagSet) -> SearchQuery {
+        for t in &mut self.terms {
+            if let SearchTerm::Tag(v) = t {
+                *v = defs.resolve(v);
+            }
+        }
+        self
     }
 
     /// True when deciding a match requires the body or real attachment
@@ -949,6 +976,7 @@ impl SearchQuery {
             SearchTerm::Read => !m.flags.is_unread(),
             SearchTerm::Flagged => m.flags.contains(Flags::FLAGGED),
             SearchTerm::Deleted => m.flags.contains(Flags::DELETED),
+            SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
 
@@ -970,6 +998,7 @@ impl SearchQuery {
             SearchTerm::Read => !m.flags.is_unread(),
             SearchTerm::Flagged => m.flags.contains(Flags::FLAGGED),
             SearchTerm::Deleted => m.flags.contains(Flags::DELETED),
+            SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
 
@@ -989,6 +1018,7 @@ impl SearchQuery {
             SearchTerm::Read => !m.flags.is_unread(),
             SearchTerm::Flagged => m.flags.contains(Flags::FLAGGED),
             SearchTerm::Deleted => m.flags.contains(Flags::DELETED),
+            SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
 }
@@ -1244,6 +1274,28 @@ mod tests {
         assert_eq!(f.to_maildir(), "FRS");
         assert_eq!(Flags::from_maildir("FRS"), f);
         assert!(Flags::default().is_unread());
+    }
+
+    #[test]
+    fn search_tag_terms() {
+        let q = SearchQuery::parse("Tag:\"To Do\" tag:Work x").resolve_tags(&TagSet::default());
+        assert_eq!(
+            q.terms,
+            vec![
+                SearchTerm::Tag("$label4".into()),
+                SearchTerm::Tag("$label2".into()),
+                SearchTerm::Text("x".into()),
+            ]
+        );
+        let m = MessageMeta {
+            subject: "x".into(),
+            tags: vec!["$LABEL4".into(), "$label2".into()],
+            ..Default::default()
+        };
+        assert!(q.matches_meta(&m));
+        assert!(!SearchQuery::parse("tag:later").resolve_tags(&TagSet::default()).matches_meta(&m));
+        // A bare `tag:` is plain text, not an empty tag term.
+        assert_eq!(SearchQuery::parse("tag:").terms, vec![SearchTerm::Text("tag:".into())]);
     }
 
     #[test]

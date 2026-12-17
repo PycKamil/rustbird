@@ -18,6 +18,7 @@ mod compose;
 mod filters_view;
 mod html_view;
 mod remote_images;
+mod tags_view;
 
 // GPUI Kit re-exports GPUI at its root; aliasing it as `gpui` keeps every
 // existing `gpui::` path (and GPUI macro output) resolving to Kit's GPUI.
@@ -196,6 +197,7 @@ struct MsgMenuCtx {
     flagged: bool,
     in_junk: bool,
     folders: Vec<String>,
+    tags: Vec<tags_view::TagMenuItem>,
 }
 
 /// One row of the folder pane: a real folder (index into the list) or
@@ -633,6 +635,8 @@ enum FieldId {
     FilterFolder,
     FilterValue(u8),
     FilterHeader(u8),
+    // Settings › Tags (see tags_view).
+    TagName,
 }
 
 impl FieldId {
@@ -702,6 +706,7 @@ impl FieldId {
             FieldId::FilterFolder => "Folder, e.g. Lists/Rust",
             FieldId::FilterValue(_) => "value",
             FieldId::FilterHeader(_) => "e.g. List-Id",
+            FieldId::TagName => "New tag name",
             _ => "",
         }
     }
@@ -1080,6 +1085,11 @@ struct RustbirdApp {
     cal_scroll_pending: std::cell::Cell<bool>,
     /// Running MCP HTTP server (Settings → Agent access), if enabled.
     mcp_server: Option<rustbird_mcp::HttpServer>,
+    /// Tag definitions (`<profile>/tags.json`, shared with the CLI).
+    tag_defs: TagSet,
+    /// Settings › Tags add row.
+    new_tag_name: String,
+    new_tag_color: String,
 }
 
 impl Focusable for RustbirdApp {
@@ -1110,6 +1120,7 @@ impl RustbirdApp {
             .map(|c| c.id.clone())
             .unwrap_or_else(|| "calendar".into());
         let cal_form = CalForm::new_for_day(cal_selected_day);
+        let tag_defs = TagSet::load(&profile_dir);
         let mut app = RustbirdApp {
             profile_dir,
             store,
@@ -1188,7 +1199,11 @@ impl RustbirdApp {
             cal_scroll: ScrollHandle::new(),
             cal_scroll_pending: std::cell::Cell::new(true),
             mcp_server: None,
+            tag_defs,
+            new_tag_name: String::new(),
+            new_tag_color: String::new(),
         };
+        app.new_tag_color = tags_view::unused_color(&app.tag_defs).to_string();
         if app.settings.mcp_enabled {
             app.start_mcp();
         }
@@ -1467,6 +1482,7 @@ impl RustbirdApp {
     ) -> gpui_kit::component::menu::PopupMenu {
         use gpui_kit::component::menu::PopupMenuItem;
         let row_id = ctx.id.clone();
+        let tag_app = app.clone();
         let item = move |label: &str, icon: KitIcon, action: MsgMenuAction| {
             let app = app.clone();
             let id = row_id.clone();
@@ -1527,6 +1543,14 @@ impl RustbirdApp {
                 sub
             });
         }
+        {
+            let app = tag_app;
+            let tags = ctx.tags.clone();
+            let id = ctx.id.clone();
+            menu = menu.submenu("Tag", window, cx, move |sub, _w, _cx| {
+                RustbirdApp::fill_tag_menu(sub, app.clone(), tags.clone(), Some(id.clone()))
+            });
+        }
         menu.item(item("Archive", KitIcon::Archive, op("archive")))
             .item(if ctx.in_junk {
                 item("Mark Not Junk", KitIcon::MailWarning, op("notjunk"))
@@ -1549,6 +1573,10 @@ impl RustbirdApp {
         let Some(id) = self.selected_id.clone() else {
             return;
         };
+        if op.starts_with("tag:") || op == "untag-all" {
+            self.apply_tag_op(&id, op);
+            return;
+        }
         let folder = self.selected_folder.clone();
         let mut training: Option<(u32, u32)> = None;
         let result = match op {
@@ -2607,6 +2635,7 @@ impl RustbirdApp {
             | FieldId::FilterFolder
             | FieldId::FilterValue(_)
             | FieldId::FilterHeader(_) => self.filter_field_text(f),
+            FieldId::TagName => &self.new_tag_name,
         }
     }
 
@@ -2648,6 +2677,7 @@ impl RustbirdApp {
             | FieldId::FilterFolder
             | FieldId::FilterValue(_)
             | FieldId::FilterHeader(_) => self.filter_field_text_mut(f),
+            FieldId::TagName => &mut self.new_tag_name,
         }
     }
 
@@ -2744,8 +2774,13 @@ impl RustbirdApp {
         }
         match self.view {
             AppView::Mail => {
-                if ks.key == "delete" {
+                let k = ks.key.as_str();
+                if k == "delete" {
                     self.act_selected("delete");
+                    cx.notify();
+                } else if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && !ks.modifiers.shift {
+                    // Thunderbird tag keys: 1–9 toggle a tag, 0 removes all.
+                    self.tag_shortcut(k.as_bytes()[0] - b'0');
                     cx.notify();
                 }
             }
@@ -2776,6 +2811,7 @@ impl RustbirdApp {
         for field in FieldId::SINGLE_LINE
             .into_iter()
             .chain(filters_view::FILTER_INPUTS)
+            .chain(tags_view::TAG_INPUTS)
         {
             let value = self.field_text(field).to_string();
             let state = cx.new(|cx| {
@@ -2843,6 +2879,8 @@ impl RustbirdApp {
             }
         } else if field == FieldId::CalNewName {
             self.cal_create_calendar();
+        } else if field == FieldId::TagName {
+            self.add_tag_from_settings();
         } else if self.show_event_editor
             && matches!(
                 field,
@@ -2951,10 +2989,11 @@ impl RustbirdApp {
         let store = self.store.clone();
         let folder = self.selected_folder.clone();
         let query = self.search.clone();
+        let tag_defs = self.tag_defs.clone();
         let (tx, rx) = channel();
         self.search_rx = Some(rx);
         thread::spawn(move || {
-            let q = SearchQuery::parse(&query);
+            let q = SearchQuery::parse(&query).resolve_tags(&tag_defs);
             let metas = store.search_folder(&folder, &q).unwrap_or_default();
             let _ = tx.send((gen, metas));
         });
@@ -3711,7 +3750,7 @@ impl RustbirdApp {
             8.0 + f32::from(marker_icons) * 17.0
         } else {
             0.0
-        };
+        } + tags_view::tag_dots_px(&m.tags);
         let subject_em = ((282.0 - markers_px) / 14.0 * 0.92).max(4.0);
         let subject = ellipsize(
             if m.subject.is_empty() {
@@ -3723,6 +3762,9 @@ impl RustbirdApp {
         );
         let id_clone = m.id.clone();
         let mut markers = div().flex().flex_row().items_center().gap_1().flex_none();
+        if let Some(dots) = self.tag_dots(&m.id, &m.tags, p.muted) {
+            markers = markers.child(dots);
+        }
         if m.has_attachments {
             markers = markers.child(
                 Icon::new(KitIcon::Paperclip)
@@ -3833,6 +3875,7 @@ impl RustbirdApp {
             flagged,
             in_junk: m.folder.eq_ignore_ascii_case(FOLDER_JUNK),
             folders: self.folders.iter().map(|f| f.name.clone()).collect(),
+            tags: self.tag_menu_items(&m.tags),
         };
         let app = cx.weak_entity();
         row.context_menu(move |menu, window, cx| {
@@ -4405,6 +4448,7 @@ impl RustbirdApp {
                 cx,
                 |app, _cx| app.act_selected("flag"),
             ))
+            .child(self.tag_menu_button(cx))
             .child(self.icon_button(
                 "rp-archive",
                 KitIcon::Archive,
@@ -4779,6 +4823,7 @@ impl RustbirdApp {
                             )
                             .child(actions),
                     )
+                    .children(self.tag_line(&msg.tags, p.fg))
                     .child(
                         div()
                             .flex()
@@ -5716,12 +5761,13 @@ impl RustbirdApp {
                             (0, _) => "No filters".to_string(),
                             (n, on) => format!("{} filter(s), {} enabled", n, on),
                         }))
-                        .child(div().text_xs().text_color(p.muted).child("Sort new Inbox mail automatically: move, mark read, star, junk or delete messages that match your rules.")))
+                        .child(div().text_xs().text_color(p.muted).child("Sort new Inbox mail automatically: move, tag, mark read, star, junk or delete messages that match your rules.")))
                     .child(self.button("set-filters", "Edit Filters…", BtnStyle::Normal, true, cx, |app, _cx| {
                         app.show_settings = false;
                         app.open_filters();
                     })),
             )
+            .child(self.tag_settings(&p, cx))
             .child(Self::settings_section(&p, "Junk filtering"))
             .child(self.toggle_row("set-junk-filter", "Filter junk mail automatically", "Adaptive filter on new mail: messages scoring 90%+ spam move to Junk. Needs ~100 Junk and ~100 Not-Junk marks to activate; address-book senders are never junked.", s.junk_filter_enabled, cx, |app, _cx| {
                 app.settings.junk_filter_enabled = !app.settings.junk_filter_enabled;

@@ -56,10 +56,11 @@ pub(crate) enum CondField {
     Header,
     Size,
     Attachment,
+    Tag,
     All,
 }
 
-const COND_FIELDS: [(CondField, &str); 10] = [
+const COND_FIELDS: [(CondField, &str); 11] = [
     (CondField::From, "From"),
     (CondField::To, "To"),
     (CondField::Cc, "Cc"),
@@ -69,6 +70,7 @@ const COND_FIELDS: [(CondField, &str); 10] = [
     (CondField::Header, "Header"),
     (CondField::Size, "Size (KB)"),
     (CondField::Attachment, "Attachments"),
+    (CondField::Tag, "Tag"),
     (CondField::All, "All messages"),
 ];
 
@@ -97,9 +99,12 @@ impl CondField {
         ];
         const ATT: &[(FilterOp, &str)] =
             &[(FilterOp::Is, "exist"), (FilterOp::IsNot, "don't exist")];
+        const TAG: &[(FilterOp, &str)] =
+            &[(FilterOp::Contains, "is"), (FilterOp::NotContains, "isn't")];
         match self {
             CondField::Size => SIZE,
             CondField::Attachment => ATT,
+            CondField::Tag => TAG,
             CondField::All => &[],
             _ => TEXT,
         }
@@ -168,6 +173,11 @@ pub(crate) struct FilterForm {
     pub file: FileAction,
     pub folder: String,
     pub stop: bool,
+    /// Tag keywords the rule adds.
+    pub add_tags: Vec<String>,
+    /// Tag definitions (names/colors) for the pickers and summaries,
+    /// loaded when the dialog opens.
+    pub tag_defs: TagSet,
     pub error: String,
 }
 
@@ -208,10 +218,18 @@ impl FilterForm {
                 }
                 FilterField::Size => CondField::Size,
                 FilterField::HasAttachment => CondField::Attachment,
+                FilterField::Tag => CondField::Tag,
                 FilterField::All => CondField::All,
             };
             f.values[i] = c.value.clone();
-            f.rows.push(CondRow { field, op: c.op });
+            // `is`/`is not` on a tag mean the same as contains/doesn't
+            // (membership); the editor offers only the latter pair.
+            let op = match (field, c.op) {
+                (CondField::Tag, FilterOp::Is) => FilterOp::Contains,
+                (CondField::Tag, FilterOp::IsNot) => FilterOp::NotContains,
+                (_, op) => op,
+            };
+            f.rows.push(CondRow { field, op });
         }
         if f.rows.is_empty() {
             f.rows.push(CondRow::default());
@@ -223,6 +241,11 @@ impl FilterForm {
                 FilterAction::MarkRead => f.read = ReadAction::Read,
                 FilterAction::MarkUnread => f.read = ReadAction::Unread,
                 FilterAction::MarkFlagged => f.flag = true,
+                FilterAction::AddTag(t) => {
+                    if !f.add_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        f.add_tags.push(t.clone());
+                    }
+                }
                 FilterAction::Stop => f.stop = true,
                 FilterAction::MoveTo(d) if f.file == FileAction::Keep => {
                     f.file = FileAction::Move;
@@ -260,8 +283,12 @@ impl FilterForm {
                 }
                 CondField::Size => FilterField::Size,
                 CondField::Attachment => FilterField::HasAttachment,
+                CondField::Tag => FilterField::Tag,
                 CondField::All => FilterField::All,
             };
+            if r.field == CondField::Tag && !rustbird_core::tags::is_valid_keyword(&value) {
+                return Err(format!("Condition {}: choose a tag.", i + 1));
+            }
             if r.field.needs_value() && value.is_empty() {
                 return Err(format!("Condition {}: enter a value.", i + 1));
             }
@@ -298,6 +325,9 @@ impl FilterForm {
         }
         if self.flag {
             actions.push(FilterAction::MarkFlagged);
+        }
+        for t in &self.add_tags {
+            actions.push(FilterAction::AddTag(t.clone()));
         }
         match self.file {
             FileAction::Keep => {}
@@ -354,11 +384,27 @@ impl FilterForm {
         if field == CondField::Size && self.values[i].trim().parse::<u64>().is_err() {
             self.values[i].clear();
         }
+        if field == CondField::Tag && self.tag_defs.get(self.values[i].trim()).is_none() {
+            self.values[i] = self
+                .tag_defs
+                .tags
+                .first()
+                .map(|t| t.key.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    fn toggle_add_tag(&mut self, key: &str) {
+        if let Some(pos) = self.add_tags.iter().position(|t| t.eq_ignore_ascii_case(key)) {
+            self.add_tags.remove(pos);
+        } else {
+            self.add_tags.push(key.to_string());
+        }
     }
 }
 
 /// One-line human summary of a rule for the list.
-pub(crate) fn rule_summary(r: &FilterRule) -> String {
+pub(crate) fn rule_summary(r: &FilterRule, defs: &TagSet) -> String {
     let conds: Vec<String> = r
         .conditions
         .iter()
@@ -383,6 +429,11 @@ pub(crate) fn rule_summary(r: &FilterRule) -> String {
                     )
                 }
                 CondField::Size => format!("size {} {} KB", row.field.op_label(c.op), c.value),
+                CondField::Tag => format!(
+                    "tag {} \"{}\"",
+                    row.field.op_label(row.op),
+                    defs.display_name(&c.value)
+                ),
                 fld => format!(
                     "{} {} \"{}\"",
                     fld.label().to_lowercase(),
@@ -400,6 +451,7 @@ pub(crate) fn rule_summary(r: &FilterRule) -> String {
             FilterAction::MarkRead => "mark read".into(),
             FilterAction::MarkUnread => "mark unread".into(),
             FilterAction::MarkFlagged => "star".into(),
+            FilterAction::AddTag(t) => format!("tag \"{}\"", defs.display_name(t)),
             FilterAction::MarkJunk => "move to Junk".into(),
             FilterAction::Delete => "move to Trash".into(),
             FilterAction::Stop => "stop".into(),
@@ -438,6 +490,7 @@ impl RustbirdApp {
 
     pub(crate) fn open_filters(&mut self) {
         self.filters = load_filters(&self.profile_dir);
+        self.filter_form.tag_defs = TagSet::load(&self.profile_dir);
         self.filter_editing = false;
         self.filter_notice.clear();
         self.show_filters = true;
@@ -455,10 +508,12 @@ impl RustbirdApp {
     }
 
     fn edit_filter(&mut self, index: Option<usize>) {
+        let tag_defs = std::mem::take(&mut self.filter_form.tag_defs);
         self.filter_form = match index.and_then(|i| self.filters.get(i).map(|r| (i, r))) {
             Some((i, r)) => FilterForm::from_rule(i, r),
             None => FilterForm::new_rule(),
         };
+        self.filter_form.tag_defs = tag_defs;
         self.filter_editing = true;
         self.overlay_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -628,6 +683,48 @@ impl RustbirdApp {
             .into_any_element()
     }
 
+    /// Dropdown of the defined tags for condition row `row`; shows a
+    /// keyword with no definition by its keyword.
+    fn tag_picker(&self, row: usize, current: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let defs = &self.filter_form.tag_defs;
+        let label = if current.is_empty() {
+            "Choose a tag".to_string()
+        } else {
+            defs.display_name(current).to_string()
+        };
+        let options: Vec<(String, String)> = defs
+            .tags
+            .iter()
+            .map(|t| (t.key.clone(), t.name.clone()))
+            .collect();
+        let current = current.to_string();
+        let entity = cx.weak_entity();
+        Button::new(SharedString::from(format!("flt-tagval-{}", row)))
+            .label(label)
+            .small()
+            .outline()
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _window, _cx| {
+                for (key, name) in options.iter().cloned() {
+                    let entity = entity.clone();
+                    let checked = key.eq_ignore_ascii_case(&current);
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(
+                        move |_ev, _window, cx| {
+                            let key = key.clone();
+                            let _ = entity.update(cx, |app, cx| {
+                                if let Some(v) = app.filter_form.values.get_mut(row) {
+                                    *v = key;
+                                }
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn filters_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let body = if self.filter_editing {
             self.filter_editor(cx)
@@ -762,7 +859,7 @@ impl RustbirdApp {
                                     .text_xs()
                                     .text_color(p.muted)
                                     .truncate()
-                                    .child(rule_summary(r)),
+                                    .child(rule_summary(r, &self.filter_form.tag_defs)),
                             ),
                     )
                     .child(self.icon_button(
@@ -981,7 +1078,10 @@ impl RustbirdApp {
                     },
                 ));
             }
-            line = if row.field.needs_value() {
+            line = if row.field == CondField::Tag {
+                line.child(self.tag_picker(i, f.values[i].trim(), cx))
+                    .child(div().flex_1())
+            } else if row.field.needs_value() {
                 line.child(div().flex_1().min_w_0().child(self.text_input(
                     FieldId::FilterValue(i as u8),
                     VALUE_IDS[i],
@@ -1110,7 +1210,32 @@ impl RustbirdApp {
                 ));
             }
         }
+        let mut tag_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(label_cell("Add tags"));
+        let mut tag_keys: Vec<String> = f.tag_defs.tags.iter().map(|t| t.key.clone()).collect();
+        for t in &f.add_tags {
+            if !tag_keys.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+                tag_keys.push(t.clone());
+            }
+        }
+        for key in tag_keys {
+            let on = f.add_tags.iter().any(|t| t.eq_ignore_ascii_case(&key));
+            let label = f.tag_defs.display_name(&key).to_string();
+            tag_row = tag_row.child(self.chip(
+                SharedString::from(format!("flt-tag-{}", key)),
+                &label,
+                on,
+                cx,
+                move |app, _cx| app.filter_form.toggle_add_tag(&key),
+            ));
+        }
         body = body
+            .child(tag_row)
             .child(self.toggle_row(
                 "flt-flag",
                 "Star the message",
@@ -1198,6 +1323,25 @@ mod tests {
     }
 
     #[test]
+    fn tag_rows_normalise_and_summarise() {
+        let r = rule(&["tag is $label2"], &["tag $label1"]);
+        let mut f = FilterForm::from_rule(0, &r);
+        assert_eq!(f.rows[0].op, FilterOp::Contains);
+        assert_eq!(
+            rule_summary(&r, &TagSet::default()),
+            "If tag is \"Work\" → tag \"Important\""
+        );
+        f.toggle_add_tag("$LABEL1");
+        assert!(f.add_tags.is_empty());
+        f.values[0].clear();
+        assert!(f.to_rule().unwrap_err().contains("tag"));
+        f.tag_defs = TagSet::default();
+        f.set_field(0, CondField::Subject);
+        f.set_field(0, CondField::Tag);
+        assert_eq!(f.values[0], "$label1");
+    }
+
+    #[test]
     fn form_round_trips_rules() {
         for r in [
             rule(
@@ -1211,6 +1355,10 @@ mod tests {
             ),
             rule(&["all"], &["junk"]),
             rule(&["subject not-contains y"], &["mark-unread", "delete"]),
+            rule(
+                &["tag contains $label1", "tag not-contains todo"],
+                &["flag", "tag $label4", "tag todo"],
+            ),
         ] {
             let f = FilterForm::from_rule(3, &r);
             assert_eq!(f.index, Some(3));
@@ -1281,7 +1429,7 @@ mod tests {
             &["mark-read", "move-to L"],
         );
         assert_eq!(
-            rule_summary(&r),
+            rule_summary(&r, &TagSet::default()),
             "If from contains \"bob\" or size is greater than 5 KB → mark read, move to L"
         );
     }

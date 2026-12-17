@@ -67,12 +67,12 @@ Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
 ## Coverage
 
 <!-- coverage:start -->
-**39 of 49 items done (80%).** 38 match Thunderbird's behaviour, 1 works with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
+**40 of 50 items done (80%).** 39 match Thunderbird's behaviour, 1 works with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
 pie showData
-    "Matches Thunderbird" : 38
+    "Matches Thunderbird" : 39
     "Works, with open gaps" : 1
     "Left out / not yet ported" : 10
 ```
@@ -84,14 +84,14 @@ pie showData
 | Mail accounts & store: Maildir, mbox, folders, search index | 5 | 0 | 1 | `█████████████████░░░` 83% |
 | MIME: parse/build, RFC 2047, HTML→text | 4 | 0 | 0 | `████████████████████` 100% |
 | Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 11 | 0 | 0 | `████████████████████` 100% |
-| Compose & search: editor, drafts/outbox, threading, filters | 5 | 1 | 1 | `█████████████████░░░` 86% |
+| Compose & search: editor, drafts/outbox, threading, filters, tags | 6 | 1 | 1 | `██████████████████░░` 88% |
 | Address book & calendar: local contacts, .ics, recurrence | 7 | 0 | 2 | `████████████████░░░░` 78% |
 | Interfaces: GPUI GUI, CLI, TUI, HTML mail | 4 | 0 | 2 | `█████████████░░░░░░░` 67% |
 | Security & platform: passwords, encryption, add-ons | 2 | 0 | 4 | `███████░░░░░░░░░░░░░` 33% |
 | Rustbird-only: MCP server for agents | 1 | 0 | 0 | `████████████████████` 100% |
-| **All** | **38** | **1** | **10** | `████████████████░░░░` 80% |
+| **All** | **39** | **1** | **10** | `████████████████░░░░` 80% |
 
-"Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. One partial item remains: message filters (CLI, GUI editor, applied at sync) support a subset of Thunderbird's conditions and actions — no copy/forward/reply/tag actions or date/status conditions yet (see [docs/PARITY.md](docs/PARITY.md)).
+"Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. One partial item remains: message filters (CLI, GUI editor, applied at sync) support a subset of Thunderbird's conditions and actions — no copy/forward/reply/priority actions or date/status conditions yet (see [docs/PARITY.md](docs/PARITY.md)).
 
 </details>
 <!-- coverage:end -->
@@ -204,7 +204,8 @@ rustbird tui                             # three-pane terminal UI
 | Profile | `init` |
 | Accounts | `account add`, `account list` |
 | Folders | `folder list\|create\|delete` |
-| Mail | `mail list\|read\|search\|flags\|delete\|move\|junk\|not-junk`, `compose`, `import-mbox`, `export-mbox` |
+| Mail | `mail list\|read\|search\|flags\|tag\|untag\|delete\|move\|junk\|not-junk`, `compose`, `import-mbox`, `export-mbox` |
+| Tags | `tag list\|add\|rename\|color\|delete` (Thunderbird-compatible; synced as IMAP keywords) |
 | Network | `sync [--imap\|--pop3] [--delete-from-server] [--calendar]` |
 | Address book | `addressbook list\|search\|add\|import\|export` (vCard) |
 | UI | `tui` |
@@ -215,7 +216,7 @@ of the printed Maildir key.
 
 Search syntax (whitespace = AND): bare words match subject/from/to/body;
 `from:`, `to:`, `subject:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`,
-`has:attachment`, `is:unread|read|flagged|deleted`; `"quoted phrases"` work.
+`has:attachment`, `is:unread|read|flagged|deleted`, `tag:NAME` (`tag:"to do"`); `"quoted phrases"` work.
 
 ## Profile layout
 
@@ -225,10 +226,12 @@ $RUSTBIRD_HOME/
   addressbook.json   local contacts
   templates.json     compose templates (CLI `template` commands)
   spam.json          junk-filter training counts (tokens)
+  tags.json          tag definitions: name, color, IMAP keyword (default: Thunderbird's five)
   gloda.sqlite3      full-text search index (rebuilt/reconciled on search)
   Calendars/<id>.ics   local calendars (iCalendar, one file per calendar)
   sync/<acct>-imap.json, <acct>-pop3.json, <acct>-condstore.json   server UID/UIDL/modseq maps
   Mail/
+    message-tags.json   tag keywords per message key (follow moves)
     Inbox/{cur,new,tmp}
     .Sent/{cur,new,tmp}   .Drafts/  .Trash/  .Archive/  .Junk/  .Outbox/
     .A.B.C/{cur,new,tmp}   nested folder A/B/C (Maildir++ '.' separator)

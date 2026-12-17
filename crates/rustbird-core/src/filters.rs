@@ -42,6 +42,9 @@ pub enum FilterField {
     HasAttachment,
     /// Matches every message (Thunderbird "Match all messages").
     All,
+    /// Tag keyword membership: `contains`/`is` test for the tag,
+    /// `not_contains`/`is_not` for its absence. Value is a keyword.
+    Tag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +79,8 @@ pub enum FilterAction {
     MarkJunk,
     /// Thunderbird delete: move to Trash.
     Delete,
+    /// Add a tag (keyword).
+    AddTag(String),
     /// Stop evaluating later rules.
     Stop,
 }
@@ -156,6 +161,17 @@ impl FilterCondition {
     pub fn matches(&self, m: &Message) -> bool {
         let candidates: Vec<String> = match &self.field {
             FilterField::All => return true,
+            FilterField::Tag => {
+                let has = m
+                    .tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(self.value.trim()));
+                return match self.op {
+                    FilterOp::NotContains | FilterOp::IsNot => !has,
+                    FilterOp::Contains | FilterOp::Is => has,
+                    _ => false,
+                };
+            }
             FilterField::HasAttachment => {
                 let has = !m.attachments.is_empty();
                 return match self.op {
@@ -226,6 +242,8 @@ pub struct FilterPlan {
     pub matched: Vec<String>,
     pub set: Flags,
     pub clear: Flags,
+    /// Tag keywords to add.
+    pub add_tags: Vec<String>,
     pub dest: Option<FilterDest>,
 }
 
@@ -261,6 +279,11 @@ pub fn evaluate(rules: &[FilterRule], account: Option<&str>, m: &Message) -> Fil
                     plan.set.remove(Flags::SEEN);
                 }
                 FilterAction::MarkFlagged => plan.set.insert(Flags::FLAGGED),
+                FilterAction::AddTag(t) => {
+                    if !plan.add_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        plan.add_tags.push(t.clone());
+                    }
+                }
                 FilterAction::Stop => stop = true,
                 FilterAction::MoveTo(f) if plan.dest.is_none() => {
                     plan.dest = Some(FilterDest::Folder(f.clone()))
@@ -307,6 +330,7 @@ pub fn parse_condition(s: &str) -> Result<FilterCondition, String> {
         "body" => FilterField::Body,
         "size" => FilterField::Size,
         "attachment" => FilterField::HasAttachment,
+        "tag" => FilterField::Tag,
         "all" => {
             return Ok(FilterCondition {
                 field: FilterField::All,
@@ -318,7 +342,7 @@ pub fn parse_condition(s: &str) -> Result<FilterCondition, String> {
             Some(_) if field_s.len() > 7 => FilterField::Header(field_s[7..].to_string()),
             _ => {
                 return Err(format!(
-                "unknown filter field '{}' (from|to|cc|to-or-cc|subject|body|header:NAME|size|attachment|all)",
+                "unknown filter field '{}' (from|to|cc|to-or-cc|subject|body|header:NAME|size|attachment|tag|all)",
                 field_s
             ))
             }
@@ -350,11 +374,19 @@ pub fn parse_condition(s: &str) -> Result<FilterCondition, String> {
     if matches!(field, FilterField::Size) && value.parse::<u64>().is_err() {
         return Err("size conditions take a whole number of KB".into());
     }
+    if matches!(field, FilterField::Tag)
+        && !matches!(
+            op,
+            FilterOp::Contains | FilterOp::NotContains | FilterOp::Is | FilterOp::IsNot
+        )
+    {
+        return Err("tag conditions take contains|not-contains|is|is-not".into());
+    }
     Ok(FilterCondition { field, op, value })
 }
 
 /// Parse an action: `move-to FOLDER`, `mark-read`, `mark-unread`,
-/// `flag`, `junk`, `delete`, `stop`.
+/// `flag`, `tag KEYWORD`, `junk`, `delete`, `stop`.
 pub fn parse_action(s: &str) -> Result<FilterAction, String> {
     let s = s.trim();
     let (a, rest) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
@@ -365,12 +397,14 @@ pub fn parse_action(s: &str) -> Result<FilterAction, String> {
         "mark-read" => FilterAction::MarkRead,
         "mark-unread" => FilterAction::MarkUnread,
         "flag" => FilterAction::MarkFlagged,
+        "tag" if crate::tags::is_valid_keyword(rest) => FilterAction::AddTag(rest.to_string()),
+        "tag" => return Err("tag needs a KEYWORD (letters, digits, $-_.)".into()),
         "junk" => FilterAction::MarkJunk,
         "delete" => FilterAction::Delete,
         "stop" => FilterAction::Stop,
         o => {
             return Err(format!(
-            "unknown filter action '{}' (move-to F|mark-read|mark-unread|flag|junk|delete|stop)",
+            "unknown filter action '{}' (move-to F|mark-read|mark-unread|flag|tag K|junk|delete|stop)",
             o
         ))
         }
@@ -402,6 +436,7 @@ impl std::fmt::Display for FilterCondition {
             FilterField::Body => "body".to_string(),
             FilterField::Size => "size".to_string(),
             FilterField::HasAttachment => "attachment".to_string(),
+            FilterField::Tag => "tag".to_string(),
             FilterField::Header(h) => format!("header:{}", h),
         };
         write!(f, "{} {}", field, op_label(self.op))?;
@@ -419,6 +454,7 @@ impl std::fmt::Display for FilterAction {
             FilterAction::MarkRead => write!(f, "mark-read"),
             FilterAction::MarkUnread => write!(f, "mark-unread"),
             FilterAction::MarkFlagged => write!(f, "flag"),
+            FilterAction::AddTag(t) => write!(f, "tag {}", t),
             FilterAction::MarkJunk => write!(f, "junk"),
             FilterAction::Delete => write!(f, "delete"),
             FilterAction::Stop => write!(f, "stop"),
@@ -550,6 +586,7 @@ fn tb_condition(attr: &str, quoted: bool, op: &str, value: &str) -> Option<Filte
         "body" => FilterField::Body,
         "size" => FilterField::Size,
         "has attachment status" => FilterField::HasAttachment,
+        "tag" => FilterField::Tag,
         _ if quoted && !attr.trim().is_empty() => FilterField::Header(attr.trim().to_string()),
         _ => return None,
     };
@@ -667,6 +704,10 @@ pub fn import_thunderbird(text: &str, account: Option<&str>) -> TbImport {
                 "Mark read" => Some(FilterAction::MarkRead),
                 "Mark unread" => Some(FilterAction::MarkUnread),
                 "Mark flagged" => Some(FilterAction::MarkFlagged),
+                "AddTag" => v
+                    .as_deref()
+                    .filter(|k| crate::tags::is_valid_keyword(k))
+                    .map(|k| FilterAction::AddTag(k.to_string())),
                 "Delete" => Some(FilterAction::Delete),
                 "Stop execution" => Some(FilterAction::Stop),
                 "JunkScore" if v.as_deref() == Some("100") => Some(FilterAction::MarkJunk),
@@ -847,6 +888,23 @@ mod tests {
     }
 
     #[test]
+    fn tag_condition_and_action() {
+        let mut m = msg();
+        m.tags = vec!["$label2".into()];
+        let r = vec![
+            rule("work", &["tag is $LABEL2"], &["tag todo", "tag $label1"]),
+            rule("untagged", &["tag not-contains $label2"], &["flag"]),
+        ];
+        let plan = evaluate(&r, None, &m);
+        assert_eq!(plan.matched, vec!["work".to_string()]);
+        assert_eq!(plan.add_tags, vec!["todo".to_string(), "$label1".to_string()]);
+        assert!(parse_condition("tag gt 3").is_err());
+        assert!(parse_action("tag bad tag").is_err());
+        assert_eq!(parse_action("tag todo").unwrap().to_string(), "tag todo");
+        assert_eq!(parse_condition("tag is todo").unwrap().to_string(), "tag is todo");
+    }
+
+    #[test]
     fn imports_thunderbird_rules() {
         let dat = r#"version="9"
 logging="no"
@@ -883,7 +941,7 @@ condition="AND (size,is greater than,5000) AND (has attachment status,isn't,fals
 "#;
         let imp = import_thunderbird(dat, Some("acct"));
         let names: Vec<_> = imp.rules.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["Rust list", "Off", "Big local"]);
+        assert_eq!(names, vec!["Rust list", "Off", "Tagger", "Big local"]);
         let r = &imp.rules[0];
         assert_eq!(r.accounts, vec!["acct"]);
         assert_eq!(r.conditions[1].value, "[rust], weekly");
@@ -900,7 +958,11 @@ condition="AND (size,is greater than,5000) AND (has attachment status,isn't,fals
             imp.rules[1].conditions[0].field,
             FilterField::Header("List-Id".into())
         );
-        let big = &imp.rules[2];
+        assert_eq!(
+            imp.rules[2].actions,
+            vec![FilterAction::AddTag("$label1".into())]
+        );
+        let big = &imp.rules[3];
         assert_eq!(big.actions[0], FilterAction::MoveTo("Big Stuff".into()));
         assert_eq!(
             big.conditions[1],
@@ -910,7 +972,7 @@ condition="AND (size,is greater than,5000) AND (has attachment status,isn't,fals
                 value: String::new()
             }
         );
-        assert!(imp.warnings.iter().any(|w| w.contains("AddTag")));
+        assert!(!imp.warnings.iter().any(|w| w.contains("AddTag")));
         assert!(imp.warnings.iter().any(|w| w.starts_with("Partial AND")));
     }
 }

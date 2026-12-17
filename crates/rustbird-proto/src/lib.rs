@@ -593,6 +593,22 @@ pub struct SelectInfo {
     pub uidvalidity: Option<u32>,
     pub read_write: bool,
     pub highest_modseq: Option<u64>,
+    /// `PERMANENTFLAGS` response code, when sent.
+    pub permanent_flags: Option<Vec<String>>,
+}
+
+impl SelectInfo {
+    /// Whether the server will keep keyword `kw` on messages: it is
+    /// listed in PERMANENTFLAGS, or `\*` allows new keywords. Servers
+    /// that send no PERMANENTFLAGS are assumed to allow keywords.
+    pub fn allows_keyword(&self, kw: &str) -> bool {
+        match &self.permanent_flags {
+            None => true,
+            Some(list) => list
+                .iter()
+                .any(|f| f == "\\*" || f.eq_ignore_ascii_case(kw)),
+        }
+    }
 }
 
 /// How [`ImapClient::uid_store`] applies flags: add only the named
@@ -682,6 +698,9 @@ pub struct FetchedMessage {
     pub seq: u32,
     pub uid: Option<u32>,
     pub flags: Flags,
+    /// Non-system flag keywords from FLAGS (e.g. `$label1`, `work`),
+    /// as sent by the server.
+    pub keywords: Vec<String>,
     pub internal_date: Option<i64>,
     pub size: Option<u64>,
     /// CONDSTORE modification sequence of this message, when fetched.
@@ -1051,6 +1070,17 @@ impl ImapClient {
                     info.uidvalidity = num.parse().ok();
                 }
             }
+            if let Some(open) = line.find("[PERMANENTFLAGS (") {
+                let rest = &line[open + "[PERMANENTFLAGS (".len()..];
+                if let Some(close) = rest.find(')') {
+                    info.permanent_flags = Some(
+                        rest[..close]
+                            .split_whitespace()
+                            .map(|f| f.to_string())
+                            .collect(),
+                    );
+                }
+            }
             if line.contains("HIGHESTMODSEQ") {
                 if let Some(open) = line.find("HIGHESTMODSEQ") {
                     let rest = &line[open + "HIGHESTMODSEQ".len()..];
@@ -1102,6 +1132,37 @@ impl ImapClient {
             .join(",");
         let flag_list = flags.to_imap().join(" ");
         self.command(&format!("UID STORE {} {} ({})", set, op, flag_list))?
+            .check()
+    }
+
+    /// UID STORE of flag keywords (tags): `Add`/`Remove` touch only
+    /// the named keywords. Invalid keywords are dropped; nothing is
+    /// sent when none remain.
+    pub fn uid_store_keywords(
+        &mut self,
+        uids: &[u32],
+        mode: StoreMode,
+        keywords: &[String],
+    ) -> ProtoResult<()> {
+        let kws: Vec<&str> = keywords
+            .iter()
+            .map(|k| k.as_str())
+            .filter(|k| rustbird_core::tags::is_valid_keyword(k))
+            .collect();
+        if uids.is_empty() || kws.is_empty() {
+            return Ok(());
+        }
+        let op = match mode {
+            StoreMode::Add => "+FLAGS.SILENT",
+            StoreMode::Remove => "-FLAGS.SILENT",
+            StoreMode::Replace => "FLAGS.SILENT",
+        };
+        let set = uids
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.command(&format!("UID STORE {} {} ({})", set, op, kws.join(" ")))?
             .check()
     }
 
@@ -1200,6 +1261,11 @@ impl ImapClient {
             if let Some(close) = body[open..].find(')') {
                 let names: Vec<&str> = body[open + 7..open + close].split_whitespace().collect();
                 fm.flags = Flags::from_imap(&names);
+                fm.keywords = names
+                    .iter()
+                    .filter(|n| !n.starts_with('\\'))
+                    .map(|n| n.to_string())
+                    .collect();
             }
         }
         if let Some(pos) = body.find("INTERNALDATE ") {

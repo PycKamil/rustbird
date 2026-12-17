@@ -69,7 +69,7 @@ fn imap_mock(stream: TcpStream, captured: Arc<Mutex<Vec<u8>>>) {
         } else if upper.contains("FETCH") {
             // One message with literal body, one metadata-only shape back-to-back
             // is overkill; serve uid 101 with body, 102 newline-only body.
-            w.write_all(format!("* 1 FETCH (UID 101 FLAGS (\\Seen \\Flagged) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE {} BODY.PEEK[] {{{}}}\r\n", IMAP_MSG.len(), IMAP_MSG.len()).as_bytes()).unwrap();
+            w.write_all(format!("* 1 FETCH (UID 101 FLAGS (\\Seen \\Flagged $label2) INTERNALDATE \"17-Jul-1996 02:44:25 -0700\" RFC822.SIZE {} BODY.PEEK[] {{{}}}\r\n", IMAP_MSG.len(), IMAP_MSG.len()).as_bytes()).unwrap();
             w.write_all(IMAP_MSG).unwrap();
             w.write_all(b")\r\n").unwrap();
             w.write_all("* 2 FETCH (UID 102 FLAGS () INTERNALDATE \"01-Jan-1970 00:00:00 +0000\" RFC822.SIZE 5 BODY.PEEK[] {5}\r\nhello)\r\n".to_string().as_bytes()).unwrap();
@@ -126,6 +126,12 @@ fn imap_round_trip() {
     assert_eq!(info.exists, 2);
     assert_eq!(info.uidvalidity, Some(4242));
     assert!(info.read_write);
+    assert_eq!(
+        info.permanent_flags,
+        Some(vec!["\\Seen".to_string(), "\\Flagged".to_string()])
+    );
+    // No `\*`: the server keeps no new keywords.
+    assert!(!info.allows_keyword("work"));
     assert_eq!(c.search_uids("ALL").unwrap(), vec![101, 102]);
     let fetched = c
         .fetch_uids(
@@ -137,6 +143,8 @@ fn imap_round_trip() {
     assert_eq!(fetched[0].uid, Some(101));
     assert!(fetched[0].flags.contains(Flags::SEEN));
     assert!(fetched[0].flags.contains(Flags::FLAGGED));
+    assert_eq!(fetched[0].keywords, vec!["$label2".to_string()]);
+    assert!(fetched[1].keywords.is_empty());
     assert_eq!(fetched[0].internal_date, Some(837596665));
     assert_eq!(fetched[0].raw.as_deref(), Some(IMAP_MSG));
     assert_eq!(fetched[1].raw.as_deref(), Some(b"hello".as_slice()));

@@ -205,11 +205,21 @@ MAIL
   mail list [--folder F] [--limit N] [--unread]
   mail read ID [--folder F] [--raw]
   mail search QUERY... [--folder F]   (also: from:X subject:X is:unread
-                                       has:attachment before:YYYY-MM-DD)
+                                       has:attachment before:YYYY-MM-DD
+                                       tag:NAME, e.g. tag:\"to do\")
   mail flags ID [--seen|--unseen] [--flagged|--unflagged] [--answered]
   mail delete ID [--folder F] [--expunge]
   mail junk ID [--folder F]        (move to Junk + train filter as spam)
   mail not-junk ID [--folder F]    (move to Inbox + train filter as ham)
+  mail tag ID TAG... [--folder F]  (add tags by name or keyword; synced to
+                                    IMAP as keywords)
+  mail untag ID (TAG...|--all) [--folder F]
+
+TAGS (Thunderbird-compatible; defaults: Important, Work, Personal, To Do, Later)
+  tag list
+  tag add NAME [--color #RRGGBB]
+  tag rename TAG NAME | tag color TAG #RRGGBB
+  tag delete TAG                    (messages keep the keyword)
   compose --to A [--to B] [--cc C] --subject S (--body T | --body-file F)
           [--html-file F] [--attach PATH]...
           [--account ID] [--draft | --send-later]   (default: send via SMTP)
@@ -221,9 +231,10 @@ FILTERS (rules; run on new Inbox mail at sync, filters before junk)
   filter add --name N --if COND [--if COND]... --then ACTION [--then ACTION]...
              [--any] [--account ID]... [--disabled]     (same name replaces)
       COND:   FIELD OP VALUE — FIELD from|to|cc|to-or-cc|subject|body|
-              header:NAME|size (KB)|attachment (is/is-not, no value)|all
+              header:NAME|size (KB)|attachment (is/is-not, no value)|
+              tag (contains|not-contains|is|is-not TAG)|all
               OP contains|not-contains|is|is-not|begins-with|ends-with|gt|lt
-      ACTION: move-to FOLDER|mark-read|mark-unread|flag|junk|delete|stop
+      ACTION: move-to FOLDER|mark-read|mark-unread|flag|tag TAG|junk|delete|stop
       e.g. filter add --name Rust --if \"header:List-Id contains rust-lang\"
                       --then mark-read --then \"move-to Lists/Rust\"
   filter delete|enable|disable NAME
@@ -315,6 +326,7 @@ fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
         "compose" => compose_cmd(ctx, &args),
         "template" => template_cmd(ctx, &args),
         "filter" => filter_cmd(ctx, &args),
+        "tag" => tag_cmd(ctx, &args),
         "import-mbox" => {
             let file = args
                 .pos
@@ -703,6 +715,7 @@ fn print_metas(ctx: &Ctx, metas: &[MessageMeta]) {
         println!("(no messages)");
         return;
     }
+    let tags = TagSet::load(&ctx.profile_dir);
     for m in metas {
         let flags = m.flags.to_maildir();
         let att = if m.has_attachments { "@" } else { " " };
@@ -716,8 +729,103 @@ fn print_metas(ctx: &Ctx, metas: &[MessageMeta]) {
             m.folder,
             truncate(&m.from, 24)
         );
-        println!("            {}", truncate(&m.subject, 72));
+        if m.tags.is_empty() {
+            println!("            {}", truncate(&m.subject, 72));
+        } else {
+            println!(
+                "            {}  [{}]",
+                truncate(&m.subject, 64),
+                tag_names(&tags, &m.tags)
+            );
+        }
     }
+}
+
+fn tag_names(defs: &TagSet, keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| defs.display_name(k).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolve a user-typed tag (name or keyword) to its keyword.
+fn resolve_tag(defs: &TagSet, s: &str) -> CliResult<String> {
+    let k = defs.resolve(s.trim());
+    if !tags::is_valid_keyword(&k) {
+        return Err(usage_err(&format!("'{}' is not a valid tag", s)));
+    }
+    Ok(k)
+}
+
+fn tag_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
+    let sub = args.pos.first().map(|s| s.as_str()).unwrap_or("list");
+    let mut defs = TagSet::load(&ctx.profile_dir);
+    let arg = |i: usize, what: &str| -> CliResult<String> {
+        args.pos
+            .get(i)
+            .cloned()
+            .ok_or_else(|| usage_err(&format!("tag {} needs {}", sub, what)))
+    };
+    let find = |defs: &TagSet, s: &str| -> CliResult<String> {
+        let k = defs.resolve(s);
+        defs.get(&k)
+            .map(|t| t.key.clone())
+            .ok_or_else(|| usage_err(&format!("no tag named '{}'", s)))
+    };
+    match sub {
+        "list" => {
+            if ctx.json {
+                ctx.out_json(&serde_json::to_value(&defs.tags).unwrap());
+            } else {
+                for t in &defs.tags {
+                    ctx.out(&format!("{}\t{}\t{}", t.key, t.color, t.name));
+                }
+            }
+            return Ok(());
+        }
+        "add" => {
+            let name = args.pos[1..].join(" ");
+            let color = args.opt("color").unwrap_or(tags::UNDEFINED_TAG_COLOR);
+            if tags::normalize_color(color).is_none() {
+                return Err(usage_err("--color takes #RRGGBB"));
+            }
+            let key = defs.add(&name, color).map_err(|e| usage_err(&e))?;
+            ctx.out(&format!("tag {} ({})", name.trim(), key));
+        }
+        "rename" => {
+            let key = find(&defs, &arg(1, "TAG NAME")?)?;
+            let name = args.pos[2..].join(" ");
+            if name.trim().is_empty() {
+                return Err(usage_err("tag rename needs TAG NAME"));
+            }
+            if let Some(t) = defs.tags.iter_mut().find(|t| t.key == key) {
+                t.name = name.trim().to_string();
+            }
+            ctx.out(&format!("renamed {} to {}", key, name.trim()));
+        }
+        "color" => {
+            let key = find(&defs, &arg(1, "TAG #RRGGBB")?)?;
+            let color = tags::normalize_color(&arg(2, "TAG #RRGGBB")?)
+                .ok_or_else(|| usage_err("color takes #RRGGBB"))?;
+            if let Some(t) = defs.tags.iter_mut().find(|t| t.key == key) {
+                t.color = color.clone();
+            }
+            ctx.out(&format!("{} color {}", key, color));
+        }
+        "delete" => {
+            let key = find(&defs, &args.pos[1..].join(" "))?;
+            defs.remove(&key);
+            ctx.out(&format!("deleted tag {} (messages keep the keyword)", key));
+        }
+        other => {
+            return Err(usage_err(&format!(
+                "unknown tag subcommand '{}' (list|add|rename|color|delete)",
+                other
+            )))
+        }
+    }
+    defs.save(&ctx.profile_dir)?;
+    Ok(())
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -746,7 +854,7 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             if qtext.trim().is_empty() {
                 return Err(usage_err("search needs a query"));
             }
-            let q = SearchQuery::parse(&qtext);
+            let q = SearchQuery::parse(&qtext).resolve_tags(&TagSet::load(&ctx.profile_dir));
             let metas = match args.opt("folder") {
                 Some(f) => ctx.store.search_folder(f, &q)?,
                 None => ctx.store.search_all(&q)?,
@@ -780,6 +888,12 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 m.date.map(rustbird_mime::format_date).unwrap_or_default()
             );
             println!("Flags:   {}", m.flags.to_maildir());
+            if !m.tags.is_empty() {
+                println!(
+                    "Tags:    {}",
+                    tag_names(&TagSet::load(&ctx.profile_dir), &m.tags)
+                );
+            }
             if !m.attachments.is_empty() {
                 println!("Attachments:");
                 for a in &m.attachments {
@@ -876,8 +990,41 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             ));
             Ok(())
         }
+        "tag" | "untag" => {
+            let id = args
+                .pos
+                .get(1)
+                .ok_or_else(|| usage_err(&format!("{} needs ID", sub)))?;
+            let (_folder, key) = ctx.locate(id, args.opt("folder"))?;
+            let defs = TagSet::load(&ctx.profile_dir);
+            let wanted = args.pos[2..]
+                .iter()
+                .map(|t| resolve_tag(&defs, t))
+                .collect::<CliResult<Vec<_>>>()?;
+            let now = if sub == "tag" {
+                if wanted.is_empty() {
+                    return Err(usage_err("tag needs ID TAG..."));
+                }
+                ctx.store.add_tags(&key, &wanted)?
+            } else if args.has("all") {
+                ctx.store.set_tags::<&str>(&key, &[])?
+            } else {
+                if wanted.is_empty() {
+                    return Err(usage_err("untag needs ID TAG... or --all"));
+                }
+                let mut cur = ctx.store.tags_of(&key);
+                cur.retain(|t| !wanted.iter().any(|w| w.eq_ignore_ascii_case(t)));
+                ctx.store.set_tags(&key, &cur)?
+            };
+            if ctx.json {
+                ctx.out_json(&serde_json::json!({ "id": key, "tags": now }));
+            } else {
+                ctx.out(&format!("{} tags=[{}]", key, tag_names(&defs, &now)));
+            }
+            Ok(())
+        }
         other => Err(usage_err(&format!(
-            "unknown mail subcommand '{}' (list|read|search|flags|delete|move|junk|not-junk)",
+            "unknown mail subcommand '{}' (list|read|search|flags|tag|untag|delete|move|junk|not-junk)",
             other
         ))),
     }
@@ -1005,16 +1152,32 @@ fn filter_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         }
         "add" => {
             let name = args.need("name")?.to_string();
-            let conditions = args
+            // Tags may be given by display name ("tag is To Do"); rules
+            // store keywords, like Thunderbird.
+            let defs = TagSet::load(&ctx.profile_dir);
+            let mut conditions = args
                 .opt_all("if")
                 .iter()
                 .map(|c| parse_condition(c))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| usage_err(&e))?;
+            for c in &mut conditions {
+                if c.field == rustbird_core::filters::FilterField::Tag {
+                    c.value = resolve_tag(&defs, &c.value)?;
+                }
+            }
             let actions = args
                 .opt_all("then")
                 .iter()
-                .map(|a| parse_action(a))
+                .map(|a| match a.trim().split_once(char::is_whitespace) {
+                    Some((verb, rest)) if verb.eq_ignore_ascii_case("tag") => {
+                        Ok(rustbird_core::filters::FilterAction::AddTag(
+                            resolve_tag(&defs, rest.trim().trim_matches('"'))
+                                .map_err(|e| e.to_string())?,
+                        ))
+                    }
+                    _ => parse_action(a),
+                })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| usage_err(&e))?;
             if conditions.is_empty() || actions.is_empty() {
