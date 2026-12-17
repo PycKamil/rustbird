@@ -187,15 +187,24 @@ PROFILE / ACCOUNTS
                                     ships with Rustbird — ID/secret come from the env
                                     (GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_SECRET, or
                                     <profile>/.env; see .env.example)
+      [--oauth-provider google|microsoft]   default: guessed from the host;
+                                    Microsoft needs no secret env (public client)
       [--exclude-folder NAME]...    skip remote folder(s) in sync (repeatable;
                                     case-insensitive, trailing * = prefix)
-  account oauth [--account ID] [--client-id ID] [--client-secret-env VAR]
-      interactive Google sign-in (loopback + PKCE); client ID from
-      --client-id, the account config, or GOOGLE_OAUTH_CLIENT_ID env/.env.
+  account oauth [--account ID] [--provider google|microsoft]
+      [--client-id ID] [--client-secret-env VAR]
+      interactive OAuth sign-in (loopback + PKCE); provider from --provider,
+      the account config, or the server host. Client ID from --client-id,
+      the account config, or GOOGLE_OAUTH_CLIENT_ID / MICROSOFT_OAUTH_CLIENT_ID
+      env/.env (Microsoft: or the ID built into this binary).
       Stores refresh token in <profile>/oauth.json (0600). Then sync/send use XOAUTH2.
   account gmail [--email E] [--name N] [--include-all-mail]
       one-click Gmail: sign in with your own OAuth client (env/.env, see
       above), auto-create the account (Gmail hosts, [Gmail]/All Mail excluded).
+  account outlook [--email E] [--name N] [--client-id ID]
+      one-click Microsoft 365 / Outlook.com / Hotmail: sign in with Microsoft,
+      auto-create the account (outlook.office365.com IMAP/POP3,
+      smtp.office365.com:587). Mail only; calendars are not synced.
   account list
 
 FOLDERS
@@ -444,13 +453,31 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 return Err(usage_err("--oauth-builtin no longer exists: Rustbird ships no OAuth client. Use --oauth-client-id ID --oauth-client-secret-env VAR with your own Google Desktop OAuth client (env / <profile>/.env; see .env.example)"));
             }
             if let Some(cid) = args.opt("oauth-client-id") {
-                let secret_env = args
-                    .opt("oauth-client-secret-env")
-                    .ok_or_else(|| {
-                        usage_err("--oauth-client-id needs --oauth-client-secret-env VAR")
-                    })?
-                    .to_string();
+                let provider = match args.opt("oauth-provider") {
+                    Some(v) => OAuthProvider::parse(v).ok_or_else(|| {
+                        usage_err("--oauth-provider must be google or microsoft")
+                    })?,
+                    None => OAuthProvider::for_host(
+                        [&imap, &pop3, &smtp]
+                            .into_iter()
+                            .flatten()
+                            .next()
+                            .map(|c| c.host.as_str())
+                            .unwrap_or(""),
+                    ),
+                };
+                // Microsoft desktop clients are public: no secret.
+                let secret_env = match (args.opt("oauth-client-secret-env"), provider) {
+                    (Some(v), _) => v.to_string(),
+                    (None, OAuthProvider::Microsoft) => String::new(),
+                    (None, OAuthProvider::Google) => {
+                        return Err(usage_err(
+                            "--oauth-client-id needs --oauth-client-secret-env VAR",
+                        ))
+                    }
+                };
                 let oauth = OAuthConfig {
+                    provider,
                     client_id: cid.to_string(),
                     client_secret_env: secret_env,
                 };
@@ -505,7 +532,7 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             Ok(())
         }
         "oauth" => {
-            // Interactive Google sign-in (loopback): prints the consent URL,
+            // Interactive OAuth sign-in (loopback): prints the consent URL,
             // opens the browser, exchanges the returned code, and stores the
             // resulting refresh token in <profile>/oauth.json (0600).
             let mut p = ctx.load_profile();
@@ -528,19 +555,34 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 .and_then(|c| c.oauth.clone())
                 .or_else(|| acc.pop3.as_ref().and_then(|c| c.oauth.clone()))
                 .or_else(|| acc.smtp.as_ref().and_then(|c| c.oauth.clone()));
-            let client_id = args.opt("client-id").map(|s| s.to_string())
-                .or_else(|| existing_oauth.as_ref().map(|o| o.client_id.clone()))
-                .or_else(|| rustbird_proto::oauth::env_client_id(&ctx.profile_dir))
-                .ok_or_else(|| usage_err("no OAuth client ID: pass --client-id, configure one on the account, or set GOOGLE_OAUTH_CLIENT_ID in the env / <profile>/.env (your own Google Desktop OAuth client; see .env.example)"))?;
-            let secret_env = args
-                .opt("client-secret-env")
-                .map(|s| s.to_string())
-                .or_else(|| existing_oauth.as_ref().map(|o| o.client_secret_env.clone()))
-                .unwrap_or_else(|| rustbird_proto::oauth::GOOGLE_OAUTH_SECRET_ENV.to_string());
-            let oauth_cfg = OAuthConfig {
-                client_id: client_id.clone(),
-                client_secret_env: secret_env.clone(),
+            // Provider: --provider, else the account's existing OAuth
+            // config, else guessed from the server host.
+            let provider = match args.opt("provider") {
+                Some(v) => OAuthProvider::parse(v)
+                    .ok_or_else(|| usage_err("--provider must be google or microsoft"))?,
+                None => existing_oauth.as_ref().map(|o| o.provider).unwrap_or_else(|| {
+                    OAuthProvider::for_host(
+                        [&acc.imap, &acc.smtp, &acc.pop3]
+                            .into_iter()
+                            .flatten()
+                            .next()
+                            .map(|c| c.host.as_str())
+                            .unwrap_or(""),
+                    )
+                }),
             };
+            // Reuse the stored client only when it is for the same provider.
+            let existing_oauth = existing_oauth.filter(|o| o.provider == provider);
+            let oauth_cfg = accounts::resolve_oauth_config(
+                &ctx.profile_dir,
+                provider,
+                args.opt("client-id")
+                    .map(str::to_string)
+                    .or_else(|| existing_oauth.as_ref().map(|o| o.client_id.clone())),
+                args.opt("client-secret-env")
+                    .map(str::to_string)
+                    .or_else(|| existing_oauth.as_ref().map(|o| o.client_secret_env.clone())),
+            )?;
             let mut probe = acc
                 .imap
                 .clone()
@@ -551,11 +593,16 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             let secret = rustbird_proto::oauth::resolve_client_secret(&probe, &ctx.profile_dir)
                 .map_err(CliError::Proto)?;
             println!(
-                "Opening browser for Google sign-in… (if it does not open, use the URL below)"
+                "Opening browser for {} sign-in… (if it does not open, use the URL below)",
+                provider.label()
             );
-            let outcome = rustbird_proto::oauth::run_loopback_oauth(&client_id, &secret, |url| {
-                println!("Sign-in URL: {}", url);
-            })
+            let outcome = rustbird_proto::oauth::run_loopback_oauth(
+                provider,
+                &oauth_cfg.client_id,
+                secret.as_deref(),
+                Some(&acc.email),
+                |url| println!("Sign-in URL: {}", url),
+            )
             .map_err(CliError::Msg)?;
             let acc_mut = &mut p.accounts[idx];
             for c in [&mut acc_mut.imap, &mut acc_mut.pop3, &mut acc_mut.smtp]
@@ -576,29 +623,40 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             }
             ctx.save_profile(&p)?;
             ctx.out(&format!(
-                "Google sign-in complete for {} (tokens stored for {})",
+                "{} sign-in complete for {} (tokens stored for {})",
+                provider.label(),
                 acc.email,
                 saved_for.join(", ")
             ));
             Ok(())
         }
-        "gmail" => {
-            // One-click Gmail: browser sign-in, then create/update the
-            // account from the signed-in email (ID token), with Gmail
-            // hosts and [Gmail]/All Mail excluded from sync.
-            let setup = accounts::GmailSetup {
+        "gmail" | "outlook" | "microsoft" => {
+            // One-click account: browser sign-in, then create/update the
+            // account from the signed-in email (ID token) with the
+            // provider's hosts. Gmail excludes [Gmail]/All Mail from sync.
+            let provider = if sub == "gmail" {
+                OAuthProvider::Google
+            } else {
+                OAuthProvider::Microsoft
+            };
+            let setup = accounts::OAuthSetup {
+                provider,
                 client_id: args.opt("client-id").map(str::to_string),
                 client_secret_env: args.opt("client-secret-env").map(str::to_string),
                 email_fallback: args.opt("email").map(str::to_string),
                 name: args.opt("name").map(str::to_string),
                 include_all_mail: args.has("include-all-mail"),
             };
-            let signin = accounts::prepare_gmail(&ctx.profile_dir, setup)?;
-            println!("Opening browser to sign in with Google…");
+            let signin = accounts::prepare_oauth_account(&ctx.profile_dir, setup)?;
+            println!("Opening browser to sign in with {}…", provider.label());
             let acc = signin.run(|url| println!("Sign-in URL: {}", url))?;
+            let kind = match provider {
+                OAuthProvider::Google => "Gmail",
+                OAuthProvider::Microsoft => "Microsoft",
+            };
             ctx.out(&format!(
-                "Gmail account {} ready (IMAP/SMTP via XOAUTH2). Run: rustbird sync --imap",
-                acc.email
+                "{} account {} ready (IMAP/SMTP via XOAUTH2). Run: rustbird sync --imap",
+                kind, acc.email
             ));
             Ok(())
         }

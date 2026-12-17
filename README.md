@@ -306,6 +306,34 @@ agent can look up mail and calendar events. **Read-only** and **off by
 default**. Tools: `list_accounts`, `list_folders`, `list_mail`,
 `search_mail`, `get_message`, `list_calendars`, `list_events`
 (recurring events expanded; body text capped, no attachment contents).
+- **OAuth2 (Microsoft 365 / Outlook.com / Hotmail):** Microsoft has turned
+  off password login for these accounts; sign in with Microsoft instead.
+  In the GUI press **Add Microsoft 365 / Outlook (one click)** in Account
+  Settings, or:
+
+  ```sh
+  rustbird account outlook      # browser sign-in, account auto-created
+  rustbird sync --imap
+  ```
+
+  The account uses `outlook.office365.com` (IMAP 993 / POP3 995) and
+  `smtp.office365.com:587` (STARTTLS) with XOAUTH2. Mail only: Microsoft
+  365 has no CalDAV, so calendars are not synced for these accounts.
+
+  The Microsoft client is a *public* client (no secret). Release builds
+  bake its ID in via `RUSTBIRD_MICROSOFT_CLIENT_ID=<id> cargo build …`;
+  otherwise set `MICROSOFT_OAUTH_CLIENT_ID` (env or `<profile>/.env`). To
+  register one: Microsoft Entra admin center → App registrations → New
+  registration; supported account types "Accounts in any organizational
+  directory and personal Microsoft accounts"; platform **Mobile and desktop
+  applications** with redirect URI `http://localhost`; enable "Allow
+  public client flows"; API permissions (Office 365 Exchange Online, or
+  search "outlook.office.com"): `IMAP.AccessAsUser.All`,
+  `POP.AccessAsUser.All`, `SMTP.Send`, plus `offline_access`, `openid`,
+  `email`. Work/school tenants may require admin consent unless the app's
+  publisher is verified, and tenant admins can disable IMAP/POP/SMTP AUTH
+  per mailbox.
+
 
 Two transports, same profile data:
 

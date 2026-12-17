@@ -448,8 +448,59 @@ impl Security {
 /// `oauth.json` (mode 0600), never in accounts.json.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthConfig {
+    /// Identity provider issuing the tokens. Absent in older configs,
+    /// which were all Google.
+    #[serde(default, skip_serializing_if = "OAuthProvider::is_google")]
+    pub provider: OAuthProvider,
     pub client_id: String,
+    /// Env var holding the client secret. Empty = public client (no
+    /// secret; the norm for Microsoft desktop apps).
+    #[serde(default)]
     pub client_secret_env: String,
+}
+
+/// OAuth2 identity providers Rustbird can sign in with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OAuthProvider {
+    /// Gmail / Google Workspace.
+    #[default]
+    Google,
+    /// Microsoft 365 / Outlook.com (Entra ID v2 endpoint).
+    Microsoft,
+}
+
+impl OAuthProvider {
+    pub fn is_google(&self) -> bool {
+        *self == OAuthProvider::Google
+    }
+    /// Human-readable name for UI and messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            OAuthProvider::Google => "Google",
+            OAuthProvider::Microsoft => "Microsoft",
+        }
+    }
+    pub fn parse(s: &str) -> Option<OAuthProvider> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "google" | "gmail" => Some(OAuthProvider::Google),
+            "microsoft" | "ms" | "outlook" | "office365" | "o365" | "m365" => {
+                Some(OAuthProvider::Microsoft)
+            }
+            _ => None,
+        }
+    }
+    /// Guess the provider from a server host name (Microsoft hosted
+    /// IMAP/POP/SMTP hosts), defaulting to Google.
+    pub fn for_host(host: &str) -> OAuthProvider {
+        let h = host.trim().to_ascii_lowercase();
+        if h.ends_with("office365.com") || h.ends_with("outlook.com") || h.ends_with("office.com")
+        {
+            OAuthProvider::Microsoft
+        } else {
+            OAuthProvider::Google
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -317,6 +317,18 @@ struct AccountForm {
     error: String,
 }
 
+/// OAuth provider implied by the form's servers: Microsoft-hosted
+/// (office365 / outlook.com) → Microsoft, anything else → Google.
+fn form_oauth_provider(f: &AccountForm) -> OAuthProvider {
+    let host = [&f.imap_host, &f.smtp_host, &f.pop3_host]
+        .into_iter()
+        .map(|h| h.trim())
+        .find(|h| !h.is_empty())
+        .unwrap_or("");
+    // Strip an optional ":port".
+    OAuthProvider::for_host(host.rsplit_once(':').map_or(host, |(h, _)| h))
+}
+
 fn sec_label(s: Security) -> &'static str {
     match s {
         Security::Plain => "Plain",
@@ -689,9 +701,11 @@ impl FieldId {
             FieldId::SmtpHost => "mail.example.com:465",
             FieldId::PasswordEnv => "e.g. MYMAIL_PW (never stored)",
             FieldId::OauthClientId => {
-                "your Google client ID (blank = GOOGLE_OAUTH_CLIENT_ID env/.env)"
+                "client ID (blank = GOOGLE_/MICROSOFT_OAUTH_CLIENT_ID env/.env)"
             }
-            FieldId::OauthSecretEnv => "secret env var name (default GOOGLE_OAUTH_SECRET)",
+            FieldId::OauthSecretEnv => {
+                "secret env var (Google default GOOGLE_OAUTH_SECRET; Microsoft: blank)"
+            }
             FieldId::ExcludeFolders => "[Gmail]/All Mail, Spam (comma-separated)",
             FieldId::AcctSignature => "signature text (\\n = line break, blank = none)",
             FieldId::AcctPasswordKeychain => "keychain account name (blank = use env var)",
@@ -2395,11 +2409,14 @@ impl RustbirdApp {
             return;
         }
         if !f.oauth_client_id.trim().is_empty() {
-            if f.oauth_secret_env.trim().is_empty() {
+            // Provider follows the servers (Microsoft-hosted → Microsoft).
+            let provider = form_oauth_provider(f);
+            if f.oauth_secret_env.trim().is_empty() && provider == OAuthProvider::Google {
                 self.account_form.error = "OAuth client ID needs the secret env var name.".into();
                 return;
             }
             let oauth = OAuthConfig {
+                provider,
                 client_id: f.oauth_client_id.trim().to_string(),
                 client_secret_env: f.oauth_secret_env.trim().to_string(),
             };
@@ -2461,25 +2478,25 @@ impl RustbirdApp {
             return;
         }
         let f = &self.account_form;
-        // Blank fields: client ID from GOOGLE_OAUTH_CLIENT_ID env / <profile>/.env
-        // (your own Google Desktop OAuth client); secret env var defaults
-        // to GOOGLE_OAUTH_SECRET.
-        let client_id = if f.oauth_client_id.trim().is_empty() {
-            match rustbird_proto::oauth::env_client_id(&self.profile_dir) {
-                Some(id) => id,
-                None => {
-                    self.account_form.error = "No OAuth client ID: enter yours above, or set GOOGLE_OAUTH_CLIENT_ID in the env / <profile>/.env (see .env.example).".into();
-                    return;
-                }
+        // Provider from the server hosts (Microsoft-hosted → Microsoft,
+        // else Google). Blank fields fall back to the provider defaults:
+        // client ID from GOOGLE_/MICROSOFT_OAUTH_CLIENT_ID env / .env (or
+        // a built-in Microsoft ID); secret env GOOGLE_OAUTH_SECRET for
+        // Google, none for Microsoft (public client).
+        let provider = form_oauth_provider(f);
+        let oauth = match rustbird_app::accounts::resolve_oauth_config(
+            &self.profile_dir,
+            provider,
+            Some(f.oauth_client_id.clone()),
+            Some(f.oauth_secret_env.clone()),
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                self.account_form.error = e.to_string();
+                return;
             }
-        } else {
-            f.oauth_client_id.trim().to_string()
         };
-        let secret_env = if f.oauth_secret_env.trim().is_empty() {
-            rustbird_proto::oauth::GOOGLE_OAUTH_SECRET_ENV.to_string()
-        } else {
-            f.oauth_secret_env.trim().to_string()
-        };
+        let client_id = oauth.client_id.clone();
         let email = f.email.trim().to_string();
         let user_or_email = |u: &str| {
             if u.trim().is_empty() {
@@ -2488,10 +2505,7 @@ impl RustbirdApp {
                 u.trim().to_string()
             }
         };
-        let oauth = OAuthConfig {
-            client_id: client_id.clone(),
-            client_secret_env: secret_env.clone(),
-        };
+        let hint = email.clone();
         let mk = |host: &str, u: &str, sec: Security, def: u16| -> Option<ServerConfig> {
             server_from(host, u, sec, def, "").map(|mut c| {
                 c.oauth = Some(oauth.clone());
@@ -2524,18 +2538,25 @@ impl RustbirdApp {
         let profile_dir = self.profile_dir.clone();
         let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
-            let result = rustbird_proto::oauth::run_loopback_oauth(&client_id, &secret, |_url| {});
+            let name = provider.label();
+            let result = rustbird_proto::oauth::run_loopback_oauth(
+                provider,
+                &client_id,
+                secret.as_deref(),
+                Some(&hint),
+                |_url| {},
+            );
             let text = match result {
                 Ok(outcome) => {
                     match rustbird_app::accounts::store_tokens(&profile_dir, &cfgs, &outcome) {
-                        Ok(done) => format!("OK: Google sign-in complete ({})", done.join(", ")),
+                        Ok(done) => format!("OK: {} sign-in complete ({})", name, done.join(", ")),
                         Err(e) => format!(
-                            "ERR: Google sign-in succeeded but saving tokens failed: {}",
-                            e
+                            "ERR: {} sign-in succeeded but saving tokens failed: {}",
+                            name, e
                         ),
                     }
                 }
-                Err(e) => format!("ERR: Google sign-in failed: {}", e),
+                Err(e) => format!("ERR: {} sign-in failed: {}", name, e),
             };
             let _ = tx.send(PendingResult {
                 text,
@@ -2544,27 +2565,38 @@ impl RustbirdApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Google sign-in…".to_string();
+        self.pending_label = format!("{} sign-in…", provider.label());
         self.set_status("Waiting for browser sign-in (complete it in your browser)…");
         self.start_poll(cx);
     }
 
-    /// One-click Gmail: browser sign-in, then auto-create the account
-    /// (email from the ID token, Gmail hosts, \[Gmail\]/All Mail excluded).
-    /// Uses the client-ID field, else GOOGLE_OAUTH_CLIENT_ID env/.env.
-    fn start_gmail_oneclick(&mut self, cx: &mut Context<Self>) {
+    /// One-click account: browser sign-in, then auto-create the account
+    /// (email from the ID token, provider hosts; Gmail excludes
+    /// \[Gmail\]/All Mail). Uses the client-ID field, else the provider
+    /// default (GOOGLE_/MICROSOFT_OAUTH_CLIENT_ID env/.env, or a built-in
+    /// Microsoft ID).
+    fn start_oauth_oneclick(&mut self, provider: OAuthProvider, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
         }
         let f = &self.account_form;
-        let setup = rustbird_app::accounts::GmailSetup {
-            client_id: Some(f.oauth_client_id.clone()),
-            client_secret_env: Some(f.oauth_secret_env.clone()),
+        // The OAuth fields belong to whatever provider the form's servers
+        // point at; only reuse them for that same provider.
+        let use_fields = form_oauth_provider(f) == provider;
+        let field = |v: &str| use_fields.then(|| v.to_string());
+        let setup = rustbird_app::accounts::OAuthSetup {
+            provider,
+            client_id: field(&f.oauth_client_id),
+            client_secret_env: field(&f.oauth_secret_env),
             email_fallback: Some(f.email.clone()),
             name: Some(f.name.clone()),
             include_all_mail: false,
         };
-        let signin = match rustbird_app::accounts::prepare_gmail(&self.profile_dir, setup) {
+        let kind = match provider {
+            OAuthProvider::Google => "Gmail",
+            OAuthProvider::Microsoft => "Microsoft",
+        };
+        let signin = match rustbird_app::accounts::prepare_oauth_account(&self.profile_dir, setup) {
             Ok(s) => s,
             Err(e) => {
                 self.account_form.error = e.to_string();
@@ -2575,10 +2607,10 @@ impl RustbirdApp {
         thread::spawn(move || {
             let text = match signin.run(|_url| {}) {
                 Ok(acc) => format!(
-                    "OK: Gmail account {} added — press Get Messages to sync",
-                    acc.email
+                    "OK: {} account {} added — press Get Messages to sync",
+                    kind, acc.email
                 ),
-                Err(e) => format!("ERR: Gmail sign-in failed: {}", e),
+                Err(e) => format!("ERR: {} sign-in failed: {}", kind, e),
             };
             let _ = tx.send(PendingResult {
                 text,
@@ -2587,7 +2619,7 @@ impl RustbirdApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Gmail sign-in…".to_string();
+        self.pending_label = format!("{} sign-in…", kind);
         self.set_status("Waiting for browser sign-in (complete it in your browser)…");
         self.start_poll(cx);
     }
@@ -5416,13 +5448,15 @@ impl RustbirdApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .gap_2()
                     .child(self.button("acct-add", "Add / Save account", BtnStyle::Primary, true, cx, |app, _cx| app.add_account_from_form()))
-                    .child(self.button("acct-oauth", "Sign in with Google (OAuth)…", BtnStyle::Normal, self.pending.is_none(), cx, |app, cx| app.start_oauth_signin(cx)))
-                    .child(self.button("acct-gmail", "Add Gmail (one click)", BtnStyle::Primary, self.pending.is_none(), cx, |app, cx| app.start_gmail_oneclick(cx))),
+                    .child(self.button("acct-oauth", &format!("Sign in with {} (OAuth)…", form_oauth_provider(&self.account_form).label()), BtnStyle::Normal, self.pending.is_none(), cx, |app, cx| app.start_oauth_signin(cx)))
+                    .child(self.button("acct-gmail", "Add Gmail (one click)", BtnStyle::Primary, self.pending.is_none(), cx, |app, cx| app.start_oauth_oneclick(OAuthProvider::Google, cx)))
+                    .child(self.button("acct-microsoft", "Add Microsoft 365 / Outlook (one click)", BtnStyle::Primary, self.pending.is_none(), cx, |app, cx| app.start_oauth_oneclick(OAuthProvider::Microsoft, cx))),
             )
             .child(div().text_xs().text_color(p.muted).child("The password itself is read from the named environment variable at sync/send time and is never written to disk."))
-            .child(div().text_xs().text_color(p.muted).child("Gmail sign-in needs your own Google OAuth client: set GOOGLE_OAUTH_CLIENT_ID + GOOGLE_OAUTH_SECRET in the env or <profile>/.env (see .env.example), or fill the OAuth fields above. Tokens in <profile>/oauth.json (0600)."));
+            .child(div().text_xs().text_color(p.muted).child("Gmail sign-in needs your own Google OAuth client: set GOOGLE_OAUTH_CLIENT_ID + GOOGLE_OAUTH_SECRET in the env or <profile>/.env (see .env.example), or fill the OAuth fields above. Microsoft sign-in (Microsoft 365, Outlook.com, Hotmail) uses the client ID built into this build, or MICROSOFT_OAUTH_CLIENT_ID; mail only, calendars are not synced. Tokens in <profile>/oauth.json (0600)."));
         self.overlay_shell(
             "Account Settings",
             720.0,

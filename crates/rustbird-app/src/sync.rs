@@ -210,7 +210,13 @@ pub fn sync_accounts(
         }
         let calendar = match opts.calendar {
             CalendarSync::Off => false,
-            CalendarSync::OAuthAccounts => acc.imap.as_ref().is_some_and(|c| c.oauth.is_some()),
+            // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
+            // needed), so Microsoft-signed-in accounts skip calendar sync.
+            CalendarSync::OAuthAccounts => acc
+                .imap
+                .as_ref()
+                .and_then(|c| c.oauth.as_ref())
+                .is_some_and(|o| o.provider.is_google()),
             CalendarSync::Required => true,
         };
         if calendar {
