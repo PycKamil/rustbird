@@ -125,6 +125,9 @@ For a bundled macOS app (Dock/Finder icon from
 open target/release/Rustbird.app
 ```
 
+Signed and notarized release builds come from `scripts/release.sh`; see
+[docs/RELEASING.md](docs/RELEASING.md).
+
 Regenerate the icon assets from the source artwork with
 `packaging/macos/generate-icons.py`.
 

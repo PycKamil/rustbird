@@ -635,6 +635,105 @@ pub fn local_folder_for_remote(remote: &str) -> String {
     segs.join("/")
 }
 
+/// Local folder name for each remote IMAP folder of one account, from
+/// the server's LIST (`(name, attributes)`). Like Thunderbird, the
+/// account's special folders are the local special folders: a remote
+/// folder with a special-use attribute (RFC 6154 `\Sent`, `\Drafts`,
+/// `\Trash`, `\Junk`, `\Archive`; Gmail sends them) maps to local
+/// Sent/Drafts/Trash/Junk/Archive, so `[Gmail]/Sent Mail` is the local
+/// Sent folder rather than a second one. Servers without special-use
+/// attributes fall back to well-known names (`Sent Items`, `Spam`, …),
+/// but only for top-level folders or direct children of INBOX or
+/// `[Gmail]`/`[Google Mail]`, and only for roles no attribute claimed.
+/// Each role maps at most one remote folder; everything else keeps
+/// [`local_folder_for_remote`].
+pub fn map_remote_folders(remote: &[(String, String)]) -> Vec<(String, String)> {
+    let role_of_attr = |attrs: &str| -> Option<SpecialFolder> {
+        let a = attrs.to_ascii_lowercase();
+        let has = |t: &str| a.split_whitespace().any(|w| w == t);
+        if has("\\sent") {
+            Some(SpecialFolder::Sent)
+        } else if has("\\drafts") {
+            Some(SpecialFolder::Drafts)
+        } else if has("\\trash") {
+            Some(SpecialFolder::Trash)
+        } else if has("\\junk") {
+            Some(SpecialFolder::Junk)
+        } else if has("\\archive") {
+            Some(SpecialFolder::Archive)
+        } else {
+            None
+        }
+    };
+    let role_by_name = |name: &str| -> Option<SpecialFolder> {
+        let segs: Vec<&str> = name.split('/').collect();
+        let parent_ok = match segs.as_slice() {
+            [_] => true,
+            [p, _] => {
+                let p = p.to_ascii_lowercase();
+                p == "inbox" || p == "[gmail]" || p == "[google mail]"
+            }
+            _ => false,
+        };
+        match special_folder(name)? {
+            SpecialFolder::Inbox | SpecialFolder::Outbox => None,
+            r if parent_ok => Some(r),
+            _ => None,
+        }
+    };
+    let local_of = |r: SpecialFolder| match r {
+        SpecialFolder::Sent => FOLDER_SENT,
+        SpecialFolder::Drafts => FOLDER_DRAFTS,
+        SpecialFolder::Trash => FOLDER_TRASH,
+        SpecialFolder::Junk => FOLDER_JUNK,
+        SpecialFolder::Archive => FOLDER_ARCHIVE,
+        SpecialFolder::Inbox => FOLDER_INBOX,
+        SpecialFolder::Outbox => FOLDER_OUTBOX,
+    };
+    let mut claimed: Vec<SpecialFolder> = Vec::new();
+    let mut by_attr: Vec<Option<SpecialFolder>> = Vec::with_capacity(remote.len());
+    for (_, attrs) in remote {
+        let r = role_of_attr(attrs).filter(|r| !claimed.contains(r));
+        if let Some(r) = r {
+            claimed.push(r);
+        }
+        by_attr.push(r);
+    }
+    let roles: Vec<Option<SpecialFolder>> = remote
+        .iter()
+        .zip(by_attr)
+        .map(|((name, _), attr_role)| {
+            attr_role.or_else(|| {
+                let r = role_by_name(name).filter(|r| !claimed.contains(r))?;
+                claimed.push(r);
+                Some(r)
+            })
+        })
+        .collect();
+    let special_locals: Vec<&str> = claimed.iter().map(|r| local_of(*r)).collect();
+    remote
+        .iter()
+        .zip(roles)
+        .map(|((name, _), role)| {
+            let local = match role {
+                Some(r) => local_of(r).to_string(),
+                None => {
+                    let l = local_folder_for_remote(name);
+                    // A plain folder whose name equals a special folder
+                    // another remote folder already fills (a Gmail label
+                    // called "Sent") gets its own local folder.
+                    if special_locals.iter().any(|s| s.eq_ignore_ascii_case(&l)) {
+                        format!("{} (folder)", l)
+                    } else {
+                        l
+                    }
+                }
+            };
+            (name.clone(), local)
+        })
+        .collect()
+}
+
 /// Profile directory resolution: explicit > $RUSTBIRD_HOME > ~/.rustbird.
 pub fn resolve_profile_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -1307,6 +1406,65 @@ mod tests {
         );
         assert_eq!(local_folder_for_remote("a.b/c.d"), "a_b/c_d");
         assert_eq!(local_folder_for_remote("INBOX/Sub"), "INBOX/Sub");
+    }
+
+    #[test]
+    fn special_use_folders_map_to_local_specials() {
+        let l = |v: &[(&str, &str)]| {
+            let remote: Vec<(String, String)> = v
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            map_remote_folders(&remote)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>()
+        };
+        // Gmail: special-use attributes win; labels stay nested.
+        assert_eq!(
+            l(&[
+                ("INBOX", "\\HasNoChildren"),
+                ("[Gmail]/Sent Mail", "\\HasNoChildren \\Sent"),
+                ("[Gmail]/Drafts", "\\Drafts \\HasNoChildren"),
+                ("[Gmail]/Bin", "\\HasNoChildren \\Trash"),
+                ("[Gmail]/Spam", "\\HasNoChildren \\Junk"),
+                ("[Gmail]/Important", "\\HasNoChildren \\Important"),
+                ("[Gmail]/Starred", "\\Flagged \\HasNoChildren"),
+                ("Sent", "\\HasNoChildren"),
+                ("JIRA", "\\HasNoChildren"),
+            ]),
+            vec![
+                "Inbox",
+                "Sent",
+                "Drafts",
+                "Trash",
+                "Junk",
+                "[Gmail]/Important",
+                "[Gmail]/Starred",
+                "Sent (folder)",
+                "JIRA",
+            ]
+        );
+        // No special-use attributes: well-known names, top level or
+        // under INBOX only; nested look-alikes stay where they are.
+        assert_eq!(
+            l(&[
+                ("INBOX", ""),
+                ("INBOX/Sent Items", ""),
+                ("Deleted Items", ""),
+                ("Projects/Sent", ""),
+                ("Spam", ""),
+                ("Junk", ""),
+            ]),
+            vec![
+                "Inbox",
+                "Sent",
+                "Trash",
+                "Projects/Sent",
+                "Junk",
+                "Junk (folder)"
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]

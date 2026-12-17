@@ -17,7 +17,7 @@ by design or pending.
 
 | Item | Status | Notes |
 |---|---|---|
-| Accounts, identities, special-folder recognition | Done | Thunderbird/Gmail spellings recognised (`Sent Items`, `[Gmail]/Sent Mail`, `Spam`, …); passwords referenced by env-var name only (see Security & platform) |
+| Accounts, identities, special-folder recognition | Done | IMAP special-use folders (RFC 6154 `\Sent`/`\Drafts`/`\Trash`/`\Junk`/`\Archive`) sync into the local Sent/Drafts/Trash/Junk/Archive instead of separate copies (`map_remote_folders`); servers without special-use fall back to Thunderbird/Gmail spellings (`Sent Items`, `[Gmail]/Sent Mail`, `Spam`, …) at the top level or under INBOX/`[Gmail]`; passwords referenced by env-var name only (see Security & platform) |
 | Maildir store, folder CRUD, move/copy/delete-to-Trash/expunge, flags | Done | Real Maildir (`cur/new/tmp`, `:2,SF` flags: seen/answered/flagged/deleted/draft) |
 | mbox import/export | Done | Split/join with `>From` escaping; the migration path from Thunderbird's default mbox folders |
 | Nested local folder hierarchy | Done | Maildir++ encoding: display path `A/B/C` lives in `.A.B.C/` (flat folders keep legacy `.Name` dirs; Inbox undotted); IMAP sync preserves the remote hierarchy (`local_folder_for_remote`), so `A/C` and `B/C` no longer collide; parents without their own folder dir are virtual; leaf folders downloaded by pre-nesting syncs stay top-level |

@@ -176,6 +176,34 @@ fn fmt_size(n: u64) -> String {
     }
 }
 
+/// One row of the folder pane: a real folder (index into the list) or
+/// a group header for a parent path that is not a folder itself (e.g.
+/// Gmail's non-selectable `[Gmail]`), so nested folders never look
+/// like children of the folder drawn above them.
+#[derive(Debug, PartialEq, Eq)]
+enum FolderRow {
+    Folder(usize),
+    Group(String),
+}
+
+fn folder_rows(names: &[&str]) -> Vec<FolderRow> {
+    let mut out = Vec::with_capacity(names.len());
+    let mut shown: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (i, name) in names.iter().enumerate() {
+        let segs: Vec<&str> = name.split('/').collect();
+        for d in 1..segs.len() {
+            let parent = segs[..d].join("/");
+            let is_folder = names.iter().any(|n| n.eq_ignore_ascii_case(&parent));
+            if !is_folder && shown.insert(parent.to_ascii_lowercase()) {
+                out.push(FolderRow::Group(parent));
+            }
+        }
+        shown.insert(name.to_ascii_lowercase());
+        out.push(FolderRow::Folder(i));
+    }
+    out
+}
+
 #[derive(Clone, Default)]
 struct FolderInfo {
     name: String,
@@ -3184,7 +3212,42 @@ impl RustbirdApp {
         let p = palette(cx);
         let has_account = !self.profile.accounts.is_empty();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        for f in &self.folders {
+        let names: Vec<&str> = self.folders.iter().map(|f| f.name.as_str()).collect();
+        for entry in folder_rows(&names) {
+            let f = match entry {
+                FolderRow::Folder(i) => &self.folders[i],
+                FolderRow::Group(path) => {
+                    let depth = path.matches('/').count();
+                    let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .pl(px(10.0 + depth as f32 * 16.0))
+                            .pr(px(10.0))
+                            .h(px(34.0))
+                            .flex_none()
+                            .child(
+                                Icon::new(KitIcon::Folder)
+                                    .size(px(16.0))
+                                    .text_color(p.muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(label),
+                            )
+                            .into_any_element(),
+                    );
+                    continue;
+                }
+            };
             let selected = f.name == self.selected_folder;
             let name = f.name.clone();
             let depth = f.name.matches('/').count();
@@ -6243,6 +6306,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.sync_interval_minutes, 10);
+    }
+
+    #[test]
+    fn folder_rows_add_headers_for_missing_parents() {
+        use FolderRow::*;
+        assert_eq!(
+            folder_rows(&[
+                "Inbox",
+                "JIRA",
+                "[Gmail]/Important",
+                "[Gmail]/Starred",
+                "A",
+                "A/B",
+                "X/Y/Z"
+            ]),
+            vec![
+                Folder(0),
+                Folder(1),
+                Group("[Gmail]".into()),
+                Folder(2),
+                Folder(3),
+                Folder(4),
+                Folder(5),
+                Group("X".into()),
+                Group("X/Y".into()),
+                Folder(6),
+            ]
+        );
     }
 
     #[test]

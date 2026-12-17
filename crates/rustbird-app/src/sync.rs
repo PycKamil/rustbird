@@ -365,6 +365,9 @@ fn sync_imap(
         }
     }
     let mut counts = NewMail::default();
+    // Remote → local folder names (special-use folders become the
+    // local Sent/Drafts/Trash/Junk/Archive; see map_remote_folders).
+    let local_names: HashMap<String, String> = map_remote_folders(&remote).into_iter().collect();
     for (rf, flags) in &remote {
         if folder_excluded(rf, &acc.sync_exclude_folders) {
             continue;
@@ -372,7 +375,10 @@ fn sync_imap(
         if flags.to_ascii_lowercase().contains("\\noselect") {
             continue;
         }
-        let local = local_folder_for_remote(rf);
+        let local = local_names
+            .get(rf)
+            .cloned()
+            .unwrap_or_else(|| local_folder_for_remote(rf));
         if !store.folder_exists(&local) {
             store.create_folder(&local)?;
         }
