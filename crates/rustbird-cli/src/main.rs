@@ -181,7 +181,7 @@ PROFILE / ACCOUNTS
       [--pop3 HOST[:PORT] --pop3-user U]
       [--smtp HOST[:PORT] --smtp-user U] [--smtp-security ...]
       [--password-env VAR]          password read from env VAR, never stored
-      [--password-keychain ACCT]    store password in macOS Keychain under ACCT
+      [--password-keychain ACCT]    store password in the OS keychain under ACCT
                                     (from --password-env / --password / --password-stdin)
       [--oauth-client-id ID --oauth-client-secret-env VAR]   XOAUTH2 (Gmail); no client
                                     ships with Rustbird — ID/secret come from the env

@@ -516,7 +516,8 @@ pub struct ServerConfig {
     pub password_env: Option<String>,
     /// Keychain item account name (service `rustbird`) holding the
     /// password in the OS login manager (macOS Keychain via the
-    /// `security` tool). Resolution order: env var, then keychain.
+    /// `security` tool, Secret Service on Linux, Credential Manager on
+    /// Windows). Resolution order: env var, then keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_keychain: Option<String>,
     /// When set, authenticate with XOAUTH2 bearer tokens instead of the
@@ -542,15 +543,24 @@ impl ServerConfig {
 /// Keychain service name for all Rustbird login items.
 const KEYCHAIN_SERVICE: &str = "rustbird";
 
+#[cfg(target_os = "macos")]
 fn security_bin() -> String {
     std::env::var("RUSTBIRD_SECURITY_BIN").unwrap_or_else(|_| "/usr/bin/security".to_string())
 }
 
-/// Read a password from the macOS login keychain
-/// (`security find-generic-password -a <account> -s rustbird -w`).
-/// `None` on non-macOS platforms, missing items, or any failure.
+/// Read a password from the OS login manager: the macOS login keychain
+/// (`security find-generic-password -a <account> -s rustbird -w`), the
+/// Secret Service on Linux, Credential Manager on Windows.
+/// `None` on other platforms, missing items, or any failure.
 fn keychain_get(account: &str) -> Option<String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        keyring::Entry::new(KEYCHAIN_SERVICE, account)
+            .and_then(|e| e.get_password())
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = account;
         None
@@ -581,15 +591,21 @@ fn keychain_get(account: &str) -> Option<String> {
     }
 }
 
-/// Store (or update) a password in the macOS login keychain.
-/// Errors on non-macOS platforms.
+/// Store (or update) a password in the OS login manager (see
+/// [`keychain_get`]). Errors on platforms without one.
 pub fn keychain_set(account: &str, password: &str) -> std::io::Result<()> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        keyring::Entry::new(KEYCHAIN_SERVICE, account)
+            .and_then(|e| e.set_password(password))
+            .map_err(|e| std::io::Error::other(format!("keyring store failed: {}", e)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (account, password);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "keychain storage is macOS-only for now",
+            "no OS password store on this platform",
         ))
     }
     #[cfg(target_os = "macos")]
@@ -806,6 +822,12 @@ pub fn resolve_profile_dir(explicit: Option<&Path>) -> PathBuf {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
+    }
+    // Windows rarely sets HOME: use %APPDATA%\Rustbird (roaming
+    // profile data, like Thunderbird's %APPDATA%\Thunderbird).
+    #[cfg(windows)]
+    if let Some(a) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
+        return PathBuf::from(a).join("Rustbird");
     }
     match std::env::var_os("HOME") {
         Some(h) => PathBuf::from(h).join(".rustbird"),

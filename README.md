@@ -125,8 +125,14 @@ For a bundled macOS app (Dock/Finder icon from
 open target/release/Rustbird.app
 ```
 
-Signed and notarized release builds come from `scripts/release.sh`; see
-[docs/RELEASING.md](docs/RELEASING.md).
+Signed and notarized macOS release builds come from
+`scripts/release.sh`; Linux and Windows builds from the GitHub Actions
+release workflow. See [docs/RELEASING.md](docs/RELEASING.md).
+
+Building on Linux needs the GPUI and keyring system libraries, e.g. on
+Debian/Ubuntu: `pkg-config clang libxkbcommon-x11-dev libwayland-dev
+libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev
+libdbus-1-dev` (the full list is in `.github/workflows/release.yml`).
 
 Regenerate the icon assets from the source artwork with
 `packaging/macos/generate-icons.py`.
@@ -246,9 +252,11 @@ from Thunderbird's default mbox folders.
 
 - Passwords are **never written to the profile**: accounts reference
   them by environment-variable name (`--password-env VAR`, checked
-  first) or by macOS Keychain item name (`--password-keychain ACCT`
+  first) or by OS keychain item name (`--password-keychain ACCT`
   in the CLI, keychain fields in GUI Account Settings; service
-  `rustbird`, via the `security` tool). Non-macOS: env-var only.
+  `rustbird`): the macOS Keychain via the `security` tool, the Secret
+  Service (GNOME Keyring / KWallet) on Linux, Credential Manager on
+  Windows.
 - Implicit TLS (ports 993/995/465) via `native-tls`; STARTTLS
   (`starttls` security) upgrades the plain connection after the
   greeting via `rustls` (IMAP CAPABILITY / POP3 STLS / SMTP EHLO

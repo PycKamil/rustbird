@@ -1,0 +1,130 @@
+# Linux and Windows release builds. macOS builds are made locally with
+# scripts/release.sh (signed + notarized through the Xcode account).
+# See docs/RELEASING.md.
+#
+# - Pushing a v* tag builds every platform and attaches the archives and
+#   SHA256SUMS-linux-windows.txt to that tag's GitHub release, creating
+#   it as a draft if it does not exist yet.
+# - Run manually (Actions → Release → Run workflow) to build without
+#   publishing; the archives are then kept as workflow-run artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 keeps the glibc baseline at 2.35 for older distros.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-arm64 }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, platform: windows-x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # GPUI (X11/Wayland/fontconfig/Vulkan), native-tls (OpenSSL),
+          # keyring (libdbus for the Secret Service).
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang cmake \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxi-dev \
+            libfontconfig-dev libfreetype-dev libvulkan-dev libasound2-dev \
+            libzstd-dev libssl-dev libdbus-1-dev
+
+      - name: Name the release
+        id: name
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            name="${GITHUB_REF_NAME#v}"
+          else
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            name="$version-dev.${GITHUB_SHA::7}"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: cargo build --release --locked -p rustbird-cli -p rustbird-gui --target ${{ matrix.target }}
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          name="Rustbird-${{ steps.name.outputs.name }}-${{ matrix.platform }}"
+          out="target/${{ matrix.target }}/release"
+          mkdir -p "dist/$name"
+          cp "$out/rustbird-gui" "$out/rustbird" "dist/$name/"
+          cp packaging/linux/install.sh packaging/linux/org.rustbird.Rustbird.desktop \
+             packaging/linux/org.rustbird.Rustbird.png LICENSE NOTICE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          name="Rustbird-${{ steps.name.outputs.name }}-${{ matrix.platform }}"
+          out="target/${{ matrix.target }}/release"
+          mkdir -p "dist/$name"
+          cp "$out/rustbird-gui.exe" "$out/rustbird.exe" LICENSE NOTICE "dist/$name/"
+          (cd dist && 7z a -tzip -bso0 "$name.zip" "$name")
+          rm -rf "dist/$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Attach to GitHub release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload to release ${{ github.ref_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum ./* | sed 's| \./| |' > SHA256SUMS-linux-windows.txt
+          cat SHA256SUMS-linux-windows.txt
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # Labelled versions (v1.2.3-alpha) are pre-releases.
+            case "$TAG" in *-*) pre=--prerelease ;; *) pre= ;; esac
+            version="${TAG#v}"
+            gh release create "$TAG" --draft $pre --verify-tag \
+              --title "Rustbird ${version/-/ }" --notes ""   # v0.3.0-alpha -> "Rustbird 0.3.0 alpha"
+          fi
+          gh release upload "$TAG" ./* --clobber

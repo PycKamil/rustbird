@@ -8,3 +8,12 @@ description.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+
+# OS login manager for stored passwords. macOS uses the `security` tool
+# (no dependency); elsewhere the keyring crate: Secret Service (GNOME
+# Keyring / KWallet, via libdbus) on Linux, Credential Manager on Windows.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }

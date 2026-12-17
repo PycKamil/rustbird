@@ -13,6 +13,9 @@
 //! pane left, message list centre, reading pane right, status bar bottom.
 //! Compose, address book, and account settings are modal overlays.
 
+// Release builds on Windows are GUI-subsystem apps (no console window).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod calendar_view;
 mod compose;
 mod filters_view;
@@ -709,7 +712,7 @@ impl FieldId {
             FieldId::ExcludeFolders => "[Gmail]/All Mail, Spam (comma-separated)",
             FieldId::AcctSignature => "signature text (\\n = line break, blank = none)",
             FieldId::AcctPasswordKeychain => "keychain account name (blank = use env var)",
-            FieldId::AcctPassword => "password (stored only in macOS Keychain)",
+            FieldId::AcctPassword => "password (stored only in the system keychain)",
             FieldId::CalNewName => "New calendar…",
             FieldId::CalTitle => "Add a title",
             FieldId::CalDate => "YYYY-MM-DD",
@@ -6422,6 +6425,9 @@ fn open_main_window(profile_dir: PathBuf, cx: &mut App, startup_rx: Option<Recei
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Wayland app_id / X11 WM_CLASS: matches the Linux desktop
+            // entry (packaging/linux/org.rustbird.Rustbird.desktop).
+            app_id: Some("org.rustbird.Rustbird".into()),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(SharedString::from("Rustbird")),
                 ..TitleBar::title_bar_options()

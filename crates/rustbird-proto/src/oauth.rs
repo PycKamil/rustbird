@@ -645,12 +645,19 @@ fn decode_chunked(s: &str) -> String {
 // ---------------------------------------------------------------- loopback flow
 
 fn open_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
+    // Windows: url.dll's handler opens the default browser without a
+    // shell, so the `&`s in the authorization URL are not interpreted
+    // (as they would be by `cmd /c start`).
+    let mut cmd = if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
     } else {
-        "xdg-open"
+        std::process::Command::new("xdg-open")
     };
-    let _ = std::process::Command::new(opener)
+    let _ = cmd
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

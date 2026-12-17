@@ -2,6 +2,11 @@
 # Build Rustbird.app (macOS bundle with the application icon) into
 # target/release/Rustbird.app.
 #
+# Target:
+#   RUSTBIRD_TARGET=TRIPLE       cross-build for that Rust target (e.g.
+#                                x86_64-apple-darwin); the app then goes to
+#                                target/TRIPLE/release/Rustbird.app
+#
 # Signing:
 #   default                      ad-hoc signature, for local use
 #   RUSTBIRD_SIGN_IDENTITY=ID    sign with that identity (e.g. "Developer ID
@@ -19,12 +24,18 @@ cd "$(dirname "$0")/.."
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$VERSION" ] || { echo "error: no version in Cargo.toml" >&2; exit 1; }
 
-cargo build --release -p rustbird-gui
+if [ -n "${RUSTBIRD_TARGET:-}" ]; then
+    cargo build --release -p rustbird-gui --target "$RUSTBIRD_TARGET"
+    OUT_DIR="target/$RUSTBIRD_TARGET/release"
+else
+    cargo build --release -p rustbird-gui
+    OUT_DIR="target/release"
+fi
 
-APP="target/release/Rustbird.app"
+APP="$OUT_DIR/Rustbird.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/rustbird-gui "$APP/Contents/MacOS/rustbird-gui"
+cp "$OUT_DIR/rustbird-gui" "$APP/Contents/MacOS/rustbird-gui"
 cp crates/rustbird-gui/assets/icon.icns "$APP/Contents/Resources/icon.icns"
 cp LICENSE NOTICE "$APP/Contents/Resources/"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
