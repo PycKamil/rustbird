@@ -14,7 +14,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "0.2.1"
+version = "0.3.0"
 license = "MPL-2.0"
 description = "Rustbird: an independent Rust mail client (mail engine core)"
 
