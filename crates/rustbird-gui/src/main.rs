@@ -43,7 +43,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::ContextMenuExt,
     switch::Switch,
-    theme::{Theme, ThemeMode},
+    theme::{Theme, ThemeConfig, ThemeMode},
     ActiveTheme, Disableable, Icon, Sizable, TitleBar,
 };
 use rustbird_app::sync::{CalendarSync, SyncEvent, SyncOptions};
@@ -91,6 +91,183 @@ fn app_icon(id: &'static str, size_px: f32, radius_px: f32) -> gpui::Stateful<gp
         .object_fit(ObjectFit::Cover)
 }
 
+// ---------------------------------------------------------------- commands
+/// Menu-bar commands. Each is an Action so the menu, its shortcut and any
+/// button share one handler; the root view registers a handler only while
+/// the command applies, which is also what enables its menu item.
+mod cmd {
+    gpui::actions!(
+        rustbird,
+        [
+            About,
+            OpenSettings,
+            Quit,
+            HideApp,
+            HideOthers,
+            ShowAll,
+            NewMessage,
+            ImportMailboxes,
+            ExportMailbox,
+            CloseWindow,
+            FindInFolder,
+            TogglePlainText,
+            ToggleHtmlSource,
+            ShowMail,
+            ShowCalendar,
+            GetNewMail,
+            MarkAllRead,
+            ApplyRules,
+            NewFolder,
+            DeleteFolder,
+            Reply,
+            ReplyAll,
+            Forward,
+            Archive,
+            MoveToJunk,
+            DeleteMessage,
+            ToggleFlag,
+            ToggleRead,
+            Minimize,
+            Zoom,
+            ShowContacts,
+        ]
+    );
+}
+
+/// Key context of the main view; plain-key bindings (Delete) live here so
+/// a focused text field, a deeper context, always wins them.
+const MAIN_CONTEXT: &str = "Rustbird";
+
+/// Shortcuts follow Apple Mail. Bindings also label the menu items.
+fn bind_command_keys(cx: &mut App) {
+    use gpui::KeyBinding;
+    let ctx = Some(MAIN_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", cmd::Quit, None),
+        KeyBinding::new("cmd-,", cmd::OpenSettings, None),
+        KeyBinding::new("cmd-h", cmd::HideApp, None),
+        KeyBinding::new("alt-cmd-h", cmd::HideOthers, None),
+        KeyBinding::new("cmd-n", cmd::NewMessage, None),
+        KeyBinding::new("cmd-w", cmd::CloseWindow, None),
+        KeyBinding::new("cmd-f", cmd::FindInFolder, None),
+        KeyBinding::new("alt-cmd-u", cmd::ToggleHtmlSource, None),
+        KeyBinding::new("cmd-1", cmd::ShowMail, None),
+        KeyBinding::new("cmd-2", cmd::ShowCalendar, None),
+        KeyBinding::new("shift-cmd-n", cmd::GetNewMail, None),
+        KeyBinding::new("alt-cmd-l", cmd::ApplyRules, None),
+        KeyBinding::new("cmd-r", cmd::Reply, None),
+        KeyBinding::new("shift-cmd-r", cmd::ReplyAll, None),
+        KeyBinding::new("shift-cmd-f", cmd::Forward, None),
+        KeyBinding::new("ctrl-cmd-a", cmd::Archive, None),
+        KeyBinding::new("shift-cmd-j", cmd::MoveToJunk, None),
+        KeyBinding::new("backspace", cmd::DeleteMessage, ctx),
+        KeyBinding::new("delete", cmd::DeleteMessage, ctx),
+        KeyBinding::new("shift-cmd-l", cmd::ToggleFlag, None),
+        KeyBinding::new("shift-cmd-u", cmd::ToggleRead, None),
+        KeyBinding::new("cmd-m", cmd::Minimize, None),
+        KeyBinding::new("alt-cmd-c", cmd::ShowContacts, None),
+    ]);
+    cx.on_action(|_: &cmd::Quit, cx| cx.quit());
+    cx.on_action(|_: &cmd::HideApp, cx| cx.hide());
+    cx.on_action(|_: &cmd::HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &cmd::ShowAll, cx| cx.unhide_other_apps());
+}
+
+/// Menu-bar state that changes item labels or check marks.
+#[derive(Clone, Copy, PartialEq)]
+struct MenuState {
+    view: AppView,
+    plain_text: bool,
+    html_source: bool,
+}
+
+/// The macOS menu bar, laid out like Apple Mail's. Rarely used commands
+/// (import, export, rules, folders) live here instead of on screen.
+fn app_menus(st: MenuState) -> Vec<gpui::Menu> {
+    use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
+    use gpui_kit::component::input as edit;
+    vec![
+        Menu::new("Rustbird").items([
+            MenuItem::action("About Rustbird", cmd::About),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", cmd::OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Rustbird", cmd::HideApp),
+            MenuItem::action("Hide Others", cmd::HideOthers),
+            MenuItem::action("Show All", cmd::ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Rustbird", cmd::Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("New Message", cmd::NewMessage),
+            MenuItem::separator(),
+            MenuItem::action("Import Mailboxes…", cmd::ImportMailboxes),
+            MenuItem::action("Export Mailbox…", cmd::ExportMailbox),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", cmd::CloseWindow),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", edit::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", edit::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", edit::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", edit::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", edit::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", edit::SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", cmd::FindInFolder),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Mail", cmd::ShowMail).checked(st.view == AppView::Mail),
+            MenuItem::action("Calendar", cmd::ShowCalendar).checked(st.view == AppView::Calendar),
+            MenuItem::separator(),
+            MenuItem::action("Plain Text Only", cmd::TogglePlainText).checked(st.plain_text),
+            MenuItem::action("HTML Source", cmd::ToggleHtmlSource).checked(st.html_source),
+        ]),
+        Menu::new("Mailbox").items([
+            MenuItem::action("Get New Mail", cmd::GetNewMail),
+            MenuItem::separator(),
+            MenuItem::action("Mark All as Read", cmd::MarkAllRead),
+            MenuItem::action("Apply Rules", cmd::ApplyRules),
+            MenuItem::separator(),
+            MenuItem::action("New Folder…", cmd::NewFolder),
+            MenuItem::action("Delete Folder…", cmd::DeleteFolder),
+        ]),
+        Menu::new("Message").items([
+            MenuItem::action("Reply", cmd::Reply),
+            MenuItem::action("Reply All", cmd::ReplyAll),
+            MenuItem::action("Forward", cmd::Forward),
+            MenuItem::separator(),
+            MenuItem::action("Archive", cmd::Archive),
+            MenuItem::action("Move to Junk", cmd::MoveToJunk),
+            MenuItem::action("Delete", cmd::DeleteMessage),
+            MenuItem::separator(),
+            MenuItem::action("Flag", cmd::ToggleFlag),
+            MenuItem::action("Mark as Read / Unread", cmd::ToggleRead),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", cmd::Minimize),
+            MenuItem::action("Zoom", cmd::Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Contacts", cmd::ShowContacts),
+        ]),
+    ]
+}
+
+// ------------------------------------------------------------------ layout
+/// Fixed pane widths in logical px. One source for the layout and for the
+/// text-fit budgets (`ellipsize`/`wrap_line`) that must agree with it. The
+/// reading pane takes the surplus.
+const RAIL_W: f32 = 68.0;
+const FOLDER_PANE_W: f32 = 220.0;
+const LIST_PANE_W: f32 = 340.0;
+/// Settings sheet size, shared by its General and Accounts tabs so
+/// switching tabs doesn't resize the sheet.
+const SETTINGS_W: f32 = 720.0;
+const SETTINGS_H: f32 = 640.0;
+
 // ------------------------------------------------------------------ palette
 /// Theme-aware colours, resolved from the active GPUI Kit theme each render
 /// (system light/dark included) instead of hardcoded hex values.
@@ -104,6 +281,8 @@ struct Palette {
     hover: Hsla,
     danger: Hsla,
     danger_bg: Hsla,
+    warning: Hsla,
+    success: Hsla,
     accent: Hsla,
     accent_fg: Hsla,
     surface: Hsla,
@@ -121,6 +300,8 @@ fn palette(cx: &App) -> Palette {
         hover: t.list_hover,
         danger: t.danger,
         danger_bg: t.danger.opacity(0.12),
+        warning: t.warning,
+        success: t.success,
         accent: t.primary,
         accent_fg: t.primary_foreground,
         surface: t.background,
@@ -290,6 +471,20 @@ fn spawn_startup_load(store: Store, profile_dir: PathBuf, folder: String) -> Rec
     rx
 }
 
+/// (to, cc, bcc, subject, body, attachment count) of a compose.
+type ComposeFingerprint = (String, String, String, String, String, usize);
+
+fn compose_fingerprint(c: &ComposeState) -> ComposeFingerprint {
+    (
+        c.to.clone(),
+        c.cc.clone(),
+        c.bcc.clone(),
+        c.subject.clone(),
+        c.body.clone(),
+        c.attachments.len(),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ComposeAction {
     Send,
@@ -387,6 +582,13 @@ fn sig_from_form(s: &str) -> Option<String> {
     }
 }
 
+fn now_ts() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn today_days() -> i64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -478,9 +680,159 @@ impl CalForm {
         }
     }
 }
-/// Message-list date: time for today, weekday within the last week,
-/// "Dec 3" within the year, ISO date otherwise.
+/// UTC timestamp → local wall-clock seconds (same basis as `today_days`).
+/// The zone is resolved once: list rows call this every frame.
+fn local_ts(utc: i64) -> i64 {
+    static TZ: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TZ.get_or_init(rustbird_calendar::tz::local_tzid)
+        .as_deref()
+        .and_then(|z| rustbird_calendar::tz::utc_to_local(z, utc))
+        .unwrap_or(utc)
+}
+
+/// Message-list date for a UTC timestamp (see `date_friendly_local`).
 fn date_friendly(ts: Option<i64>) -> String {
+    date_friendly_local(ts.map(local_ts))
+}
+
+/// Reading-pane date for a UTC timestamp: "Today at 19:24",
+/// "Yesterday at 09:10", "Monday at 14:02" within the week,
+/// "16 Dec at 14:02" within the year, "16 Dec 2025 at 14:02" otherwise.
+fn date_long(utc: i64) -> String {
+    date_long_local(local_ts(utc), today_days())
+}
+
+fn date_long_local(t: i64, today: i64) -> String {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let day = t.div_euclid(86400);
+    let time = format_hm(t);
+    if day == today {
+        return format!("Today at {time}");
+    }
+    if day == today - 1 {
+        return format!("Yesterday at {time}");
+    }
+    if day < today && today - day < 7 {
+        return format!("{} at {time}", DAYS[weekday_from_days(day)]);
+    }
+    let (y, m, d) = civil_from_days(day);
+    let month = MONTHS[(m.clamp(1, 12) - 1) as usize];
+    if y == civil_from_days(today).0 {
+        format!("{d} {month} at {time}")
+    } else {
+        format!("{d} {month} {y} at {time}")
+    }
+}
+
+/// Local folder for an imported mailbox file, or `None` for files that
+/// are not mailboxes (Thunderbird's `.msf` indexes and friends).
+/// `Sent` → Sent, `Work.sbd/Projects` → `Work/Projects`, `inbox.mbox` →
+/// Inbox; special-folder spellings map to Rustbird's own folders.
+fn mailbox_folder_for(path: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    if matches!(
+        ext.as_deref(),
+        Some("msf" | "dat" | "json" | "sqlite" | "html" | "js" | "db")
+    ) {
+        return None;
+    }
+    let stem = match ext.as_deref() {
+        Some("mbox" | "mbx" | "txt") => path.file_stem()?,
+        _ => path.file_name()?,
+    }
+    .to_string_lossy()
+    .to_string();
+    let mut parts = vec![stem];
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        let name = d.file_name()?.to_string_lossy().to_string();
+        match name.strip_suffix(".sbd") {
+            Some(parent) => parts.push(parent.to_string()),
+            None => break,
+        }
+        dir = d.parent();
+    }
+    parts.reverse();
+    let name = parts.join("/");
+    Some(match special_folder(&name).filter(|_| parts.len() == 1) {
+        Some(SpecialFolder::Inbox) => FOLDER_INBOX.into(),
+        Some(SpecialFolder::Sent) => FOLDER_SENT.into(),
+        Some(SpecialFolder::Drafts) => FOLDER_DRAFTS.into(),
+        Some(SpecialFolder::Trash) => FOLDER_TRASH.into(),
+        Some(SpecialFolder::Archive) => FOLDER_ARCHIVE.into(),
+        Some(SpecialFolder::Junk) => FOLDER_JUNK.into(),
+        Some(SpecialFolder::Outbox) => FOLDER_OUTBOX.into(),
+        None => name,
+    })
+}
+
+/// Split a raw address-list header on top-level commas (not inside
+/// quotes or angle brackets).
+fn split_addresses(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut quoted, mut angle, mut start) = (false, false, 0);
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            ',' if !quoted && !angle => {
+                out.push(&raw[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&raw[start..]);
+    out.into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Display name of one raw address: `"Maya L" <m@x>` → `Maya L`;
+/// `<m@x>` or `m@x` → `m@x`.
+fn one_display_name(addr: &str) -> &str {
+    let addr = addr.trim();
+    match addr.rfind('<') {
+        Some(lt) => {
+            let name = addr[..lt].trim().trim_matches('"').trim();
+            if name.is_empty() {
+                addr[lt + 1..].trim_end_matches('>').trim()
+            } else {
+                name
+            }
+        }
+        None => addr.trim_matches('"'),
+    }
+}
+
+/// People, not headers: the display names of a raw `From`/`To` value,
+/// comma-joined (`GitHub <n@github.com>` → `GitHub`).
+fn display_names(raw: &str) -> String {
+    split_addresses(raw)
+        .into_iter()
+        .map(one_display_name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Message-list date for a local wall-clock timestamp: time for today,
+/// weekday within the last week, "Dec 3" within the year, ISO otherwise.
+fn date_friendly_local(ts: Option<i64>) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -639,6 +991,7 @@ enum FieldId {
     AcctPasswordKeychain,
     AcctPassword,
     CalNewName,
+    NewFolderName,
     CalTitle,
     CalDate,
     CalStart,
@@ -655,7 +1008,7 @@ enum FieldId {
 }
 
 impl FieldId {
-    const SINGLE_LINE: [FieldId; 31] = [
+    const SINGLE_LINE: [FieldId; 32] = [
         FieldId::Search,
         FieldId::ComposeTo,
         FieldId::ComposeCc,
@@ -678,6 +1031,7 @@ impl FieldId {
         FieldId::OauthSecretEnv,
         FieldId::ExcludeFolders,
         FieldId::CalNewName,
+        FieldId::NewFolderName,
         FieldId::CalTitle,
         FieldId::CalDate,
         FieldId::AcctSignature,
@@ -714,6 +1068,7 @@ impl FieldId {
             FieldId::AcctPasswordKeychain => "keychain account name (blank = use env var)",
             FieldId::AcctPassword => "password (stored only in the system keychain)",
             FieldId::CalNewName => "New calendar…",
+            FieldId::NewFolderName => "Folder name (use / to nest)",
             FieldId::CalTitle => "Add a title",
             FieldId::CalDate => "YYYY-MM-DD",
             FieldId::CalStart | FieldId::CalEnd => "HH:MM",
@@ -760,17 +1115,42 @@ impl ThemePref {
     }
 }
 
-/// Switch the kit theme to `mode`, re-apply the brand primary the reload
-/// drops, and force/clear the native window-chrome appearance to match
-/// (`None` = follow the OS, for the System preference).
+/// Rustbird's brand accent, written into both registered theme configs.
+/// Any later reload of a config (a mode switch, a theme-file reload, the
+/// UI driver's `appearance` command) re-applies it, instead of dropping a
+/// colour patched onto the live theme afterwards. Raw values are allowed
+/// here: this is the theme definition, not a call site. Dark mode uses a
+/// lighter blue so links in the reading pane keep their contrast.
+fn install_brand_theme(cx: &mut App) {
+    fn brand(
+        cfg: &std::rc::Rc<ThemeConfig>,
+        base: &str,
+        hover: &str,
+        active: &str,
+    ) -> std::rc::Rc<ThemeConfig> {
+        let mut c = (**cfg).clone();
+        let col = &mut c.colors;
+        col.primary = Some(base.into());
+        col.primary_hover = Some(hover.into());
+        col.primary_active = Some(active.into());
+        col.primary_foreground = Some("#ffffff".into());
+        col.button_primary = Some(base.into());
+        col.button_primary_hover = Some(hover.into());
+        col.button_primary_active = Some(active.into());
+        col.button_primary_foreground = Some("#ffffff".into());
+        std::rc::Rc::new(c)
+    }
+    Theme::update(cx, |theme| {
+        theme.light_theme = brand(&theme.light_theme, "#0060df", "#0053c2", "#004bb0");
+        theme.dark_theme = brand(&theme.dark_theme, "#2f80ff", "#4a91ff", "#1f6fe8");
+    });
+}
+
+/// Switch the kit theme to `mode` (its config carries the brand accent,
+/// see `install_brand_theme`) and force/clear the native window-chrome
+/// appearance to match (`None` = follow the OS, for the System preference).
 fn apply_theme_mode(mode: ThemeMode, pref: ThemePref, cx: &mut App) {
     Theme::change(mode, None, cx);
-    Theme::update(cx, |theme| {
-        theme.primary = rgb(0x0060df).into();
-        theme.button_primary = rgb(0x0060df).into();
-        theme.button_primary_hover = rgb(0x0053c2).into();
-        theme.button_primary_active = rgb(0x004bb0).into();
-    });
     cx.set_window_appearance(match pref {
         ThemePref::System => None,
         ThemePref::Light => Some(WindowAppearance::Light),
@@ -1091,6 +1471,18 @@ struct RustbirdApp {
     _input_subs: Vec<Subscription>,
     /// Focus this field's input on the next render (needs a Window).
     focus_request: Option<FieldId>,
+    /// Compose contents as first rendered; Escape/close only discards a
+    /// compose that still matches it (see `close_compose`).
+    compose_baseline: Option<ComposeFingerprint>,
+    /// Menu bar as last installed; rebuilt when labels/checks change.
+    menu_state: Option<MenuState>,
+    /// "New Folder" dialog and its name field.
+    show_new_folder: bool,
+    new_folder_name: String,
+    /// Folder awaiting "Delete Folder" confirmation.
+    confirm_delete_folder: Option<String>,
+    /// When the last Get Messages finished cleanly (sidebar status).
+    last_sync_at: Option<i64>,
     /// Move focus off any input on the next render.
     blur_request: bool,
     list_scroll: gpui::UniformListScrollHandle,
@@ -1208,6 +1600,12 @@ impl RustbirdApp {
             body_input: None,
             _input_subs: Vec::new(),
             focus_request: None,
+            compose_baseline: None,
+            menu_state: None,
+            show_new_folder: false,
+            new_folder_name: String::new(),
+            confirm_delete_folder: None,
+            last_sync_at: None,
             blur_request: false,
             folder_scroll: ScrollHandle::new(),
             list_scroll: gpui::UniformListScrollHandle::new(),
@@ -1490,6 +1888,67 @@ impl RustbirdApp {
     /// Right-click menu for a message row (Thunderbird's thread-pane
     /// context menu): every item selects the row first, then runs the
     /// same action as the reading-pane toolbar.
+    /// Right-click menu on a folder row. Each command first selects the
+    /// folder, so the list shows what the command acted on.
+    fn folder_context_menu(
+        menu: gpui_kit::component::menu::PopupMenu,
+        app: gpui::WeakEntity<RustbirdApp>,
+        folder: String,
+        has_unread: bool,
+        busy: bool,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let item = |label: &str,
+                    icon: KitIcon,
+                    enabled: bool,
+                    f: fn(&mut RustbirdApp, &str, &mut Context<RustbirdApp>)| {
+            let app = app.clone();
+            let folder = folder.clone();
+            PopupMenuItem::new(label.to_string())
+                .icon(Icon::new(icon))
+                .disabled(!enabled)
+                .on_click(move |_ev, _window, cx| {
+                    let folder = folder.clone();
+                    let _ = app.update(cx, move |app, cx| {
+                        app.blur_fields();
+                        if app.selected_folder != folder {
+                            app.select_folder(&folder);
+                        }
+                        f(app, &folder, cx);
+                        cx.notify();
+                    });
+                })
+        };
+        menu.item(item(
+            "Mark All as Read",
+            KitIcon::MailOpen,
+            has_unread,
+            |app, _, _| app.mark_all_read(),
+        ))
+        .item(item("Apply Rules", KitIcon::Funnel, !busy, |app, _, cx| {
+            app.run_filters_on_folder(cx)
+        }))
+        .item(item(
+            "Export Mailbox…",
+            KitIcon::Download,
+            true,
+            |app, f, _| app.export_folder(f),
+        ))
+        .separator()
+        .item(item(
+            "New Folder…",
+            KitIcon::FolderPlus,
+            true,
+            |app, _, _| app.open_new_folder(),
+        ))
+        .item(item(
+            "Delete Folder…",
+            KitIcon::Trash,
+            Self::can_delete_folder(&folder),
+            |app, f, _| app.request_delete_folder(f),
+        ))
+    }
+
     fn message_context_menu(
         menu: gpui_kit::component::menu::PopupMenu,
         window: &mut Window,
@@ -2006,6 +2465,7 @@ impl RustbirdApp {
             Ok(res) => {
                 self.pending = None;
                 let was_sending = self.pending_label.starts_with("Sending");
+                let was_sync = self.pending_label == "Get Messages…";
                 self.pending_label.clear();
                 let quiet = std::mem::take(&mut self.pending_quiet);
                 if self.push_after_pending {
@@ -2013,6 +2473,9 @@ impl RustbirdApp {
                     self.push_requested = true;
                 }
                 if let Some(rest) = res.text.strip_prefix("OK:") {
+                    if was_sync {
+                        self.last_sync_at = Some(now_ts());
+                    }
                     if !quiet || !res.new_mail.is_empty() {
                         self.set_status(rest.trim().to_string());
                     }
@@ -2296,29 +2759,61 @@ impl RustbirdApp {
         }
     }
 
-    fn import_mbox(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("mbox", &["mbox", "txt"])
-            .pick_file()
-        {
-            match std::fs::read(&path) {
-                Ok(bytes) => match self.store.import_mbox(FOLDER_INBOX, &bytes) {
-                    Ok(n) => {
-                        self.set_status(format!("Imported {} messages into Inbox", n));
-                        self.refresh_folders();
-                        self.refresh_messages();
+    /// File › Import Mailboxes…: pick one or more mbox files (or a
+    /// Thunderbird profile's extension-less mailbox files) and import
+    /// each into the folder its name implies: `Sent` → Sent,
+    /// `Work.sbd/Projects` → Work/Projects. Starts in Thunderbird's
+    /// profile directory when there is one.
+    fn import_mailboxes(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Import Mailboxes");
+        if let Some(tb) = thunderbird_profiles_dir().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(tb);
+        }
+        let Some(paths) = dialog.pick_files() else {
+            return;
+        };
+        let (mut messages, mut folders, mut failed) = (0usize, Vec::new(), Vec::new());
+        for path in paths {
+            let Some(folder) = mailbox_folder_for(&path) else {
+                continue;
+            };
+            match std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| {
+                    self.store
+                        .import_mbox(&folder, &b)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(n) => {
+                    messages += n;
+                    if !folders.contains(&folder) {
+                        folders.push(folder);
                     }
-                    Err(e) => self.set_status(format!("Import failed: {}", e)),
-                },
-                Err(e) => self.set_status(format!("Read failed: {}", e)),
+                }
+                Err(e) => failed.push(format!("{folder}: {e}")),
             }
+        }
+        let mut status = match folders.as_slice() {
+            [] => "Nothing imported".to_string(),
+            [one] => format!("Imported {messages} messages into {one}"),
+            many => format!("Imported {messages} messages into {} folders", many.len()),
+        };
+        if !failed.is_empty() {
+            status = format!("{status}. Couldn’t import {}", failed.join("; "));
+        }
+        self.set_status(status);
+        self.refresh_folders();
+        if let Some(first) = folders.first().cloned() {
+            self.select_folder(&first);
         }
     }
 
-    fn export_folder(&mut self) {
-        let folder = self.selected_folder.clone();
+    /// File › Export Mailbox… for `folder` (the selected one from the
+    /// menu, the right-clicked one from a folder's context menu).
+    fn export_folder(&mut self, folder: &str) {
+        let folder = folder.to_string();
         if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{}.mbox", folder.to_ascii_lowercase()))
+            .set_file_name(format!("{}.mbox", folder.replace('/', "-")))
             .save_file()
         {
             match self.store.export_mbox(&folder) {
@@ -2328,6 +2823,106 @@ impl RustbirdApp {
                 },
                 Err(e) => self.set_status(format!("Export failed: {}", e)),
             }
+        }
+    }
+
+    fn folder_unread(&self, folder: &str) -> usize {
+        self.folders
+            .iter()
+            .find(|f| f.name == folder)
+            .map_or(0, |f| f.unread)
+    }
+
+    /// Mailbox › Mark All as Read for the selected folder. Flags change
+    /// locally and reach the server through the normal flag push.
+    fn mark_all_read(&mut self) {
+        let folder = self.selected_folder.clone();
+        let unread: Vec<String> = self
+            .store
+            .list_messages(&folder)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.is_unread())
+            .map(|m| m.id)
+            .collect();
+        let mut done = 0usize;
+        for id in &unread {
+            if self.store.toggle_flags(&folder, id, Flags::SEEN).is_ok() {
+                done += 1;
+            }
+        }
+        for m in self.metas.iter_mut().filter(|m| m.is_unread()) {
+            m.flags.insert(Flags::SEEN);
+        }
+        if let Some(m) = self.message.as_mut() {
+            m.flags.insert(Flags::SEEN);
+        }
+        self.push_requested = true;
+        self.refresh_folders();
+        self.set_status(format!(
+            "Marked {done} message{} in {folder} as read",
+            if done == 1 { "" } else { "s" }
+        ));
+    }
+
+    /// Special folders hold app state (Inbox, Sent, Drafts…), so they
+    /// can't be deleted from the UI.
+    fn can_delete_folder(name: &str) -> bool {
+        special_folder(name).is_none()
+    }
+
+    fn open_new_folder(&mut self) {
+        self.new_folder_name.clear();
+        self.show_new_folder = true;
+        self.focus_request = Some(FieldId::NewFolderName);
+    }
+
+    fn create_folder_from_dialog(&mut self) {
+        let name = self.new_folder_name.trim().trim_matches('/').to_string();
+        if name.is_empty() {
+            return;
+        }
+        if self.store.folder_exists(&name) {
+            self.set_status(format!("A folder named {name} already exists"));
+            return;
+        }
+        match self.store.create_folder(&name) {
+            Ok(()) => {
+                // Journaled so the next sync creates it on the server too.
+                self.store.record_folder_create(&name);
+                self.push_requested = true;
+                self.show_new_folder = false;
+                self.blur_fields();
+                self.refresh_folders();
+                self.select_folder(&name);
+                self.set_status(format!("Created {name}"));
+            }
+            Err(e) => self.set_status(format!("Couldn’t create {name}: {e}")),
+        }
+    }
+
+    fn request_delete_folder(&mut self, name: &str) {
+        if Self::can_delete_folder(name) {
+            self.confirm_delete_folder = Some(name.to_string());
+        }
+    }
+
+    fn delete_folder_confirmed(&mut self) {
+        let Some(name) = self.confirm_delete_folder.take() else {
+            return;
+        };
+        match self.store.delete_folder(&name) {
+            Ok(()) => {
+                self.push_requested = true;
+                if self.selected_folder == name
+                    || self.selected_folder.starts_with(&format!("{name}/"))
+                {
+                    self.select_folder(FOLDER_INBOX);
+                }
+                self.refresh_folders();
+                self.set_status(format!("Deleted {name}"));
+            }
+            Err(e) => self.set_status(format!("Couldn’t delete {name}: {e}")),
         }
     }
 
@@ -2660,6 +3255,7 @@ impl RustbirdApp {
             FieldId::AcctPasswordKeychain => &self.account_form.password_keychain,
             FieldId::AcctPassword => &self.account_form.password,
             FieldId::CalNewName => &self.cal_new_name,
+            FieldId::NewFolderName => &self.new_folder_name,
             FieldId::CalTitle => &self.cal_form.title,
             FieldId::CalDate => &self.cal_form.date,
             FieldId::CalStart => &self.cal_form.start_time,
@@ -2702,6 +3298,7 @@ impl RustbirdApp {
             FieldId::AcctPasswordKeychain => &mut self.account_form.password_keychain,
             FieldId::AcctPassword => &mut self.account_form.password,
             FieldId::CalNewName => &mut self.cal_new_name,
+            FieldId::NewFolderName => &mut self.new_folder_name,
             FieldId::CalTitle => &mut self.cal_form.title,
             FieldId::CalDate => &mut self.cal_form.date,
             FieldId::CalStart => &mut self.cal_form.start_time,
@@ -2716,12 +3313,44 @@ impl RustbirdApp {
         }
     }
 
+    /// Close compose without losing work: an untouched compose just
+    /// closes; an edited one is saved to Drafts. If it cannot be saved
+    /// (no recipient yet) it stays open and says how to proceed, so a
+    /// stray Escape never throws away a written message. `Discard` is the
+    /// explicit way to drop it.
+    fn close_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.compose.as_ref() else {
+            return;
+        };
+        let edited = self
+            .compose_baseline
+            .as_ref()
+            .is_some_and(|b| *b != compose_fingerprint(c));
+        if !edited {
+            self.compose = None;
+            self.blur_fields();
+            return;
+        }
+        self.compose_action(ComposeAction::Draft, cx);
+        if let Some(c) = &mut self.compose {
+            c.error =
+                "Add a recipient to save this message as a draft, or choose Discard to delete it."
+                    .to_string();
+        } else {
+            self.blur_fields();
+        }
+    }
+
     fn close_top_overlay(&mut self) {
         if self.compose.is_some() {
             self.compose = None;
             self.set_status("Compose discarded");
         } else if self.confirm_delete {
             self.confirm_delete = false;
+        } else if self.confirm_delete_folder.is_some() {
+            self.confirm_delete_folder = None;
+        } else if self.show_new_folder {
+            self.show_new_folder = false;
         } else if self.show_accounts {
             self.show_accounts = false;
         } else if self.show_addrbook {
@@ -2752,32 +3381,15 @@ impl RustbirdApp {
     ) {
         let ks = &ev.keystroke;
         if ks.key == "escape" {
-            self.close_top_overlay();
-            cx.notify();
-            return;
-        }
-        // Cmd+Q quits. No native menu is installed, so macOS/GPUI delivers
-        // it as an ordinary key event; QuitMode only covers closing the
-        // last window, so nothing else terminates the app on this key.
-        if ks.modifiers.platform && ks.key == "q" {
-            cx.quit();
-            return;
-        }
-        if ks.modifiers.platform && ks.key == "," {
-            self.show_settings = true;
-            self.blur_fields();
-            cx.notify();
-            return;
-        }
-        if ks.modifiers.platform && (ks.key == "1" || ks.key == "2") {
-            self.switch_view(if ks.key == "1" {
-                AppView::Mail
+            if self.compose.is_some() {
+                self.close_compose(cx);
             } else {
-                AppView::Calendar
-            });
+                self.close_top_overlay();
+            }
             cx.notify();
             return;
         }
+        let overlay_open = self.overlay_open();
         // A focused kit input handles its own editing keys.
         if focused_input {
             return;
@@ -2795,36 +3407,266 @@ impl RustbirdApp {
             }
             return;
         }
-        let overlay_open = self.compose.is_some()
-            || self.confirm_delete
-            || self.show_accounts
-            || self.show_addrbook
-            || self.show_filters
-            || self.show_settings
-            || self.show_event_editor
-            || self.show_about;
         let plain = !(ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt);
         if overlay_open || !plain {
             return;
         }
         match self.view {
-            AppView::Mail => {
-                let k = ks.key.as_str();
-                if k == "delete" {
-                    self.act_selected("delete");
+            AppView::Mail => match ks.key.as_str() {
+                "down" | "up" if !ks.modifiers.shift => {
+                    self.select_adjacent(if ks.key == "down" { 1 } else { -1 });
                     cx.notify();
-                } else if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && !ks.modifiers.shift {
-                    // Thunderbird tag keys: 1–9 toggle a tag, 0 removes all.
+                }
+                // Thunderbird tag keys: 1–9 toggle a tag, 0 removes all.
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && !ks.modifiers.shift => {
                     self.tag_shortcut(k.as_bytes()[0] - b'0');
                     cx.notify();
                 }
-            }
+                _ => {}
+            },
             AppView::Calendar => {
                 if self.cal_handle_key(ks.key.as_str()) {
                     cx.notify();
                 }
             }
         }
+    }
+
+    /// Move the selection `delta` rows through the visible list and keep
+    /// it in view. With nothing selected, Down/Up start at the top.
+    fn select_adjacent(&mut self, delta: isize) {
+        if self.metas.is_empty() {
+            return;
+        }
+        let current = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.metas.iter().position(|m| m.id == id));
+        let next = match current {
+            Some(i) => (i as isize + delta).clamp(0, self.metas.len() as isize - 1) as usize,
+            None => 0,
+        };
+        if current == Some(next) {
+            return;
+        }
+        let id = self.metas[next].id.clone();
+        self.select_message(&id);
+        self.list_scroll
+            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+    }
+
+    fn overlay_open(&self) -> bool {
+        self.compose.is_some()
+            || self.confirm_delete
+            || self.show_accounts
+            || self.show_addrbook
+            || self.show_filters
+            || self.show_settings
+            || self.show_event_editor
+            || self.show_about
+            || self.show_new_folder
+            || self.confirm_delete_folder.is_some()
+    }
+
+    /// Install the menu bar when its labels or check marks change.
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let st = MenuState {
+            view: self.view,
+            plain_text: self.settings.body_as_plain_text,
+            html_source: self.show_html_source,
+        };
+        if self.menu_state != Some(st) {
+            self.menu_state = Some(st);
+            cx.set_menus(app_menus(st));
+        }
+    }
+
+    /// Handlers for the menu-bar commands. A handler is registered only
+    /// while its command applies, which is what enables the menu item and
+    /// its shortcut (GPUI validates menu items against the focused
+    /// window's registered actions).
+    fn register_commands(
+        &self,
+        root: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let overlay = self.overlay_open();
+        let mail = self.view == AppView::Mail && !overlay;
+        let has_msg = mail && self.message.is_some();
+        let has_html = has_msg
+            && self
+                .message
+                .as_ref()
+                .and_then(|m| m.html_body.as_deref())
+                .is_some_and(|h| !h.trim().is_empty());
+        let has_account = !self.profile.accounts.is_empty();
+        let idle = self.pending.is_none();
+        let folder = self.selected_folder.clone();
+        let deletable = mail && Self::can_delete_folder(&folder);
+        let unread = mail && self.folder_unread(&folder) > 0;
+        root.key_context(MAIN_CONTEXT)
+            // Always available.
+            .on_action(cx.listener(|app, _: &cmd::About, _w, cx| {
+                if !app.overlay_open() {
+                    app.show_about = true;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|app, _: &cmd::OpenSettings, _w, cx| {
+                if app.compose.is_none() {
+                    app.close_top_overlay();
+                    app.show_accounts = false;
+                    app.show_settings = true;
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|app, _: &cmd::CloseWindow, window, cx| {
+                if app.compose.is_some() {
+                    app.close_compose(cx);
+                } else if app.overlay_open() {
+                    app.close_top_overlay();
+                } else {
+                    window.remove_window();
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_app, _: &cmd::Minimize, window, _cx| window.minimize_window()))
+            .on_action(cx.listener(|_app, _: &cmd::Zoom, window, _cx| window.zoom_window()))
+            // Copy from the reading pane via Edit › Copy (inputs handle
+            // their own Copy first, being deeper in the focus path).
+            .on_action(
+                cx.listener(|_app, _: &gpui_kit::component::input::Copy, window, cx| {
+                    let text = gpui_base::TextSelection::selected_text(window, cx)
+                        .trim()
+                        .to_string();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }),
+            )
+            .when(!overlay, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::ShowMail, _w, cx| {
+                    app.switch_view(AppView::Mail);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::ShowCalendar, _w, cx| {
+                    app.switch_view(AppView::Calendar);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::ShowContacts, _w, cx| {
+                    app.show_addrbook = true;
+                    cx.notify();
+                }))
+                .on_action(cx.listener(
+                    |app, _: &cmd::ImportMailboxes, _w, cx| {
+                        app.import_mailboxes();
+                        cx.notify();
+                    },
+                ))
+            })
+            .when(!overlay && has_account, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::NewMessage, _w, cx| {
+                    app.compose_new();
+                    if app.compose.is_some() {
+                        app.focus_request = Some(FieldId::ComposeTo);
+                    }
+                    cx.notify();
+                }))
+            })
+            .when(!overlay && has_account && idle, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::GetNewMail, _w, cx| {
+                    app.start_sync(cx, false);
+                    cx.notify();
+                }))
+            })
+            // Mailbox commands act on the selected folder.
+            .when(mail, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::FindInFolder, _w, cx| {
+                    app.focus_request = Some(FieldId::Search);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::ExportMailbox, _w, cx| {
+                    let f = app.selected_folder.clone();
+                    app.export_folder(&f);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::NewFolder, _w, cx| {
+                    app.open_new_folder();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(
+                    |app, _: &cmd::TogglePlainText, _w, cx| {
+                        app.settings.body_as_plain_text = !app.settings.body_as_plain_text;
+                        app.reading_cache = None;
+                        app.save_settings();
+                        cx.notify();
+                    },
+                ))
+            })
+            .when(mail && idle, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::ApplyRules, _w, cx| {
+                    app.run_filters_on_folder(cx);
+                    cx.notify();
+                }))
+            })
+            .when(unread, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::MarkAllRead, _w, cx| {
+                    app.mark_all_read();
+                    cx.notify();
+                }))
+            })
+            .when(deletable, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::DeleteFolder, _w, cx| {
+                    let f = app.selected_folder.clone();
+                    app.request_delete_folder(&f);
+                    cx.notify();
+                }))
+            })
+            .when(has_html, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::ToggleHtmlSource, _w, cx| {
+                    app.show_html_source = !app.show_html_source;
+                    cx.notify();
+                }))
+            })
+            // Message commands act on the selected message.
+            .when(has_msg, |d| {
+                d.on_action(cx.listener(|app, _: &cmd::Reply, _w, cx| {
+                    app.compose_reply(false);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::ReplyAll, _w, cx| {
+                    app.compose_reply(true);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::Forward, _w, cx| {
+                    app.compose_forward();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::Archive, _w, cx| {
+                    app.act_selected("archive");
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::MoveToJunk, _w, cx| {
+                    let in_junk = app
+                        .message
+                        .as_ref()
+                        .is_some_and(|m| m.folder.eq_ignore_ascii_case(FOLDER_JUNK));
+                    app.act_selected(if in_junk { "notjunk" } else { "junk" });
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::DeleteMessage, _w, cx| {
+                    app.act_selected("delete");
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::ToggleFlag, _w, cx| {
+                    app.act_selected("flag");
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|app, _: &cmd::ToggleRead, _w, cx| {
+                    app.act_selected("read");
+                    cx.notify();
+                }))
+            })
     }
 
     fn switch_view(&mut self, view: AppView) {
@@ -2914,6 +3756,8 @@ impl RustbirdApp {
             }
         } else if field == FieldId::CalNewName {
             self.cal_create_calendar();
+        } else if field == FieldId::NewFolderName {
+            self.create_folder_from_dialog();
         } else if field == FieldId::TagName {
             self.add_tag_from_settings();
         } else if self.show_event_editor
@@ -3226,9 +4070,11 @@ impl RustbirdApp {
         }
         row.into_any_element()
     }
+    /// Initials avatar. Accepts a bare name or a `Name <addr>` string;
+    /// initials always come from the display name, never the `<`.
     fn avatar(&self, name: &str, size_px: f32) -> gpui::AnyElement {
         Avatar::new()
-            .name(name.to_string())
+            .name(one_display_name(name).to_string())
             .with_size(px(size_px))
             .into_any_element()
     }
@@ -3386,30 +4232,12 @@ impl RustbirdApp {
             cx,
             Box::new(|app| app.show_addrbook = true),
         );
-        let accounts = item(
-            "nav-accounts",
-            KitIcon::Users,
-            "Accounts",
-            false,
-            None,
-            cx,
-            Box::new(|app| app.show_accounts = true),
-        );
-        let settings = item(
-            "nav-settings",
-            KitIcon::Settings,
-            "Settings",
-            false,
-            None,
-            cx,
-            Box::new(|app| app.show_settings = true),
-        );
         div()
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
-            .w(px(68.0))
+            .w(px(RAIL_W))
             .flex_none()
             .h_full()
             .py(px(12.0))
@@ -3425,8 +4253,6 @@ impl RustbirdApp {
             .child(cal)
             .child(div().flex_1())
             .child(contacts)
-            .child(accounts)
-            .child(settings)
             .into_any_element()
     }
 
@@ -3455,37 +4281,190 @@ impl RustbirdApp {
         }
     }
 
+    /// Toolbar band split on the list/reading-pane boundary: the folder
+    /// search sits over the list it filters, and the selected message's
+    /// commands sit over the message they act on (Apple Mail layout).
     fn toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let busy = self.pending.is_some();
         let has_account = !self.profile.accounts.is_empty();
-        let search =
-            div()
-                .w(px(300.0))
-                .child(self.search_input(FieldId::Search, "search-input", cx));
+        let get = Button::new("tb-get")
+            .ghost()
+            .icon(Icon::new(KitIcon::RefreshCw))
+            .loading(busy)
+            .tooltip(if busy {
+                "Syncing…"
+            } else {
+                "Get Messages (⇧⌘N)"
+            })
+            .disabled(busy || !has_account)
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.start_sync(cx, false);
+                cx.notify();
+            }));
         div()
             .flex()
             .flex_row()
-            .items_center()
-            .gap_1()
-            .px(px(16.0))
             .h(px(56.0))
             .flex_none()
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
-            .child(search)
-            .child(div().flex_1())
-            .child(Self::action_button(
-                "tb-get",
-                KitIcon::RefreshCw,
-                if busy { "Syncing…" } else { "Get Messages" },
-                BtnStyle::Normal,
-                !busy && has_account,
-                cx,
-                |app, cx| app.start_sync(cx, false),
-            ))
+            .child(
+                div()
+                    .w(px(LIST_PANE_W))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .border_r_1()
+                    .border_color(p.border)
+                    .child(div().w_full().child(self.search_input(
+                        FieldId::Search,
+                        "search-input",
+                        cx,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .children(self.message_actions(cx))
+                    .child(div().flex_1())
+                    .child(get),
+            )
             .into_any_element()
+    }
+
+    /// Commands for the selected message, grouped respond / triage /
+    /// state with hairline separators. Disabled with no selection so the
+    /// toolbar keeps its shape.
+    fn message_actions(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let p = palette(cx);
+        let msg = self.message.as_ref();
+        let has = msg.is_some();
+        let unread = msg.is_some_and(|m| m.is_unread());
+        let flagged = msg.is_some_and(|m| m.flags.contains(Flags::FLAGGED));
+        let in_junk = msg.is_some_and(|m| m.folder.eq_ignore_ascii_case(FOLDER_JUNK));
+        let (junk_tip, junk_op) = if in_junk {
+            ("Not Junk (⇧⌘J)", "notjunk")
+        } else {
+            ("Junk (⇧⌘J)", "junk")
+        };
+        let sep = || {
+            div()
+                .w(px(1.0))
+                .h_4()
+                .mx_1()
+                .bg(p.border)
+                .into_any_element()
+        };
+        vec![
+            self.icon_button(
+                "rp-reply",
+                KitIcon::Reply,
+                "Reply (⌘R)",
+                has,
+                cx,
+                |app, _| app.compose_reply(false),
+            ),
+            self.icon_button(
+                "rp-reply-all",
+                KitIcon::ReplyAll,
+                "Reply All (⇧⌘R)",
+                has,
+                cx,
+                |app, _| app.compose_reply(true),
+            ),
+            self.icon_button(
+                "rp-forward",
+                KitIcon::Forward,
+                "Forward (⇧⌘F)",
+                has,
+                cx,
+                |app, _| app.compose_forward(),
+            ),
+            sep(),
+            self.icon_button(
+                "rp-archive",
+                KitIcon::Archive,
+                "Archive (⌃⌘A)",
+                has,
+                cx,
+                |app, _| app.act_selected("archive"),
+            ),
+            self.icon_button(
+                "rp-junk",
+                KitIcon::MailWarning,
+                junk_tip,
+                has,
+                cx,
+                move |app, _| app.act_selected(junk_op),
+            ),
+            self.icon_button(
+                "rp-delete",
+                KitIcon::Trash,
+                "Delete (⌫)",
+                has,
+                cx,
+                |app, _| app.act_selected("delete"),
+            ),
+            sep(),
+            self.icon_button(
+                "rp-flag",
+                KitIcon::Star,
+                if flagged {
+                    "Unflag (⇧⌘L)"
+                } else {
+                    "Flag (⇧⌘L)"
+                },
+                has,
+                cx,
+                |app, _| app.act_selected("flag"),
+            ),
+            self.icon_button(
+                "rp-read",
+                if unread {
+                    KitIcon::MailOpen
+                } else {
+                    KitIcon::Mail
+                },
+                if unread {
+                    "Mark as Read (⇧⌘U)"
+                } else {
+                    "Mark as Unread (⇧⌘U)"
+                },
+                has,
+                cx,
+                |app, _| app.act_selected("read"),
+            ),
+            self.tag_menu_button(cx),
+        ]
+    }
+
+    /// Sidebar footer status: what the user wants to know about sync at a
+    /// glance (is it running, how fresh is the mail), not commands.
+    fn sync_status_line(&self) -> String {
+        if self.pending.is_some() && self.pending_label == "Get Messages…" {
+            return "Checking for mail…".to_string();
+        }
+        match self.last_sync_at {
+            Some(t) if now_ts() - t < 60 => "Updated just now".to_string(),
+            Some(t) => format!("Updated at {}", format_hm(local_ts(t))),
+            None => self
+                .profile
+                .accounts
+                .first()
+                .map(|a| a.email.clone())
+                .unwrap_or_default(),
+        }
     }
 
     fn folder_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3590,7 +4569,22 @@ impl RustbirdApp {
                         .child(f.unread.to_string()),
                 );
             }
-            rows.push(row.into_any_element());
+            let app = cx.weak_entity();
+            let menu_folder = f.name.clone();
+            let has_unread = f.unread > 0;
+            let busy = self.pending.is_some();
+            rows.push(
+                row.context_menu(move |menu, _window, _cx| {
+                    Self::folder_context_menu(
+                        menu,
+                        app.clone(),
+                        menu_folder.clone(),
+                        has_unread,
+                        busy,
+                    )
+                })
+                .into_any_element(),
+            );
         }
         if self.folders.is_empty() {
             rows.push(
@@ -3605,7 +4599,7 @@ impl RustbirdApp {
         let mut col = div()
             .flex()
             .flex_col()
-            .w(px(236.0))
+            .w(px(FOLDER_PANE_W))
             .flex_none()
             .h_full()
             .bg(p.sidebar)
@@ -3696,33 +4690,9 @@ impl RustbirdApp {
                                 .truncate()
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child(acct.email.clone()),
+                                .child(self.sync_status_line()),
                         ),
                 )
-                .child(self.icon_button(
-                    "folder-import",
-                    KitIcon::Upload,
-                    "Import mbox…",
-                    true,
-                    cx,
-                    |app, _cx| app.import_mbox(),
-                ))
-                .child(self.icon_button(
-                    "folder-export",
-                    KitIcon::Download,
-                    "Export folder as mbox…",
-                    true,
-                    cx,
-                    |app, _cx| app.export_folder(),
-                ))
-                .child(self.icon_button(
-                    "folder-filters",
-                    KitIcon::Funnel,
-                    "Run filters on this folder (Settings → Message Filters to edit)",
-                    self.pending.is_none(),
-                    cx,
-                    |app, cx| app.run_filters_on_folder(cx),
-                ))
         } else {
             div()
                 .flex()
@@ -3766,19 +4736,22 @@ impl RustbirdApp {
             special_folder(&m.folder),
             Some(SpecialFolder::Sent | SpecialFolder::Drafts | SpecialFolder::Outbox)
         );
+        // People, not headers: list rows show display names only.
+        let person = display_names(m.sender_label());
         let who = if is_sent_like && !m.to.is_empty() {
-            format!("To: {}", m.to)
+            format!("To: {}", display_names(&m.to))
         } else {
-            m.sender_label().to_string()
+            person.clone()
         };
-        // Text column width: 380px pane - 16 row mx - 20 row px - 62 fixed
-        // (unread dot 6 + avatar 36 + two 10px gaps) = 282px. Sender budget
-        // also reserves the date label; subject budget reserves the marker
+        // Text column width: list pane - 16 slot px - 20 row px - 60 fixed
+        // (unread dot 8 + avatar 32 + two 10px gaps). Sender budget also
+        // reserves the date label; subject budget reserves the marker
         // icons. 0.92 factor covers char_em model error (see wrap_line use
         // in the reading pane).
+        let text_px = LIST_PANE_W - 96.0;
         let date_label = date_friendly(m.date.or(m.internal_date));
         let date_px = date_label.chars().map(char_em).sum::<f32>() * 12.0;
-        let sender_em = ((282.0 - 8.0 - date_px) / 14.0 * 0.92).max(4.0);
+        let sender_em = ((text_px - 8.0 - date_px) / 14.0 * 0.92).max(4.0);
         let who_shown = ellipsize(&who, sender_em);
         let marker_icons = u8::from(m.has_attachments) + u8::from(flagged);
         let markers_px = if marker_icons > 0 {
@@ -3786,7 +4759,7 @@ impl RustbirdApp {
         } else {
             0.0
         } + tags_view::tag_dots_px(&m.tags);
-        let subject_em = ((282.0 - markers_px) / 14.0 * 0.92).max(4.0);
+        let subject_em = ((text_px - markers_px) / 14.0 * 0.92).max(4.0);
         let subject = ellipsize(
             if m.subject.is_empty() {
                 "(no subject)"
@@ -3811,7 +4784,7 @@ impl RustbirdApp {
             markers = markers.child(
                 Icon::new(KitIcon::Star)
                     .size(px(13.0))
-                    .text_color(rgb(0xf59e0b)),
+                    .text_color(p.warning),
             );
         }
         let mut row = div()
@@ -3820,7 +4793,7 @@ impl RustbirdApp {
             .flex_row()
             .gap(px(10.0))
             .items_start()
-            .mx(px(8.0))
+            .w_full()
             .px(px(10.0))
             .py(px(10.0))
             .rounded_lg()
@@ -3830,16 +4803,18 @@ impl RustbirdApp {
                 app.select_message(&id_clone.clone());
                 cx.notify();
             }))
+            // Unread lane: fixed width so names stay on one spine whether
+            // or not the dot shows; centred on the avatar's midline.
             .child(
-                div().w(px(6.0)).flex_none().pt(px(15.0)).child(
+                div().w(px(8.0)).flex_none().pt(px(12.0)).child(
                     div()
-                        .w(px(6.0))
-                        .h(px(6.0))
+                        .w(px(8.0))
+                        .h(px(8.0))
                         .rounded_full()
                         .when(unread, |d| d.bg(p.accent)),
                 ),
             )
-            .child(self.avatar(&who, 36.0))
+            .child(self.avatar(&person, 32.0))
             .child(
                 div()
                     .flex_1()
@@ -3913,10 +4888,15 @@ impl RustbirdApp {
             tags: self.tag_menu_items(&m.tags),
         };
         let app = cx.weak_entity();
-        row.context_menu(move |menu, window, cx| {
-            Self::message_context_menu(menu, window, cx, app.clone(), ctx.clone())
-        })
-        .into_any_element()
+        // Full-width slot: without it uniform_list sizes each row to its
+        // content, and short names pull the date/marker lane inward.
+        div()
+            .w_full()
+            .px(px(8.0))
+            .child(row.context_menu(move |menu, window, cx| {
+                Self::message_context_menu(menu, window, cx, app.clone(), ctx.clone())
+            }))
+            .into_any_element()
     }
 
     fn message_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3953,6 +4933,12 @@ impl RustbirdApp {
                     ),
             )
             .child(div().text_xs().text_color(p.muted).child(sub));
+        // Import belongs where it's needed: an Inbox that has never had mail.
+        // With no account the welcome panel already offers import.
+        let empty_inbox = self.search.is_empty()
+            && total == 0
+            && self.selected_folder == FOLDER_INBOX
+            && !self.profile.accounts.is_empty();
         let body: gpui::AnyElement = if self.metas.is_empty() {
             div()
                 .flex()
@@ -3976,22 +4962,39 @@ impl RustbirdApp {
                         .text_color(p.fg)
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(if self.search.is_empty() {
-                            "All caught up"
-                        } else {
+                        .child(if !self.search.is_empty() {
                             "No matches"
+                        } else if empty_inbox {
+                            "No mail yet"
+                        } else {
+                            "This folder is empty"
                         }),
                 )
                 .child(
                     div()
+                        .max_w(px(260.0))
+                        .text_center()
                         .text_color(p.muted)
                         .text_xs()
-                        .child(if self.search.is_empty() {
-                            "Get Messages to sync, or import an mbox."
-                        } else {
+                        .child(if !self.search.is_empty() {
                             "Try a different search."
+                        } else if empty_inbox {
+                            "New mail appears here. You can also import mailboxes from Thunderbird or an mbox file."
+                        } else {
+                            ""
                         }),
                 )
+                .when(empty_inbox, |d| {
+                    d.child(div().pt_2().child(Self::action_button(
+                        "empty-import",
+                        KitIcon::Download,
+                        "Import Mailboxes…",
+                        BtnStyle::Normal,
+                        true,
+                        cx,
+                        |app, _cx| app.import_mailboxes(),
+                    )))
+                })
                 .into_any_element()
         } else {
             // Virtualized: only visible rows are built (uniform row height).
@@ -4019,7 +5022,7 @@ impl RustbirdApp {
         div()
             .flex()
             .flex_col()
-            .w(px(380.0))
+            .w(px(LIST_PANE_W))
             .flex_none()
             .h_full()
             .bg(p.surface)
@@ -4392,130 +5395,105 @@ impl RustbirdApp {
                                 .size(px(30.0))
                                 .text_color(p.accent),
                         ),
-                )
-                .child(
+                );
+            // First run: no account yet. Offer the two ways in: set up an
+            // account, or bring existing mail over from Thunderbird.
+            if self.profile.accounts.is_empty() {
+                col = col
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.fg)
+                            .child("Welcome to Rustbird"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(360.0))
+                            .text_center()
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child("Add an account to send and receive mail, or bring your mail over from Thunderbird."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .pt_2()
+                            .child(Self::action_button(
+                                "welcome-add",
+                                KitIcon::Plus,
+                                "Add Account…",
+                                BtnStyle::Primary,
+                                true,
+                                cx,
+                                |app, _cx| app.show_accounts = true,
+                            ))
+                            .child(Self::action_button(
+                                "welcome-import",
+                                KitIcon::Download,
+                                "Import from Thunderbird…",
+                                BtnStyle::Normal,
+                                true,
+                                cx,
+                                |app, _cx| app.import_mailboxes(),
+                            )),
+                    );
+            } else {
+                col = col.child(
                     div()
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.fg)
                         .child("No message selected"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child("Choose a message from the list to read it here."),
                 );
-            if self.profile.accounts.is_empty() {
-                col = col.child(div().pt(px(8.0)).child(Self::action_button(
-                    "welcome-add",
-                    KitIcon::Plus,
-                    "Add an account",
-                    BtnStyle::Primary,
-                    true,
-                    cx,
-                    |app, _cx| app.show_accounts = true,
-                )));
             }
             return col.into_any_element();
         };
 
-        let flagged = msg.flags.contains(Flags::FLAGGED);
-        let from_label = format_addresses(&msg.from);
-        let mut recipients = format!("to {}", format_addresses(&msg.to));
-        if !msg.cc.is_empty() {
-            recipients = format!("{} · cc {}", recipients, format_addresses(&msg.cc));
-        }
-        let in_junk = msg.folder.eq_ignore_ascii_case(FOLDER_JUNK);
-        let (junk_label, junk_op) = if in_junk {
-            ("Mark Not Junk", "notjunk")
-        } else {
-            ("Mark as Junk", "junk")
+        // Header identity: the sender's name leads, the address follows
+        // muted; recipients are names only (addresses on the sender line
+        // are what people check for phishing, not on the "To" line).
+        let (from_name, from_email) = match msg.from.first() {
+            Some(a) => match a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => (n.to_string(), a.email.clone()),
+                None => (a.email.clone(), String::new()),
+            },
+            None => ("(unknown sender)".to_string(), String::new()),
         };
-        let actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .flex_none()
-            .child(
-                self.icon_button("rp-reply", KitIcon::Reply, "Reply", true, cx, |app, _cx| {
-                    app.compose_reply(false)
-                }),
-            )
-            .child(self.icon_button(
-                "rp-reply-all",
-                KitIcon::ReplyAll,
-                "Reply All",
-                true,
-                cx,
-                |app, _cx| app.compose_reply(true),
-            ))
-            .child(self.icon_button(
-                "rp-forward",
-                KitIcon::Forward,
-                "Forward",
-                true,
-                cx,
-                |app, _cx| app.compose_forward(),
-            ))
-            .child(self.icon_button(
-                "rp-read",
-                if msg.is_unread() {
-                    KitIcon::MailOpen
-                } else {
-                    KitIcon::Mail
-                },
-                if msg.is_unread() {
-                    "Mark as Read"
-                } else {
-                    "Mark as Unread"
-                },
-                true,
-                cx,
-                |app, _cx| app.act_selected("read"),
-            ))
-            .child(self.icon_button(
-                "rp-flag",
-                KitIcon::Star,
-                if flagged { "Unflag" } else { "Flag" },
-                true,
-                cx,
-                |app, _cx| app.act_selected("flag"),
-            ))
-            .child(self.tag_menu_button(cx))
-            .child(self.icon_button(
-                "rp-archive",
-                KitIcon::Archive,
-                "Archive",
-                true,
-                cx,
-                |app, _cx| app.act_selected("archive"),
-            ))
-            .child(self.icon_button(
-                "rp-junk",
-                KitIcon::MailWarning,
-                junk_label,
-                true,
-                cx,
-                move |app, _cx| app.act_selected(junk_op),
-            ))
-            .child(self.icon_button(
-                "rp-delete",
-                KitIcon::Trash,
-                "Delete",
-                true,
-                cx,
-                |app, _cx| app.act_selected("delete"),
-            ));
+        let names = |addrs: &[MailAddress]| {
+            addrs
+                .iter()
+                .map(|a| {
+                    a.name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(&a.email)
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut recipients = format!("To: {}", names(&msg.to));
+        if !msg.cc.is_empty() {
+            recipients = format!("{}  ·  Cc: {}", recipients, names(&msg.cc));
+        }
+        let when = msg
+            .date
+            .or(msg.internal_date)
+            .map(date_long)
+            .unwrap_or_default();
 
-        // Inner reading-pane width in px: viewport minus folder pane
-        // (236), message list (380) and body padding (28*2). The subject
+        // Inner reading-pane width in px: viewport minus rail, folder pane,
+        // message list and body padding (28*2). The subject
         // is wrapped to this width (see wrap_line); the body is laid out
         // by the rich text view itself.
         let pane_inner_px =
-            (window.viewport_size().width.as_f32() - 236.0 - 380.0 - 56.0).max(160.0);
-        let subject_max_em = (pane_inner_px - 300.0).max(140.0) / 20.0 * 0.85;
+            (window.viewport_size().width.as_f32() - RAIL_W - FOLDER_PANE_W - LIST_PANE_W - 56.0)
+                .max(160.0);
+        let subject_max_em = pane_inner_px / 20.0 * 0.85;
         // Build the display body once per message and the wrapped subject
         // once per width (bucketed to 10px so resizes do not rewrap every
         // frame); HTML source is capped at 64 KiB.
@@ -4664,30 +5642,6 @@ impl RustbirdApp {
                 cx.open_url(url);
             }
         });
-        if msg
-            .html_body
-            .as_deref()
-            .is_some_and(|h| !h.trim().is_empty())
-        {
-            let plain = self.settings.body_as_plain_text;
-            body_col = body_col.child(div().child(Self::action_button(
-                "toggle-body-as",
-                KitIcon::MailOpen,
-                if plain {
-                    "View as HTML"
-                } else {
-                    "View as plain text"
-                },
-                BtnStyle::Quiet,
-                true,
-                cx,
-                |app, _cx| {
-                    app.settings.body_as_plain_text = !app.settings.body_as_plain_text;
-                    app.reading_cache = None;
-                    app.save_settings();
-                },
-            )));
-        }
         if let Some(banner) = self.remote_images_banner(msg, &p, cx) {
             body_col = body_col.child(banner);
         }
@@ -4770,6 +5724,7 @@ impl RustbirdApp {
                 )
                 .child(grid);
         }
+        // View › HTML Source (⌥⌘U) shows the source under the message.
         if msg.html_body.is_some() {
             let show = self.show_html_source;
             let mut wrap = div()
@@ -4779,19 +5734,6 @@ impl RustbirdApp {
                 .min_w_0()
                 .gap_2()
                 .pt(px(16.0));
-            wrap = wrap.child(div().flex().flex_row().child(Self::action_button(
-                "toggle-html",
-                KitIcon::Code,
-                if show {
-                    "Hide HTML source"
-                } else {
-                    "Show HTML source"
-                },
-                BtnStyle::Quiet,
-                true,
-                cx,
-                |app, _cx| app.show_html_source = !app.show_html_source,
-            )));
             if show {
                 if let Some(cache) = self.reading_cache.as_ref() {
                     if let Some(html) = &cache.html {
@@ -4840,23 +5782,13 @@ impl RustbirdApp {
                     .border_color(p.border)
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .pt(px(4.0))
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.fg)
-                                    .child(subject_cached),
-                            )
-                            .child(actions),
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.fg)
+                            .child(subject_cached),
                     )
                     .children(self.tag_line(&msg.tags, p.fg))
                     .child(
@@ -4865,21 +5797,37 @@ impl RustbirdApp {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(self.avatar(&from_label, 40.0))
+                            .child(self.avatar(&from_name, 40.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(1.0))
+                                    .gap_0p5()
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.fg)
-                                            .child(from_label.clone()),
+                                            .flex()
+                                            .flex_row()
+                                            .items_baseline()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.fg)
+                                                    .child(from_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(from_email),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -4889,9 +5837,15 @@ impl RustbirdApp {
                                             .child(recipients),
                                     ),
                             )
-                            .child(div().flex_none().text_xs().text_color(p.muted).child(
-                                msg.date.map(rustbird_mime::format_date).unwrap_or_default(),
-                            )),
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .self_start()
+                                    .pt_0p5()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(when),
+                            ),
                     ),
             )
             .child(
@@ -4913,11 +5867,11 @@ impl RustbirdApp {
         let busy = self.pending.is_some();
         let (dot, text) = if busy {
             (
-                rgb(0xf59e0b),
+                p.warning,
                 format!("{}  {}", self.pending_label, self.status),
             )
         } else {
-            (rgb(0x10b981), self.status.clone())
+            (p.success, self.status.clone())
         };
         div()
             .flex()
@@ -4941,11 +5895,6 @@ impl RustbirdApp {
                     .bg(dot),
             )
             .child(div().flex_1().min_w_0().truncate().child(text))
-            .child(
-                div()
-                    .text_color(p.faint)
-                    .child(self.profile_dir.display().to_string()),
-            )
             .into_any_element()
     }
 
@@ -4957,6 +5906,20 @@ impl RustbirdApp {
         height: f32,
         cx: &mut Context<Self>,
         content: gpui::AnyElement,
+    ) -> gpui::AnyElement {
+        self.overlay_shell_with_footer(title, width, height, cx, content, None)
+    }
+
+    /// `overlay_shell` with an action bar pinned below the scroll area, so
+    /// a dialog's commit buttons stay visible however long its body is.
+    fn overlay_shell_with_footer(
+        &self,
+        title: &str,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+        content: gpui::AnyElement,
+        footer: Option<gpui::AnyElement>,
     ) -> gpui::AnyElement {
         let p = palette(cx);
         div()
@@ -5019,7 +5982,11 @@ impl RustbirdApp {
                                     .icon(Icon::new(KitIcon::X))
                                     .tooltip("Close (Esc)")
                                     .on_click(cx.listener(|app, _ev, _window, cx| {
-                                        app.close_top_overlay();
+                                        if app.compose.is_some() {
+                                            app.close_compose(cx);
+                                        } else {
+                                            app.close_top_overlay();
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -5032,7 +5999,18 @@ impl RustbirdApp {
                             .overflow_y_scroll()
                             .track_scroll(&self.overlay_scroll)
                             .child(content),
-                    ),
+                    )
+                    .when_some(footer, |panel, footer| {
+                        panel.child(
+                            div()
+                                .flex_none()
+                                .px_5()
+                                .py_3()
+                                .border_t_1()
+                                .border_color(p.border)
+                                .child(footer),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -5080,9 +6058,11 @@ impl RustbirdApp {
                     .flex_row()
                     .items_center()
                     .gap_3()
+                    // Same label lane as `field_row`, so From, To, Cc,
+                    // Bcc and Subject share one leading spine.
                     .child(
                         div()
-                            .w(px(64.0))
+                            .w(px(120.0))
                             .flex_none()
                             .text_sm()
                             .text_color(p.muted)
@@ -5090,37 +6070,44 @@ impl RustbirdApp {
                     )
                     .child(from_row),
             )
-            .child(self.field_row("To:", FieldId::ComposeTo, "compose-to", cx))
-            .child(self.field_row("Cc:", FieldId::ComposeCc, "compose-cc", cx));
+            .child(self.field_row("To:", FieldId::ComposeTo, "compose-to", cx));
         if state.show_bcc {
-            body = body.child(self.field_row("Bcc:", FieldId::ComposeBcc, "compose-bcc", cx));
+            body = body
+                .child(self.field_row("Cc:", FieldId::ComposeCc, "compose-cc", cx))
+                .child(self.field_row("Bcc:", FieldId::ComposeBcc, "compose-bcc", cx));
         } else {
+            // "Bcc" reveals its row from the end of the Cc row (Apple Mail).
             body = body.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_3()
-                    .child(div().w(px(120.0)).text_sm().text_color(p.muted).child(""))
-                    .child(self.button(
-                        "compose-show-bcc",
-                        "Bcc",
-                        BtnStyle::Quiet,
-                        true,
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(self.field_row(
+                        "Cc:",
+                        FieldId::ComposeCc,
+                        "compose-cc",
                         cx,
-                        |app, _cx| {
-                            if let Some(c) = &mut app.compose {
-                                c.show_bcc = true;
-                            }
-                        },
-                    )),
+                    )))
+                    .child(
+                        Button::new("compose-show-bcc")
+                            .ghost()
+                            .label("Bcc")
+                            .tooltip("Add a Bcc field")
+                            .on_click(cx.listener(|app, _ev, _w, cx| {
+                                if let Some(c) = &mut app.compose {
+                                    c.show_bcc = true;
+                                }
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         let templates = load_templates(&self.profile_dir);
         if !templates.is_empty() {
-            let mut row = div().flex().flex_row().items_center().gap_2().child(
+            let mut row = div().flex().flex_row().items_center().gap_3().child(
                 div()
-                    .w(px(64.0))
+                    .w(px(120.0))
                     .flex_none()
                     .text_sm()
                     .text_color(p.muted)
@@ -5201,22 +6188,6 @@ impl RustbirdApp {
                 );
             }
         }
-        body = body.child(self.button(
-            "compose-attach",
-            "Attach file…",
-            BtnStyle::Normal,
-            true,
-            cx,
-            |app, _cx| {
-                if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                    if let Some(c) = &mut app.compose {
-                        for p in paths {
-                            c.attachments.push(ComposeAttachment::from_path(p));
-                        }
-                    }
-                }
-            },
-        ));
         if !state.error.is_empty() {
             body = body.child(
                 div()
@@ -5229,36 +6200,81 @@ impl RustbirdApp {
                     .child(state.error.clone()),
             );
         }
-        body = body
-            .child(div().h(px(1.0)).bg(p.border))
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(self.button("compose-send", if busy { "Sending…" } else { "Send" }, BtnStyle::Primary, !busy, cx, |app, cx| app.compose_action(ComposeAction::Send, cx)))
-                    .child(self.button("compose-draft", "Save Draft", BtnStyle::Normal, true, cx, |app, cx| app.compose_action(ComposeAction::Draft, cx)))
-                    .child(self.button("compose-later", "Send Later", BtnStyle::Normal, true, cx, |app, cx| app.compose_action(ComposeAction::Later, cx)))
-                    .child(div().flex_1())
-                    .child(self.button("compose-discard", "Discard", BtnStyle::Danger, true, cx, |app, _cx| {
-                        app.compose = None;
-                        app.set_status("Compose discarded");
+                Button::new("compose-send")
+                    .primary()
+                    .label(if busy { "Sending…" } else { "Send" })
+                    .loading(busy)
+                    .disabled(busy)
+                    .tooltip("Send (⌘↩)")
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.compose_action(ComposeAction::Send, cx);
+                        cx.notify();
                     })),
             )
-            .child(div().text_xs().text_color(p.muted).child("Ctrl+Enter (or Cmd+Enter) sends. Bcc recipients are not shown to other recipients."));
-        self.overlay_shell("New Message", 760.0, 680.0, cx, body.into_any_element())
+            .child(self.button(
+                "compose-draft",
+                "Save Draft",
+                BtnStyle::Normal,
+                true,
+                cx,
+                |app, cx| app.compose_action(ComposeAction::Draft, cx),
+            ))
+            .child(self.button(
+                "compose-later",
+                "Send Later",
+                BtnStyle::Normal,
+                true,
+                cx,
+                |app, cx| app.compose_action(ComposeAction::Later, cx),
+            ))
+            .child(
+                Button::new("compose-attach")
+                    .ghost()
+                    .icon(Icon::new(KitIcon::Paperclip))
+                    .label("Attach…")
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            if let Some(c) = &mut app.compose {
+                                for p in paths {
+                                    c.attachments.push(ComposeAttachment::from_path(p));
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1())
+            .child(self.button(
+                "compose-discard",
+                "Discard",
+                BtnStyle::Danger,
+                true,
+                cx,
+                |app, _cx| {
+                    app.compose = None;
+                    app.set_status("Compose discarded");
+                },
+            ));
+        self.overlay_shell_with_footer(
+            "New Message",
+            760.0,
+            680.0,
+            cx,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        )
     }
 
     fn accounts_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let mut body = div().flex().flex_col().gap_3().p_5();
-        body = body.child(
-            div()
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.fg)
-                .child("Accounts"),
-        );
+        body = body.child(self.settings_tabs(1, cx));
         if self.profile.accounts.is_empty() {
             body = body.child(
                 div()
@@ -5288,7 +6304,7 @@ impl RustbirdApp {
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(self.avatar(&format!("{} <{}>", a.name, a.email), 34.0))
+                    .child(self.avatar(if a.name.is_empty() { &a.email } else { &a.name }, 34.0))
                     .child(
                         div()
                             .flex_1()
@@ -5461,9 +6477,9 @@ impl RustbirdApp {
             .child(div().text_xs().text_color(p.muted).child("The password itself is read from the named environment variable at sync/send time and is never written to disk."))
             .child(div().text_xs().text_color(p.muted).child("Gmail sign-in needs your own Google OAuth client: set GOOGLE_OAUTH_CLIENT_ID + GOOGLE_OAUTH_SECRET in the env or <profile>/.env (see .env.example), or fill the OAuth fields above. Microsoft sign-in (Microsoft 365, Outlook.com, Hotmail) uses the client ID built into this build, or MICROSOFT_OAUTH_CLIENT_ID; mail only, calendars are not synced. Tokens in <profile>/oauth.json (0600)."));
         self.overlay_shell(
-            "Account Settings",
-            720.0,
-            720.0,
+            "Settings",
+            SETTINGS_W,
+            SETTINGS_H,
             cx,
             body.into_any_element(),
         )
@@ -5736,6 +6752,28 @@ impl RustbirdApp {
         row.into_any_element()
     }
 
+    /// General | Accounts switcher shared by the two Settings panes, so
+    /// account setup lives inside Settings instead of its own entry point.
+    fn settings_tabs(&self, selected: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        use gpui_kit::component::tab::{Tab, TabBar};
+        let app = cx.weak_entity();
+        TabBar::new("settings-tabs")
+            .segmented()
+            .selected_index(selected)
+            .child(Tab::new().label("General"))
+            .child(Tab::new().label("Accounts"))
+            .on_click(move |ix, _window, cx| {
+                let ix = *ix;
+                let _ = app.update(cx, |app, cx| {
+                    app.blur_fields();
+                    app.show_settings = ix == 0;
+                    app.show_accounts = ix == 1;
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+
     fn settings_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let s = &self.settings;
@@ -5749,10 +6787,7 @@ impl RustbirdApp {
         };
         let mut body = div().flex().flex_col().gap_2().p_5();
         body = body
-            .child(
-                div().flex().flex_col().pb(px(4.0))
-                    .child(div().text_xs().text_color(p.muted).child("Preferences are saved in <profile>/settings.json. Press Cmd+, anywhere to open this dialog.")),
-            )
+            .child(div().pb_2().child(self.settings_tabs(0, cx)))
             .child(Self::settings_section(&p, "Appearance"))
             .child(
                 div().flex().flex_row().items_center().gap_3().px(px(12.0)).py(px(9.0))
@@ -5843,18 +6878,6 @@ impl RustbirdApp {
                 app.save_settings();
             }))
             .child(div().h(px(1.0)).bg(p.border).my(px(6.0)))
-            .child(Self::settings_section(&p, "Account"))
-            .child(
-                div().flex().flex_row().items_center().gap_3().px(px(10.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col()
-                        .child(div().text_sm().text_color(p.fg).child(format!("{} account(s) configured", self.profile.accounts.len())))
-                        .child(div().text_xs().text_color(p.muted).child("Servers, passwords (env-var names), and Google sign-in.")))
-                    .child(self.button("set-accounts", "Account Settings…", BtnStyle::Normal, true, cx, |app, _cx| {
-                        app.show_settings = false;
-                        app.show_accounts = true;
-                    })),
-            )
-            .child(div().h(px(1.0)).bg(p.border).my(px(6.0)))
             .child(Self::settings_section(&p, "Profile"))
             .child(
                 div().flex().flex_row().items_center().gap_3().px(px(10.0))
@@ -5864,7 +6887,13 @@ impl RustbirdApp {
                         app.show_about = true;
                     })),
             );
-        self.overlay_shell("Settings", 640.0, 560.0, cx, body.into_any_element())
+        self.overlay_shell(
+            "Settings",
+            SETTINGS_W,
+            SETTINGS_H,
+            cx,
+            body.into_any_element(),
+        )
     }
 
     fn confirm_delete_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -5880,52 +6909,142 @@ impl RustbirdApp {
                 }
             })
             .unwrap_or_default();
+        // Title names the object; body adds only the consequence.
+        let body = div()
+            .p_5()
+            .text_sm()
+            .text_color(p.muted)
+            .child("The message moves to Trash.");
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap_2()
+            .child(self.button(
+                "confirm-delete-cancel",
+                "Cancel",
+                BtnStyle::Normal,
+                true,
+                cx,
+                |app, _cx| app.confirm_delete = false,
+            ))
+            .child(self.button(
+                "confirm-delete-yes",
+                "Delete",
+                BtnStyle::Danger,
+                true,
+                cx,
+                |app, _cx| {
+                    app.confirm_delete = false;
+                    app.act_selected_confirmed("delete", true);
+                },
+            ));
+        self.overlay_shell_with_footer(
+            &format!("Delete “{}”?", truncate(&subject, 48)),
+            440.0,
+            200.0,
+            cx,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        )
+    }
+
+    fn new_folder_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        let can_create = !self.new_folder_name.trim().trim_matches('/').is_empty();
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .p_6()
+            .p_5()
+            .child(self.text_input(FieldId::NewFolderName, "new-folder-name", false, cx))
             .child(
                 div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.fg)
-                    .child("Delete this message?"),
-            )
-            .child(
-                div()
-                    .text_sm()
+                    .text_xs()
                     .text_color(p.muted)
-                    .child(format!("“{}” will be moved to Trash.", subject)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .justify_end()
-                    .pt(px(6.0))
-                    .child(self.button(
-                        "confirm-delete-cancel",
-                        "Cancel",
-                        BtnStyle::Normal,
-                        true,
-                        cx,
-                        |app, _cx| app.confirm_delete = false,
-                    ))
-                    .child(self.button(
-                        "confirm-delete-yes",
-                        "Delete",
-                        BtnStyle::Danger,
-                        true,
-                        cx,
-                        |app, _cx| {
-                            app.confirm_delete = false;
-                            app.act_selected_confirmed("delete", true);
-                        },
-                    )),
+                    .child("The folder is also created on your mail server at the next sync."),
             );
-        self.overlay_shell("Delete Message", 440.0, 240.0, cx, body.into_any_element())
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap_2()
+            .child(self.button(
+                "new-folder-cancel",
+                "Cancel",
+                BtnStyle::Normal,
+                true,
+                cx,
+                |app, _| {
+                    app.show_new_folder = false;
+                    app.blur_fields();
+                },
+            ))
+            .child(self.button(
+                "new-folder-create",
+                "Create",
+                BtnStyle::Primary,
+                can_create,
+                cx,
+                |app, _| app.create_folder_from_dialog(),
+            ));
+        self.overlay_shell_with_footer(
+            "New Folder",
+            420.0,
+            230.0,
+            cx,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        )
+    }
+
+    fn confirm_delete_folder_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        let name = self.confirm_delete_folder.clone().unwrap_or_default();
+        let count = self
+            .folders
+            .iter()
+            .find(|f| f.name == name)
+            .map_or(0, |f| f.total);
+        let detail = match count {
+            0 => "The folder is removed here and on your mail server. This can’t be undone."
+                .to_string(),
+            1 => "Its 1 message is deleted here and on your mail server. This can’t be undone."
+                .to_string(),
+            n => format!(
+                "Its {n} messages are deleted here and on your mail server. This can’t be undone."
+            ),
+        };
+        let body = div().p_5().text_sm().text_color(p.muted).child(detail);
+        let footer = div()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap_2()
+            .child(self.button(
+                "delete-folder-cancel",
+                "Cancel",
+                BtnStyle::Normal,
+                true,
+                cx,
+                |app, _| app.confirm_delete_folder = None,
+            ))
+            .child(self.button(
+                "delete-folder-yes",
+                "Delete",
+                BtnStyle::Danger,
+                true,
+                cx,
+                |app, _| app.delete_folder_confirmed(),
+            ));
+        self.overlay_shell_with_footer(
+            &format!("Delete “{name}”?"),
+            440.0,
+            200.0,
+            cx,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+        )
     }
 
     fn about_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -5982,6 +7101,13 @@ impl Render for RustbirdApp {
             });
         }
         self.sync_inputs(window, cx);
+        match &self.compose {
+            Some(c) if self.compose_baseline.is_none() => {
+                self.compose_baseline = Some(compose_fingerprint(c));
+            }
+            None => self.compose_baseline = None,
+            _ => {}
+        }
         if self.push_requested && self.first_frame_rendered {
             self.push_requested = false;
             self.schedule_push(cx);
@@ -6039,8 +7165,9 @@ impl Render for RustbirdApp {
                 .child(content),
             AppView::Calendar => div().flex().flex_row().flex_1().min_h_0().child(content),
         };
-        let mut root = div()
-            .id("root")
+        self.sync_menus(cx);
+        let root = self.register_commands(div().id("root"), cx);
+        let mut root = root
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 let focused_input = app.focused_field(window, cx).is_some();
@@ -6073,6 +7200,10 @@ impl Render for RustbirdApp {
             root = root.child(self.compose_overlay(cx));
         } else if self.confirm_delete {
             root = root.child(self.confirm_delete_overlay(cx));
+        } else if self.confirm_delete_folder.is_some() {
+            root = root.child(self.confirm_delete_folder_overlay(cx));
+        } else if self.show_new_folder {
+            root = root.child(self.new_folder_overlay(cx));
         } else if self.show_accounts {
             root = root.child(self.accounts_overlay(cx));
         } else if self.show_addrbook {
@@ -6404,6 +7535,17 @@ mod macos {
     }
 }
 
+/// Where Thunderbird keeps its profiles on this platform.
+fn thunderbird_profiles_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Thunderbird").join("Profiles"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Thunderbird/Profiles"))
+    } else {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".thunderbird"))
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn set_dock_badge(label: Option<&str>) {
     macos::set_dock_badge(label)
@@ -6477,12 +7619,11 @@ fn main() {
     });
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);
-        gpui_kit::component::theme::Theme::update(cx, |theme| {
-            theme.primary = rgb(0x0060df).into();
-            theme.button_primary = rgb(0x0060df).into();
-            theme.button_primary_hover = rgb(0x0053c2).into();
-            theme.button_primary_active = rgb(0x004bb0).into();
-        });
+        bind_command_keys(cx);
+        install_brand_theme(cx);
+        // Load the branded config now so the first frame is already blue;
+        // the window's own preference is applied on its first render.
+        Theme::change(cx.window_appearance(), None, cx);
         open_main_window(profile_dir, cx, Some(startup_rx));
         cx.activate(true);
     });
@@ -6521,9 +7662,62 @@ mod tests {
     #[test]
     fn date_friendly_formats() {
         assert_eq!(date_friendly(None), "");
-        assert_eq!(date_friendly(Some(0)), "1970-01-01");
+        assert_eq!(date_friendly_local(Some(0)), "1970-01-01");
         let now = today_days() * 86400 + 13 * 3600 + 5 * 60;
-        assert_eq!(date_friendly(Some(now)), "13:05");
+        assert_eq!(date_friendly_local(Some(now)), "13:05");
+    }
+
+    #[test]
+    fn date_long_formats() {
+        let today = 20_804; // Thu 17 Dec 2026
+        let at = |day: i64| day * 86400 + 19 * 3600 + 24 * 60;
+        assert_eq!(date_long_local(at(today), today), "Today at 19:24");
+        assert_eq!(date_long_local(at(today - 1), today), "Yesterday at 19:24");
+        assert_eq!(date_long_local(at(today - 3), today), "Monday at 19:24");
+        assert_eq!(date_long_local(at(today - 30), today), "17 Nov at 19:24");
+        assert_eq!(
+            date_long_local(at(today - 400), today),
+            "12 Nov 2025 at 19:24"
+        );
+    }
+
+    #[test]
+    fn mailbox_folder_mapping() {
+        let f = |p: &str| mailbox_folder_for(Path::new(p));
+        assert_eq!(f("/tb/Mail/Local Folders/Inbox").as_deref(), Some("Inbox"));
+        assert_eq!(
+            f("/tb/Mail/Local Folders/Sent Messages").as_deref(),
+            Some("Sent")
+        );
+        assert_eq!(f("/tb/Mail/Local Folders/Inbox.msf"), None);
+        assert_eq!(f("/tb/Work.sbd/Projects").as_deref(), Some("Work/Projects"));
+        assert_eq!(
+            f("/tb/Work.sbd/2026.sbd/Q1").as_deref(),
+            Some("Work/2026/Q1")
+        );
+        assert_eq!(f("/x/receipts.mbox").as_deref(), Some("receipts"));
+        assert_eq!(f("/x/inbox.mbox").as_deref(), Some("Inbox"));
+        // A nested folder that happens to be called "Sent" stays nested.
+        assert_eq!(f("/tb/Work.sbd/Sent").as_deref(), Some("Work/Sent"));
+    }
+
+    #[test]
+    fn display_names_cases() {
+        assert_eq!(
+            display_names("Maya Lindqvist <maya@x.studio>"),
+            "Maya Lindqvist"
+        );
+        assert_eq!(
+            display_names("\"Keller, Jonas\" <j@x.studio>"),
+            "Keller, Jonas"
+        );
+        assert_eq!(display_names("<n@github.com>"), "n@github.com");
+        assert_eq!(display_names("plain@x.com"), "plain@x.com");
+        assert_eq!(
+            display_names("A <a@x>, \"B, C\" <b@x>, d@x"),
+            "A, B, C, d@x"
+        );
+        assert_eq!(display_names(""), "");
     }
 
     #[test]

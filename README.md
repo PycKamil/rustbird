@@ -306,14 +306,6 @@ from Thunderbird's default mbox folders.
   a "Sign in with Google" button in Account Settings (blank OAuth fields =
   `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_SECRET` from env or `<profile>/.env`).
 
-
-## MCP server (agents)
-
-Rustbird can serve [MCP](https://modelcontextprotocol.io) tools so an AI
-agent can look up mail and calendar events. **Read-only** and **off by
-default**. Tools: `list_accounts`, `list_folders`, `list_mail`,
-`search_mail`, `get_message`, `list_calendars`, `list_events`
-(recurring events expanded; body text capped, no attachment contents).
 - **OAuth2 (Microsoft 365 / Outlook.com / Hotmail):** Microsoft has turned
   off password login for these accounts; sign in with Microsoft instead.
   In the GUI press **Add Microsoft 365 / Outlook (one click)** in Account
@@ -342,6 +334,14 @@ default**. Tools: `list_accounts`, `list_folders`, `list_mail`,
   publisher is verified, and tenant admins can disable IMAP/POP/SMTP AUTH
   per mailbox.
 
+
+## MCP server (agents)
+
+Rustbird can serve [MCP](https://modelcontextprotocol.io) tools so an AI
+agent can look up mail and calendar events. **Read-only** and **off by
+default**. Tools: `list_accounts`, `list_folders`, `list_mail`,
+`search_mail`, `get_message`, `list_calendars`, `list_events`
+(recurring events expanded; body text capped, no attachment contents).
 
 Two transports, same profile data:
 
