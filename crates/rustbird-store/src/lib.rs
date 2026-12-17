@@ -946,6 +946,71 @@ impl Store {
         Ok(true)
     }
 
+    /// Run message filters on one stored message (Thunderbird: the
+    /// incoming-mail / "Run Filters on Folder" filter pass). Applies
+    /// the flag part of the plan, then files the message (creating the
+    /// target folder if missing; every change is journaled for IMAP like
+    /// a manual one). With `dry_run`, only evaluates. Returns the plan
+    /// and the folder the message is in afterwards.
+    pub fn apply_filters(
+        &self,
+        rules: &[filters::FilterRule],
+        account: Option<&str>,
+        folder: &str,
+        id: &str,
+        dry_run: bool,
+    ) -> StoreResult<(filters::FilterPlan, String)> {
+        if !rules.iter().any(|r| r.enabled && r.applies_to(account)) {
+            return Ok((filters::FilterPlan::default(), folder.to_string()));
+        }
+        let msg = self.read_message(folder, id)?;
+        let plan = filters::evaluate(rules, account, &msg);
+        let dest = match &plan.dest {
+            None => folder.to_string(),
+            Some(filters::FilterDest::Folder(f)) => f.clone(),
+            Some(filters::FilterDest::Junk) => FOLDER_JUNK.to_string(),
+            Some(filters::FilterDest::Trash) => FOLDER_TRASH.to_string(),
+        };
+        if dry_run || plan.is_empty() {
+            return Ok((plan, dest));
+        }
+        let new_flags = plan.apply_flags(msg.flags);
+        if new_flags != msg.flags {
+            self.set_flags(folder, id, new_flags)?;
+        }
+        if !dest.eq_ignore_ascii_case(folder) {
+            if !self.folder_exists(&dest) {
+                self.create_folder(&dest)?;
+                if matches!(plan.dest, Some(filters::FilterDest::Folder(_))) {
+                    // A user-named target: create it on the server too,
+                    // like `folder create` (Junk/Trash map to specials).
+                    self.record_folder_create(&dest);
+                }
+            }
+            self.move_message(folder, id, &dest)?;
+        }
+        Ok((plan, dest))
+    }
+
+    /// Run filters over every message currently in `folder`. Returns
+    /// `(id, subject, plan, resulting folder)` for each matched message.
+    pub fn run_filters_on_folder(
+        &self,
+        rules: &[filters::FilterRule],
+        account: Option<&str>,
+        folder: &str,
+        dry_run: bool,
+    ) -> StoreResult<Vec<(String, String, filters::FilterPlan, String)>> {
+        let mut out = Vec::new();
+        for m in self.list_messages(folder)? {
+            let (plan, dest) = self.apply_filters(rules, account, folder, &m.id, dry_run)?;
+            if !plan.is_empty() {
+                out.push((m.id, m.subject, plan, dest));
+            }
+        }
+        Ok(out)
+    }
+
     /// Manual training marks (Thunderbird "Mark as Junk/Not Junk"):
     /// move the message and train the profile filter from it.
     /// Returns the updated `(ham_msgs, spam_msgs)` training counts.
@@ -1367,6 +1432,66 @@ mod tests {
         let with_att: Vec<_> = list.iter().filter(|m| m.has_attachments).collect();
         assert_eq!(with_att.len(), 1);
         assert_eq!(with_att[0].subject, "with attachment");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_flag_and_file_messages() {
+        use filters::{parse_action, parse_condition, FilterRule};
+        let root = temp_root("filters");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let a = s
+            .add_message(
+                "Inbox",
+                &raw("weekly digest", "news@lists.org"),
+                Flags::default(),
+            )
+            .unwrap();
+        let b = s
+            .add_message(
+                "Inbox",
+                &raw("hello", "friend@example.com"),
+                Flags::default(),
+            )
+            .unwrap();
+        let rules = vec![FilterRule {
+            name: "lists".into(),
+            enabled: true,
+            accounts: vec![],
+            match_any: false,
+            conditions: vec![parse_condition("from ends-with @lists.org").unwrap()],
+            actions: vec![
+                parse_action("mark-read").unwrap(),
+                parse_action("move-to Lists/News").unwrap(),
+            ],
+        }];
+        // Dry run changes nothing.
+        let hits = s
+            .run_filters_on_folder(&rules, None, "Inbox", true)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].3, "Lists/News");
+        assert!(!s.folder_exists("Lists/News"));
+        // Scoped to another account: nothing applies.
+        let mut scoped = rules.clone();
+        scoped[0].accounts = vec!["work".into()];
+        let (p, f) = s
+            .apply_filters(&scoped, Some("home"), "Inbox", &a, false)
+            .unwrap();
+        assert!(p.is_empty() && f == "Inbox");
+        // Real run: moved, marked read, untouched message stays.
+        let hits = s
+            .run_filters_on_folder(&rules, Some("home"), "Inbox", false)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let moved = s.list_messages("Lists/News").unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].id, a);
+        assert!(moved[0].flags.contains(Flags::SEEN));
+        let inbox = s.list_messages("Inbox").unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].id, b);
         let _ = std::fs::remove_dir_all(&root);
     }
 

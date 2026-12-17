@@ -215,6 +215,22 @@ MAIL
           [--account ID] [--draft | --send-later]   (default: send via SMTP)
           [--template NAME] [--reply ID] [--in-reply-to MID] [--references MIDS]
   template list|add --name N [--subject S] (--body T | --body-file F)|delete NAME
+
+FILTERS (rules; run on new Inbox mail at sync, filters before junk)
+  filter list
+  filter add --name N --if COND [--if COND]... --then ACTION [--then ACTION]...
+             [--any] [--account ID]... [--disabled]     (same name replaces)
+      COND:   FIELD OP VALUE — FIELD from|to|cc|to-or-cc|subject|body|
+              header:NAME|size (KB)|attachment (is/is-not, no value)|all
+              OP contains|not-contains|is|is-not|begins-with|ends-with|gt|lt
+      ACTION: move-to FOLDER|mark-read|mark-unread|flag|junk|delete|stop
+      e.g. filter add --name Rust --if \"header:List-Id contains rust-lang\"
+                      --then mark-read --then \"move-to Lists/Rust\"
+  filter delete|enable|disable NAME
+  filter up|down NAME               (rules run top to bottom)
+  filter run [--folder F] [--account ID] [--dry-run]   (default folder Inbox;
+                                    without --account only unscoped rules run)
+  filter import FILE [--account ID]  (Thunderbird msgFilterRules.dat)
   import-mbox FILE [--folder F]
   export-mbox --out FILE [--folder F]
 
@@ -298,6 +314,7 @@ fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
         "mail" => mail_cmd(ctx, &args),
         "compose" => compose_cmd(ctx, &args),
         "template" => template_cmd(ctx, &args),
+        "filter" => filter_cmd(ctx, &args),
         "import-mbox" => {
             let file = args
                 .pos
@@ -920,6 +937,197 @@ fn template_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         }
         other => Err(usage_err(&format!(
             "unknown template subcommand '{}' (list|add|delete)",
+            other
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------- filters
+
+fn filter_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
+    use rustbird_core::filters::*;
+    let sub = args.pos.first().map(|s| s.as_str()).unwrap_or("");
+    let mut rules = load_filters(&ctx.profile_dir);
+    let name_arg = || {
+        args.pos
+            .get(1)
+            .map(|s| s.as_str())
+            .ok_or_else(|| usage_err(&format!("filter {} needs NAME", sub)))
+    };
+    let find = |rules: &[FilterRule], name: &str| {
+        rules
+            .iter()
+            .position(|r| r.name == name)
+            .ok_or_else(|| CliError::Msg(format!("no filter '{}'", name)))
+    };
+    // Exact id/email match (Profile::account falls back to the first
+    // account, which would silently scope a rule to the wrong one).
+    let resolve_account = |s: &str| -> CliResult<String> {
+        ctx.load_profile()
+            .accounts
+            .iter()
+            .find(|a| a.id == s || a.email.eq_ignore_ascii_case(s))
+            .map(|a| a.id.clone())
+            .ok_or_else(|| CliError::Msg(format!("no account '{}'", s)))
+    };
+    match sub {
+        "list" | "" => {
+            if ctx.json {
+                ctx.out_json(&serde_json::to_value(&rules).unwrap());
+            } else if rules.is_empty() {
+                ctx.out("(no filters)");
+            } else {
+                for (i, r) in rules.iter().enumerate() {
+                    let scope = if r.accounts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [accounts: {}]", r.accounts.join(", "))
+                    };
+                    ctx.out(&format!(
+                        "{}. {}{}{}",
+                        i + 1,
+                        r.name,
+                        if r.enabled { "" } else { "  (disabled)" },
+                        scope
+                    ));
+                    let joiner = if r.match_any {
+                        "\n      or "
+                    } else {
+                        "\n      and "
+                    };
+                    let conds: Vec<String> = r.conditions.iter().map(|c| c.to_string()).collect();
+                    let acts: Vec<String> = r.actions.iter().map(|a| a.to_string()).collect();
+                    ctx.out(&format!("   if   {}", conds.join(joiner)));
+                    ctx.out(&format!("   then {}", acts.join(", ")));
+                }
+            }
+            Ok(())
+        }
+        "add" => {
+            let name = args.need("name")?.to_string();
+            let conditions = args
+                .opt_all("if")
+                .iter()
+                .map(|c| parse_condition(c))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| usage_err(&e))?;
+            let actions = args
+                .opt_all("then")
+                .iter()
+                .map(|a| parse_action(a))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| usage_err(&e))?;
+            if conditions.is_empty() || actions.is_empty() {
+                return Err(usage_err(
+                    "filter add needs at least one --if and one --then",
+                ));
+            }
+            let accounts = args
+                .opt_all("account")
+                .into_iter()
+                .map(resolve_account)
+                .collect::<CliResult<Vec<_>>>()?;
+            let rule = FilterRule {
+                name: name.clone(),
+                enabled: !args.has("disabled"),
+                accounts,
+                match_any: args.has("any"),
+                conditions,
+                actions,
+            };
+            match rules.iter_mut().find(|r| r.name == name) {
+                Some(slot) => *slot = rule,
+                None => rules.push(rule),
+            }
+            save_filters(&ctx.profile_dir, &rules)?;
+            ctx.out(&format!("saved filter {}", name));
+            Ok(())
+        }
+        "delete" | "enable" | "disable" | "up" | "down" => {
+            let name = name_arg()?;
+            let i = find(&rules, name)?;
+            match sub {
+                "delete" => {
+                    rules.remove(i);
+                }
+                "enable" => rules[i].enabled = true,
+                "disable" => rules[i].enabled = false,
+                "up" if i > 0 => rules.swap(i, i - 1),
+                "down" if i + 1 < rules.len() => rules.swap(i, i + 1),
+                _ => {}
+            }
+            save_filters(&ctx.profile_dir, &rules)?;
+            ctx.out(&format!("{} filter {}", sub, name));
+            Ok(())
+        }
+        "run" => {
+            let folder = args.opt("folder").unwrap_or(FOLDER_INBOX);
+            let account = args.opt("account").map(resolve_account).transpose()?;
+            let account = account.as_deref();
+            let dry = args.has("dry-run");
+            let hits = ctx
+                .store
+                .run_filters_on_folder(&rules, account, folder, dry)?;
+            if ctx.json {
+                let v: Vec<_> = hits
+                    .iter()
+                    .map(|(id, subject, plan, dest)| {
+                        serde_json::json!({
+                            "id": id,
+                            "subject": subject,
+                            "rules": plan.matched,
+                            "folder": dest,
+                        })
+                    })
+                    .collect();
+                ctx.out_json(&serde_json::Value::Array(v));
+            } else {
+                for (id, subject, plan, dest) in &hits {
+                    let short: String = id.chars().take(12).collect();
+                    let to = if dest.eq_ignore_ascii_case(folder) {
+                        String::new()
+                    } else {
+                        format!(" -> {}", dest)
+                    };
+                    ctx.out(&format!(
+                        "{}  {}  [{}]{}",
+                        short,
+                        subject,
+                        plan.matched.join(", "),
+                        to
+                    ));
+                }
+                ctx.out(&format!(
+                    "{} {} message(s) in {}",
+                    if dry { "would filter" } else { "filtered" },
+                    hits.len(),
+                    folder
+                ));
+            }
+            Ok(())
+        }
+        "import" => {
+            let file = name_arg()?;
+            let account = args.opt("account").map(resolve_account).transpose()?;
+            let account = account.as_deref();
+            let text = String::from_utf8_lossy(&std::fs::read(file)?).into_owned();
+            let imp = import_thunderbird(&text, account);
+            for w in &imp.warnings {
+                eprintln!("warning: {}", w);
+            }
+            let n = imp.rules.len();
+            for r in imp.rules {
+                match rules.iter_mut().find(|x| x.name == r.name) {
+                    Some(slot) => *slot = r,
+                    None => rules.push(r),
+                }
+            }
+            save_filters(&ctx.profile_dir, &rules)?;
+            ctx.out(&format!("imported {} filter(s) from {}", n, file));
+            Ok(())
+        }
+        other => Err(usage_err(&format!(
+            "unknown filter subcommand '{}' (list|add|delete|enable|disable|up|down|run|import)",
             other
         ))),
     }

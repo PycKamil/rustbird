@@ -600,3 +600,184 @@ fn relogin_does_not_duplicate_mail() {
     );
     let _ = std::fs::remove_dir_all(&prof);
 }
+
+#[test]
+fn filters_apply_at_sync_and_on_demand() {
+    let prof = temp_profile("filters");
+    run_ok(&prof, &["init"]);
+    let (port, _server) = serve_many(imap_mock);
+    run_ok(
+        &prof,
+        &[
+            "account",
+            "add",
+            "--email",
+            "me@example.com",
+            "--name",
+            "Me",
+            "--id",
+            "me",
+            "--imap",
+            &format!("127.0.0.1:{}", port),
+            "--imap-user",
+            "me",
+            "--imap-security",
+            "plain",
+            "--password-env",
+            "RUSTBIRD_TEST_PW",
+        ],
+    );
+    // Bad input is a usage error, nothing saved.
+    let bad = run(
+        &prof,
+        &[
+            "filter",
+            "add",
+            "--name",
+            "x",
+            "--if",
+            "from frobs y",
+            "--then",
+            "flag",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    let bad = run(
+        &prof,
+        &[
+            "filter",
+            "add",
+            "--name",
+            "x",
+            "--if",
+            "all",
+            "--then",
+            "flag",
+            "--account",
+            "nope",
+        ],
+    );
+    assert!(!bad.status.success());
+    // Scoped to another account: never applies to "me".
+    run_ok(
+        &prof,
+        &[
+            "account",
+            "add",
+            "--email",
+            "w@example.com",
+            "--name",
+            "W",
+            "--id",
+            "work",
+            "--smtp",
+            "127.0.0.1:1",
+        ],
+    );
+    run_ok(
+        &prof,
+        &[
+            "filter",
+            "add",
+            "--name",
+            "Work only",
+            "--if",
+            "all",
+            "--then",
+            "delete",
+            "--account",
+            "work",
+        ],
+    );
+    run_ok(
+        &prof,
+        &[
+            "filter",
+            "add",
+            "--name",
+            "Carol",
+            "--if",
+            "from contains carol@",
+            "--if",
+            "subject begins-with synced",
+            "--then",
+            "flag",
+            "--then",
+            "move-to People/Carol",
+        ],
+    );
+    let list = run_ok(&prof, &["filter", "list"]);
+    assert!(
+        list.contains("2. Carol") && list.contains("move-to People/Carol"),
+        "{}",
+        list
+    );
+
+    let out = run_ok(&prof, &["sync", "--imap", "--account", "me"]);
+    assert!(out.contains("1 new messages (1 filtered)"), "{}", out);
+    let inbox = run_ok(&prof, &["--json", "mail", "list", "--folder", "Inbox"]);
+    assert!(!inbox.contains("Synced from IMAP"), "{}", inbox);
+    let moved = run_ok(
+        &prof,
+        &["--json", "mail", "list", "--folder", "People/Carol"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&moved).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1, "{}", moved);
+    // Server flags (\Seen) are kept; the filter added \Flagged.
+    let flags = v[0]["flags"].as_u64().unwrap();
+    assert_eq!(flags & 0b101, 0b101, "{}", moved);
+
+    // On-demand run over a folder: dry run first, then real.
+    run_ok(
+        &prof,
+        &[
+            "filter",
+            "add",
+            "--name",
+            "Archive Carol",
+            "--if",
+            "from is carol@example.com",
+            "--then",
+            "move-to Archive",
+        ],
+    );
+    run_ok(&prof, &["filter", "disable", "Carol"]);
+    let dry = run_ok(
+        &prof,
+        &["filter", "run", "--folder", "People/Carol", "--dry-run"],
+    );
+    assert!(
+        dry.contains("would filter 1") && dry.contains("-> Archive"),
+        "{}",
+        dry
+    );
+    assert!(run_ok(&prof, &["--json", "mail", "list", "--folder", "Archive"]).trim() == "[]");
+    run_ok(&prof, &["filter", "run", "--folder", "People/Carol"]);
+    let arch = run_ok(&prof, &["--json", "mail", "list", "--folder", "Archive"]);
+    assert!(arch.contains("Synced from IMAP"), "{}", arch);
+
+    // Thunderbird import.
+    let dat = prof.join("msgFilterRules.dat");
+    std::fs::write(
+        &dat,
+        "version=\"9\"\nlogging=\"no\"\nname=\"TB rule\"\nenabled=\"yes\"\ntype=\"17\"\naction=\"Mark read\"\naction=\"Forward\"\nactionValue=\"x@y.z\"\ncondition=\"AND (subject,contains,invoice)\"\n",
+    )
+    .unwrap();
+    let out = run(
+        &prof,
+        &["filter", "import", dat.to_str().unwrap(), "--account", "me"],
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Forward"));
+    let json = run_ok(&prof, &["--json", "filter", "list"]);
+    assert!(
+        json.contains("\"TB rule\"") && json.contains("mark_read"),
+        "{}",
+        json
+    );
+    run_ok(&prof, &["filter", "delete", "TB rule"]);
+    run_ok(&prof, &["filter", "up", "Archive Carol"]);
+    let list = run_ok(&prof, &["filter", "list"]);
+    assert!(list.contains("2. Archive Carol"), "{}", list);
+    let _ = std::fs::remove_dir_all(&prof);
+}

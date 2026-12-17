@@ -15,6 +15,7 @@
 
 mod calendar_view;
 mod compose;
+mod filters_view;
 mod html_view;
 mod remote_images;
 
@@ -577,6 +578,11 @@ enum FieldId {
     CalEnd,
     CalLocation,
     CalDesc,
+    // Message filter editor (see filters_view).
+    FilterName,
+    FilterFolder,
+    FilterValue(u8),
+    FilterHeader(u8),
 }
 
 impl FieldId {
@@ -642,6 +648,10 @@ impl FieldId {
             FieldId::CalStart | FieldId::CalEnd => "HH:MM",
             FieldId::CalLocation => "Add a location",
             FieldId::CalDesc => "Add a description",
+            FieldId::FilterName => "e.g. Mailing lists",
+            FieldId::FilterFolder => "Folder, e.g. Lists/Rust",
+            FieldId::FilterValue(_) => "value",
+            FieldId::FilterHeader(_) => "e.g. List-Id",
             _ => "",
         }
     }
@@ -929,6 +939,13 @@ struct RustbirdApp {
     compose: Option<ComposeState>,
     show_accounts: bool,
     show_addrbook: bool,
+    /// Message Filters dialog (list, or the editor when `filter_editing`).
+    show_filters: bool,
+    filters: Vec<rustbird_core::filters::FilterRule>,
+    filter_form: filters_view::FilterForm,
+    filter_editing: bool,
+    /// Import result / save error shown above the filter list.
+    filter_notice: String,
     show_about: bool,
     show_settings: bool,
     confirm_delete: bool,
@@ -1048,6 +1065,11 @@ impl RustbirdApp {
             compose: None,
             show_accounts: false,
             show_addrbook: false,
+            show_filters: false,
+            filters: Vec::new(),
+            filter_form: filters_view::FilterForm::default(),
+            filter_editing: false,
+            filter_notice: String::new(),
             show_about: false,
             show_settings: false,
             view: settings.view,
@@ -1770,6 +1792,11 @@ impl RustbirdApp {
                         if let Some(c) = &mut self.compose {
                             c.error = err;
                         }
+                    } else {
+                        // A sync failing on a later account has already
+                        // stored (and filtered) the earlier accounts' mail.
+                        self.refresh_folders();
+                        self.refresh_messages();
                     }
                 }
                 // Background sync that found new mail: desktop
@@ -1866,14 +1893,12 @@ impl RustbirdApp {
                     }
                 },
             );
-            let text = match result {
-                Err(e) => format!("ERR: {}", e),
-                Ok(_) if parts.is_empty() => {
-                    "ERR: no servers configured for any account".to_string()
-                }
-                Ok(_) => parts.join(" · "),
-            };
-            let _ = tx.send(PendingResult { text, new_mail, notify });
+            let text = sync_status_text(result.map(|_| ()).map_err(|e| e.to_string()), &parts);
+            let _ = tx.send(PendingResult {
+                text,
+                new_mail,
+                notify,
+            });
         });
         self.pending = Some(rx);
         self.pending_label = "Get Messages…".to_string();
@@ -2344,6 +2369,10 @@ impl RustbirdApp {
             FieldId::CalEnd => &self.cal_form.end_time,
             FieldId::CalLocation => &self.cal_form.location,
             FieldId::CalDesc => &self.cal_form.description,
+            FieldId::FilterName
+            | FieldId::FilterFolder
+            | FieldId::FilterValue(_)
+            | FieldId::FilterHeader(_) => self.filter_field_text(f),
         }
     }
 
@@ -2381,6 +2410,10 @@ impl RustbirdApp {
             FieldId::CalEnd => &mut self.cal_form.end_time,
             FieldId::CalLocation => &mut self.cal_form.location,
             FieldId::CalDesc => &mut self.cal_form.description,
+            FieldId::FilterName
+            | FieldId::FilterFolder
+            | FieldId::FilterValue(_)
+            | FieldId::FilterHeader(_) => self.filter_field_text_mut(f),
         }
     }
 
@@ -2394,6 +2427,13 @@ impl RustbirdApp {
             self.show_accounts = false;
         } else if self.show_addrbook {
             self.show_addrbook = false;
+        } else if self.show_filters {
+            // Esc in the editor goes back to the list.
+            if self.filter_editing {
+                self.filter_editing = false;
+            } else {
+                self.show_filters = false;
+            }
         } else if self.show_settings {
             self.show_settings = false;
         } else if self.show_event_editor {
@@ -2460,6 +2500,7 @@ impl RustbirdApp {
             || self.confirm_delete
             || self.show_accounts
             || self.show_addrbook
+            || self.show_filters
             || self.show_settings
             || self.show_event_editor
             || self.show_about;
@@ -2498,7 +2539,10 @@ impl RustbirdApp {
     /// Create the kit input states (needs a Window) and mirror their
     /// edits into the app's Strings.
     fn init_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for field in FieldId::SINGLE_LINE {
+        for field in FieldId::SINGLE_LINE
+            .into_iter()
+            .chain(filters_view::FILTER_INPUTS)
+        {
             let value = self.field_text(field).to_string();
             let state = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -3328,6 +3372,14 @@ impl RustbirdApp {
                     cx,
                     |app, _cx| app.export_folder(),
                 ))
+                .child(self.icon_button(
+                    "folder-filters",
+                    KitIcon::Funnel,
+                    "Run filters on this folder (Settings → Message Filters to edit)",
+                    self.pending.is_none(),
+                    cx,
+                    |app, cx| app.run_filters_on_folder(cx),
+                ))
         } else {
             div()
                 .flex()
@@ -3668,10 +3720,12 @@ impl RustbirdApp {
                         ),
                 );
                 col = col
-                    .child(div().text_xs().text_color(p.muted).child(format!(
-                        "{}{}",
-                        when, where_
-                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("{}{}", when, where_)),
+                    )
                     .child({
                         let cur = partstat.unwrap_or_else(|| "NEEDS-ACTION".into());
                         let style = |want: &str| {
@@ -3791,7 +3845,11 @@ impl RustbirdApp {
     /// record the response, and (on ACCEPT) add the event to the default
     /// calendar.
     fn respond_invite(&mut self, partstat: &str, cx: &mut Context<Self>) {
-        let Some(inv) = self.reading_cache.as_ref().and_then(|c| c.invitation.clone()) else {
+        let Some(inv) = self
+            .reading_cache
+            .as_ref()
+            .and_then(|c| c.invitation.clone())
+        else {
             return;
         };
         let Some(msg) = self.message.clone() else {
@@ -3909,12 +3967,11 @@ impl RustbirdApp {
         let profile_dir = self.profile_dir.clone();
         let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
-            let text = match rustbird_app::send::send_message(
-                &store, &profile_dir, &account, &c, &raw,
-            ) {
-                Ok(sent) => format!("OK: Sent — {}", sent.server_reply),
-                Err(e) => format!("ERR: {}", e),
-            };
+            let text =
+                match rustbird_app::send::send_message(&store, &profile_dir, &account, &c, &raw) {
+                    Ok(sent) => format!("OK: Sent — {}", sent.server_reply),
+                    Err(e) => format!("ERR: {}", e),
+                };
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
@@ -3930,7 +3987,11 @@ impl RustbirdApp {
 
     /// iMIP cancel: drop the event from the calendar and forget the record.
     fn remove_invite_event(&mut self) {
-        let Some(inv) = self.reading_cache.as_ref().and_then(|c| c.invitation.clone()) else {
+        let Some(inv) = self
+            .reading_cache
+            .as_ref()
+            .and_then(|c| c.invitation.clone())
+        else {
             return;
         };
         let cal = CalendarStore::new(&self.profile_dir);
@@ -5284,13 +5345,11 @@ impl RustbirdApp {
                 30 => "sync-interval-30",
                 _ => "sync-interval-60",
             };
-            row = row.child(self.chip(
-                id,
-                label,
-                current == minutes,
-                cx,
-                move |app, cx| app.set_sync_interval(minutes, cx),
-            ));
+            row = row.child(
+                self.chip(id, label, current == minutes, cx, move |app, cx| {
+                    app.set_sync_interval(minutes, cx)
+                }),
+            );
         }
         row.into_any_element()
     }
@@ -5301,6 +5360,10 @@ impl RustbirdApp {
         let junk_counts = {
             let f = SpamFilter::load(&self.profile_dir);
             (f.ham_msgs, f.spam_msgs)
+        };
+        let filter_count = {
+            let rules = rustbird_core::filters::load_filters(&self.profile_dir);
+            (rules.len(), rules.iter().filter(|r| r.enabled).count())
         };
         let mut body = div().flex().flex_col().gap_2().p_5();
         body = body
@@ -5345,6 +5408,20 @@ impl RustbirdApp {
                 app.reading_cache = None;
                 app.save_settings();
             }))
+            .child(Self::settings_section(&p, "Message filters"))
+            .child(
+                div().flex().flex_row().items_center().gap_3().px(px(12.0)).py(px(9.0))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
+                        .child(div().text_sm().text_color(p.fg).child(match filter_count {
+                            (0, _) => "No filters".to_string(),
+                            (n, on) => format!("{} filter(s), {} enabled", n, on),
+                        }))
+                        .child(div().text_xs().text_color(p.muted).child("Sort new Inbox mail automatically: move, mark read, star, junk or delete messages that match your rules.")))
+                    .child(self.button("set-filters", "Edit Filters…", BtnStyle::Normal, true, cx, |app, _cx| {
+                        app.show_settings = false;
+                        app.open_filters();
+                    })),
+            )
             .child(Self::settings_section(&p, "Junk filtering"))
             .child(self.toggle_row("set-junk-filter", "Filter junk mail automatically", "Adaptive filter on new mail: messages scoring 90%+ spam move to Junk. Needs ~100 Junk and ~100 Not-Junk marks to activate; address-book senders are never junked.", s.junk_filter_enabled, cx, |app, _cx| {
                 app.settings.junk_filter_enabled = !app.settings.junk_filter_enabled;
@@ -5613,6 +5690,8 @@ impl Render for RustbirdApp {
             root = root.child(self.accounts_overlay(cx));
         } else if self.show_addrbook {
             root = root.child(self.addressbook_overlay(cx));
+        } else if self.show_filters {
+            root = root.child(self.filters_overlay(cx));
         } else if self.show_settings {
             root = root.child(self.settings_overlay(cx));
         } else if self.show_event_editor {
@@ -5621,6 +5700,19 @@ impl Render for RustbirdApp {
             root = root.child(self.about_overlay(cx));
         }
         root
+    }
+}
+
+/// Status-bar text for a finished sync, in the `OK:`/`ERR:` form
+/// `poll_pending` expects. `parts` are the per-account event lines
+/// already reported; on failure they are kept ahead of the error so
+/// the accounts that did sync are not hidden.
+fn sync_status_text(result: Result<(), String>, parts: &[String]) -> String {
+    match result {
+        Err(e) if parts.is_empty() => format!("ERR: {}", e),
+        Err(e) => format!("ERR: {} · {}", parts.join(" · "), e),
+        Ok(()) if parts.is_empty() => "ERR: no servers configured for any account".to_string(),
+        Ok(()) => format!("OK: {}", parts.join(" · ")),
     }
 }
 
@@ -5853,7 +5945,9 @@ mod macos {
                     }
                 }
             }
-            None => unsafe { (o.send1)(tile, set_badge, std::ptr::null_mut()); },
+            None => unsafe {
+                (o.send1)(tile, set_badge, std::ptr::null_mut());
+            },
         }
         unsafe { (o.send0)(tile, o.sel(b"display\0")) };
     }
@@ -6149,6 +6243,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.sync_interval_minutes, 10);
+    }
+
+    #[test]
+    fn sync_status_text_has_prefixes() {
+        let parts = vec![
+            "IMAP sync a: 2 new messages (1 filtered)".to_string(),
+            "CalDAV a: 0 calendar change(s) applied".to_string(),
+        ];
+        assert_eq!(
+            sync_status_text(Ok(()), &parts),
+            "OK: IMAP sync a: 2 new messages (1 filtered) · CalDAV a: 0 calendar change(s) applied"
+        );
+        assert_eq!(
+            sync_status_text(Err("IMAP b: login failed".into()), &parts[..1]),
+            "ERR: IMAP sync a: 2 new messages (1 filtered) · IMAP b: login failed"
+        );
+        assert_eq!(sync_status_text(Err("x".into()), &[]), "ERR: x");
+        assert!(sync_status_text(Ok(()), &[]).starts_with("ERR: no servers"));
     }
 
     #[test]

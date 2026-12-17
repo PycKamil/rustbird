@@ -16,6 +16,7 @@
 //! and re-download messages).
 
 use crate::{AppError, AppResult};
+use rustbird_core::filters::FilterRule;
 use rustbird_core::*;
 use rustbird_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
 use rustbird_store::{Store, UidMap};
@@ -85,6 +86,8 @@ pub enum SyncEvent {
         protocol: MailProtocol,
         new: usize,
         junk: usize,
+        /// New messages a filter rule matched (moved, flagged, …).
+        filtered: usize,
     },
     Calendar {
         account: String,
@@ -100,10 +103,14 @@ impl std::fmt::Display for SyncEvent {
                 protocol,
                 new,
                 junk,
+                filtered,
             } => {
                 write!(f, "{} sync {}: {} new messages", protocol, account, new)?;
-                if *junk > 0 {
-                    write!(f, " ({} to Junk)", junk)?;
+                match (*filtered, *junk) {
+                    (0, 0) => {}
+                    (0, j) => write!(f, " ({} to Junk)", j)?,
+                    (n, 0) => write!(f, " ({} filtered)", n)?,
+                    (n, j) => write!(f, " ({} filtered, {} to Junk)", n, j)?,
                 }
                 Ok(())
             }
@@ -123,6 +130,7 @@ impl std::fmt::Display for SyncEvent {
 pub struct SyncTotals {
     pub new: usize,
     pub junk: usize,
+    pub filtered: usize,
 }
 
 /// Exclusive per-account sync lock; released on drop (or process exit).
@@ -159,22 +167,25 @@ pub fn sync_accounts(
     let junk_filter = SpamFilter::load(profile_dir);
     let whitelist = AddressBook::load(profile_dir);
     let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
+    let rules = rustbird_core::filters::load_filters(profile_dir);
     let mut totals = SyncTotals::default();
     for acc in accounts {
         let _lock = lock_account(profile_dir, &acc.id)?;
-        let mut mail = |protocol: MailProtocol, (new, junked): (usize, usize)| {
-            totals.new += new;
-            totals.junk += junked;
+        let mut mail = |protocol: MailProtocol, c: NewMail| {
+            totals.new += c.new;
+            totals.junk += c.junk;
+            totals.filtered += c.filtered;
             on_event(&SyncEvent::Mail {
                 account: acc.id.clone(),
                 protocol,
-                new,
-                junk: junked,
+                new: c.new,
+                junk: c.junk,
+                filtered: c.filtered,
             });
         };
         if opts.mail && !opts.explicit_pop3 {
             if let Some(cfg) = &acc.imap {
-                let r = sync_imap(store, profile_dir, acc, cfg, junk)
+                let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
                     .map_err(|e| context("IMAP", &acc.id, e))?;
                 mail(MailProtocol::Imap, r);
             }
@@ -184,8 +195,16 @@ pub fn sync_accounts(
         // syncing both duplicates Inbox. See Account::should_sync_pop3.
         if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
             if let Some(cfg) = &acc.pop3 {
-                let r = sync_pop3(store, profile_dir, acc, cfg, junk, opts.delete_from_server)
-                    .map_err(|e| context("POP3", &acc.id, e))?;
+                let r = sync_pop3(
+                    store,
+                    profile_dir,
+                    acc,
+                    cfg,
+                    junk,
+                    &rules,
+                    opts.delete_from_server,
+                )
+                .map_err(|e| context("POP3", &acc.id, e))?;
                 mail(MailProtocol::Pop3, r);
             }
         }
@@ -256,14 +275,56 @@ fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()>
 
 type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;
 
-/// Returns (new messages, of which classified as junk).
+/// Per-protocol counts of newly downloaded mail.
+#[derive(Clone, Copy, Debug, Default)]
+struct NewMail {
+    new: usize,
+    junk: usize,
+    filtered: usize,
+}
+
+/// New-mail pipeline for one just-stored message (Thunderbird order:
+/// message filters first, then junk classification of whatever is
+/// still in the Inbox). Only Inbox mail is filtered or classified.
+fn process_new_message(
+    store: &Store,
+    account: &str,
+    junk: Junk,
+    rules: &[FilterRule],
+    folder: &str,
+    key: &str,
+    counts: &mut NewMail,
+) {
+    counts.new += 1;
+    if !folder.eq_ignore_ascii_case(FOLDER_INBOX) {
+        return;
+    }
+    if let Ok((plan, dest)) = store.apply_filters(rules, Some(account), folder, key, false) {
+        if !plan.is_empty() {
+            counts.filtered += 1;
+        }
+        if !dest.eq_ignore_ascii_case(folder) {
+            return;
+        }
+    }
+    if let Some((filter, whitelist)) = junk {
+        if store
+            .classify_new_message(filter, whitelist, folder, key)
+            .unwrap_or(false)
+        {
+            counts.junk += 1;
+        }
+    }
+}
+
 fn sync_imap(
     store: &Store,
     profile_dir: &Path,
     acc: &Account,
     cfg: &ServerConfig,
     junk: Junk,
-) -> AppResult<(usize, usize)> {
+    rules: &[FilterRule],
+) -> AppResult<NewMail> {
     require_password(cfg, "IMAP", &acc.id)?;
     let mut client = connect_imap(cfg)?;
     authenticate_imap(&mut client, cfg, profile_dir)?;
@@ -303,8 +364,7 @@ fn sync_imap(
             }
         }
     }
-    let mut total = 0usize;
-    let mut total_junk = 0usize;
+    let mut counts = NewMail::default();
     for (rf, flags) in &remote {
         if folder_excluded(rf, &acc.sync_exclude_folders) {
             continue;
@@ -404,19 +464,11 @@ fn sync_imap(
                     let key = store
                         .add_message_reader(&local, reader, meta.flags)
                         .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
-                    if let Some((filter, whitelist)) = junk {
-                        if store
-                            .classify_new_message(filter, whitelist, &local, &key)
-                            .unwrap_or(false)
-                        {
-                            total_junk += 1;
-                        }
-                    }
+                    process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
                     // The flags just downloaded are the baseline a
                     // later local toggle is diffed against.
                     cond_state.record_flags(&rf_key, uv, uid, meta.flags);
                     uidmap.entries.insert(format!("{}{}", prefix, uid), key);
-                    total += 1;
                     Ok(())
                 },
             )?;
@@ -428,18 +480,18 @@ fn sync_imap(
     }
     uidmap.save(&map_path)?;
     let _ = client.logout();
-    Ok((total, total_junk))
+    Ok(counts)
 }
 
-/// Returns (new messages, of which classified as junk).
 fn sync_pop3(
     store: &Store,
     profile_dir: &Path,
     acc: &Account,
     cfg: &ServerConfig,
     junk: Junk,
+    rules: &[FilterRule],
     delete_from_server: bool,
-) -> AppResult<(usize, usize)> {
+) -> AppResult<NewMail> {
     require_password(cfg, "POP3", &acc.id)?;
     if !store.folder_exists(FOLDER_INBOX) {
         store.create_folder(FOLDER_INBOX)?;
@@ -451,31 +503,22 @@ fn sync_pop3(
     let mut client = connect_pop3(cfg)?;
     authenticate_pop3(&mut client, cfg, profile_dir)?;
     let uidls = client.uidl()?;
-    let mut total = 0usize;
-    let mut total_junk = 0usize;
+    let mut counts = NewMail::default();
     for (num, uidl) in &uidls {
         if uidmap.entries.contains_key(uidl) {
             continue;
         }
         let raw = client.retr(*num)?;
         let key = store.add_message(FOLDER_INBOX, &raw, Flags::default())?;
-        if let Some((filter, whitelist)) = junk {
-            if store
-                .classify_new_message(filter, whitelist, FOLDER_INBOX, &key)
-                .unwrap_or(false)
-            {
-                total_junk += 1;
-            }
-        }
+        process_new_message(store, &acc.id, junk, rules, FOLDER_INBOX, &key, &mut counts);
         uidmap.entries.insert(uidl.clone(), key);
-        total += 1;
         if delete_from_server {
             let _ = client.dele(*num);
         }
     }
     uidmap.save(&map_path)?;
     let _ = client.quit();
-    Ok((total, total_junk))
+    Ok(counts)
 }
 
 /// Background IMAP IDLE watcher (INBOX only): blocks in IDLE per
@@ -555,8 +598,20 @@ mod tests {
             protocol: MailProtocol::Imap,
             new: 3,
             junk: 1,
+            filtered: 0,
         };
         assert_eq!(e.to_string(), "IMAP sync a: 3 new messages (1 to Junk)");
+        let e = SyncEvent::Mail {
+            account: "a".into(),
+            protocol: MailProtocol::Pop3,
+            new: 3,
+            junk: 1,
+            filtered: 2,
+        };
+        assert_eq!(
+            e.to_string(),
+            "POP3 sync a: 3 new messages (2 filtered, 1 to Junk)"
+        );
         let e = SyncEvent::Calendar {
             account: "a".into(),
             result: Ok(2),

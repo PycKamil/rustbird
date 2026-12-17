@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod filters;
 pub mod spam;
 pub use spam::{junk_filter_enabled, sender_whitelisted, SpamFilter};
 
