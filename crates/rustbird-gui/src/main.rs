@@ -37,6 +37,7 @@ use gpui_kit::component::{
     avatar::Avatar,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::ContextMenuExt,
     switch::Switch,
     theme::{Theme, ThemeMode},
     ActiveTheme, Disableable, Icon, Sizable, TitleBar,
@@ -174,6 +175,27 @@ fn fmt_size(n: u64) -> String {
     } else {
         format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
     }
+}
+
+/// What a message-row context-menu item does.
+#[derive(Clone, Debug)]
+enum MsgMenuAction {
+    Reply(bool),
+    Forward,
+    /// An `act_selected` op: read, flag, archive, junk, notjunk,
+    /// delete, or `move:<folder>`.
+    Op(String),
+}
+
+/// Row state the context menu is built from (captured at render).
+#[derive(Clone, Debug)]
+struct MsgMenuCtx {
+    id: String,
+    folder: String,
+    unread: bool,
+    flagged: bool,
+    in_junk: bool,
+    folders: Vec<String>,
 }
 
 /// One row of the folder pane: a real folder (index into the list) or
@@ -1000,6 +1022,16 @@ struct RustbirdApp {
     contact_phone: String,
     pending: Option<Receiver<PendingResult>>,
     pending_label: String,
+    /// The running sync is a background push of local changes: its
+    /// result only reaches the status bar on error or new mail.
+    pending_quiet: bool,
+    /// A local change (delete, move, flag, read…) awaits a push to the
+    /// server; turned into a debounced background sync on next render.
+    push_requested: bool,
+    /// Debounce generation for [`Self::schedule_push`].
+    push_gen: u64,
+    /// A push was requested while another sync ran: push again after.
+    push_after_pending: bool,
     /// Generation of the background-sync timer loop; each restart
     /// bumps it and the previous loop exits on its next tick.
     sync_timer_gen: u64,
@@ -1128,6 +1160,10 @@ impl RustbirdApp {
             pending: None,
             idle_rx: None,
             pending_label: String::new(),
+            pending_quiet: false,
+            push_requested: false,
+            push_gen: 0,
+            push_after_pending: false,
             sync_timer_gen: 0,
             reading_cache: None,
             pending_mailto: Default::default(),
@@ -1376,6 +1412,7 @@ impl RustbirdApp {
                 if mark_seen && m.flags.is_unread() {
                     if self.store.toggle_flags(&folder, &id, Flags::SEEN).is_ok() {
                         m.flags.insert(Flags::SEEN);
+                        self.push_requested = true;
                         if let Some(info) = self.folders.iter_mut().find(|f| f.name == folder) {
                             info.unread = info.unread.saturating_sub(1);
                         }
@@ -1407,6 +1444,97 @@ impl RustbirdApp {
     fn select_message(&mut self, id: &str) {
         self.selected_id = Some(id.to_string());
         self.load_selected(self.settings.mark_read_on_open);
+    }
+
+    /// Select a row for a context-menu action without marking it read
+    /// (right-click acts on a message; it does not open it).
+    fn select_for_action(&mut self, id: &str) {
+        if self.selected_id.as_deref() != Some(id) || self.message.is_none() {
+            self.selected_id = Some(id.to_string());
+            self.load_selected(false);
+        }
+    }
+
+    /// Right-click menu for a message row (Thunderbird's thread-pane
+    /// context menu): every item selects the row first, then runs the
+    /// same action as the reading-pane toolbar.
+    fn message_context_menu(
+        menu: gpui_kit::component::menu::PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
+        app: gpui::WeakEntity<RustbirdApp>,
+        ctx: MsgMenuCtx,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let row_id = ctx.id.clone();
+        let item = move |label: &str, icon: KitIcon, action: MsgMenuAction| {
+            let app = app.clone();
+            let id = row_id.clone();
+            PopupMenuItem::new(label.to_string())
+                .icon(Icon::new(icon))
+                .on_click(move |_ev, _window, cx| {
+                    let action = action.clone();
+                    let id = id.clone();
+                    let _ = app.update(cx, move |app, cx| {
+                        app.blur_fields();
+                        app.select_for_action(&id);
+                        match action {
+                            MsgMenuAction::Reply(all) => app.compose_reply(all),
+                            MsgMenuAction::Forward => app.compose_forward(),
+                            MsgMenuAction::Op(op) => app.act_selected(&op),
+                        }
+                        cx.notify();
+                    });
+                })
+        };
+        let op = |s: &str| MsgMenuAction::Op(s.to_string());
+        let mut menu = menu
+            .item(item("Reply", KitIcon::Reply, MsgMenuAction::Reply(false)))
+            .item(item(
+                "Reply All",
+                KitIcon::ReplyAll,
+                MsgMenuAction::Reply(true),
+            ))
+            .item(item("Forward", KitIcon::Forward, MsgMenuAction::Forward))
+            .separator()
+            .item(if ctx.unread {
+                item("Mark as Read", KitIcon::MailOpen, op("read"))
+            } else {
+                item("Mark as Unread", KitIcon::Mail, op("read"))
+            })
+            .item(item(
+                if ctx.flagged { "Remove Star" } else { "Star" },
+                KitIcon::Star,
+                op("flag"),
+            ))
+            .separator();
+        let targets: Vec<String> = ctx
+            .folders
+            .iter()
+            .filter(|f| !f.eq_ignore_ascii_case(&ctx.folder))
+            .cloned()
+            .collect();
+        if !targets.is_empty() {
+            let item = item.clone();
+            menu = menu.submenu("Move To", window, cx, move |mut sub, _w, _cx| {
+                for f in &targets {
+                    sub = sub.item(item(
+                        f,
+                        folder_icon(f),
+                        MsgMenuAction::Op(format!("move:{}", f)),
+                    ));
+                }
+                sub
+            });
+        }
+        menu.item(item("Archive", KitIcon::Archive, op("archive")))
+            .item(if ctx.in_junk {
+                item("Mark Not Junk", KitIcon::MailWarning, op("notjunk"))
+            } else {
+                item("Mark as Junk", KitIcon::MailWarning, op("junk"))
+            })
+            .separator()
+            .item(item("Delete", KitIcon::Trash, op("delete")).danger())
     }
 
     fn act_selected(&mut self, op: &str) {
@@ -1449,27 +1577,61 @@ impl RustbirdApp {
                 .store
                 .toggle_flags(&folder, &id, Flags::FLAGGED)
                 .map(|_| ()),
+            "read" => self
+                .store
+                .toggle_flags(&folder, &id, Flags::SEEN)
+                .map(|_| ()),
+            op if op.starts_with("move:") => {
+                let dest = &op["move:".len()..];
+                if dest.eq_ignore_ascii_case(&folder) {
+                    Ok(())
+                } else {
+                    self.store.move_message(&folder, &id, dest)
+                }
+            }
             _ => Ok(()),
         };
         match result {
             Ok(()) => {
+                self.push_requested = true;
                 let suffix = training
                     .map(|(ham, spam)| format!(" (training: {} ham / {} spam)", ham, spam))
                     .unwrap_or_default();
-                self.set_status(format!(
-                    "{}: message {}{}",
-                    op,
-                    &id[..id.len().min(12)],
-                    suffix
-                ));
-                if op == "flag" {
-                    if let Some(m) = &mut self.message {
-                        m.flags.toggle(Flags::FLAGGED);
+                let what = match op {
+                    "read" => {
+                        let unread_now = self
+                            .metas
+                            .iter()
+                            .find(|m| m.id == id)
+                            .is_some_and(|m| !m.is_unread());
+                        if unread_now {
+                            "Marked as unread"
+                        } else {
+                            "Marked as read"
+                        }
+                        .to_string()
+                    }
+                    "flag" => "Star toggled".to_string(),
+                    op if op.starts_with("move:") => format!("Moved to {}", &op["move:".len()..]),
+                    op => format!("{}: message {}", op, &id[..id.len().min(12)]),
+                };
+                self.set_status(format!("{}{}", what, suffix));
+                if op == "flag" || op == "read" {
+                    let mask = if op == "flag" {
+                        Flags::FLAGGED
+                    } else {
+                        Flags::SEEN
+                    };
+                    if let Some(m) = self.message.as_mut().filter(|m| m.id == id) {
+                        m.flags.toggle(mask);
                     }
                     for meta in self.metas.iter_mut() {
                         if meta.id == id {
-                            meta.flags.toggle(Flags::FLAGGED);
+                            meta.flags.toggle(mask);
                         }
+                    }
+                    if op == "read" {
+                        self.refresh_folders();
                     }
                 } else {
                     self.selected_id = None;
@@ -1800,8 +1962,15 @@ impl RustbirdApp {
                 self.pending = None;
                 let was_sending = self.pending_label.starts_with("Sending");
                 self.pending_label.clear();
+                let quiet = std::mem::take(&mut self.pending_quiet);
+                if self.push_after_pending {
+                    self.push_after_pending = false;
+                    self.push_requested = true;
+                }
                 if let Some(rest) = res.text.strip_prefix("OK:") {
-                    self.set_status(rest.trim().to_string());
+                    if !quiet || !res.new_mail.is_empty() {
+                        self.set_status(rest.trim().to_string());
+                    }
                     if was_sending {
                         self.compose = None;
                     }
@@ -1837,6 +2006,7 @@ impl RustbirdApp {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
+                self.pending_quiet = false;
                 self.pending_label.clear();
                 true
             }
@@ -1888,7 +2058,40 @@ impl RustbirdApp {
     /// new mail when the sync finishes — background syncs (startup,
     /// IDLE push, interval timer) set it; the manual button does not.
     fn start_sync(&mut self, cx: &mut Context<Self>, notify: bool) {
+        self.start_sync_inner(cx, notify, false);
+    }
+
+    /// Push local changes (journaled moves/deletes, flag changes) to
+    /// the server soon after they are made, like Thunderbird's online
+    /// IMAP operations: debounced 2 s so a burst of deletes or reads
+    /// goes up in one quiet background sync. No-op without IMAP.
+    fn schedule_push(&mut self, cx: &mut Context<Self>) {
+        if !self.profile.accounts.iter().any(|a| a.imap.is_some()) {
+            return;
+        }
+        self.push_gen += 1;
+        let gen = self.push_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.push_gen != gen {
+                    return;
+                }
+                if app.pending.is_some() {
+                    app.push_after_pending = true;
+                } else {
+                    app.start_sync_inner(cx, false, true);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_sync_inner(&mut self, cx: &mut Context<Self>, notify: bool, quiet: bool) {
         if self.pending.is_some() {
+            return;
+        }
+        if quiet && self.profile.accounts.is_empty() {
             return;
         }
         if self.profile.accounts.is_empty() {
@@ -1929,8 +2132,11 @@ impl RustbirdApp {
             });
         });
         self.pending = Some(rx);
+        self.pending_quiet = quiet;
         self.pending_label = "Get Messages…".to_string();
-        self.set_status("Syncing…");
+        if !quiet {
+            self.set_status("Syncing…");
+        }
         self.start_poll(cx);
     }
 
@@ -3620,7 +3826,19 @@ impl RustbirdApp {
         } else {
             row.hover(|s| s.bg(p.hover))
         };
-        row.into_any_element()
+        let ctx = MsgMenuCtx {
+            id: m.id.clone(),
+            folder: m.folder.to_string(),
+            unread,
+            flagged,
+            in_junk: m.folder.eq_ignore_ascii_case(FOLDER_JUNK),
+            folders: self.folders.iter().map(|f| f.name.clone()).collect(),
+        };
+        let app = cx.weak_entity();
+        row.context_menu(move |menu, window, cx| {
+            Self::message_context_menu(menu, window, cx, app.clone(), ctx.clone())
+        })
+        .into_any_element()
     }
 
     fn message_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -4164,6 +4382,22 @@ impl RustbirdApp {
                 |app, _cx| app.compose_forward(),
             ))
             .child(self.icon_button(
+                "rp-read",
+                if msg.is_unread() {
+                    KitIcon::MailOpen
+                } else {
+                    KitIcon::Mail
+                },
+                if msg.is_unread() {
+                    "Mark as Read"
+                } else {
+                    "Mark as Unread"
+                },
+                true,
+                cx,
+                |app, _cx| app.act_selected("read"),
+            ))
+            .child(self.icon_button(
                 "rp-flag",
                 KitIcon::Star,
                 if flagged { "Unflag" } else { "Flag" },
@@ -4649,6 +4883,9 @@ impl RustbirdApp {
             .id("overlay-backdrop")
             .absolute()
             .inset_0()
+            // Modal: pointer and scroll-wheel events stop here instead of
+            // also reaching the mail list or panes behind the dialog.
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -5662,6 +5899,10 @@ impl Render for RustbirdApp {
             });
         }
         self.sync_inputs(window, cx);
+        if self.push_requested && self.first_frame_rendered {
+            self.push_requested = false;
+            self.schedule_push(cx);
+        }
         if self.settings.auto_sync_on_startup && !self.auto_sync_done {
             self.auto_sync_done = true;
             if !self.profile.accounts.is_empty() {

@@ -758,10 +758,10 @@ fn imap_copy_move_expunge_and_folder_ops() {
                 w.write_all(format!("{tag} OK\r\n").as_bytes()).unwrap();
                 break;
             } else if line.contains("UID COPY") {
-                w.write_all(format!("{tag} OK [COPYUID 555 9] COPY done\r\n").as_bytes())
+                w.write_all(format!("{tag} OK [COPYUID 555 4 9] COPY done\r\n").as_bytes())
                     .unwrap();
             } else if line.contains("UID MOVE") {
-                w.write_all(format!("{tag} OK [COPYUID 555 10] MOVE done\r\n").as_bytes())
+                w.write_all(format!("{tag} OK [COPYUID 555 4 10] MOVE done\r\n").as_bytes())
                     .unwrap();
             } else {
                 w.write_all(format!("{tag} OK done\r\n").as_bytes())

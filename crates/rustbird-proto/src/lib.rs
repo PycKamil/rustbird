@@ -620,17 +620,32 @@ fn uid_set_str(uids: &[u32]) -> String {
         .join(",")
 }
 
-/// Parse a UIDPLUS tagged response code like `[COPYUID 4242 77]` (or
-/// `[APPENDUID 4242 77]`) into (uidvalidity, uid). Ranges in either
-/// position yield the first value.
+/// Parse a UIDPLUS (RFC 4315) response code into (uidvalidity, new
+/// uid): `[APPENDUID <uidvalidity> <uid>]`, or
+/// `[COPYUID <uidvalidity> <source-uids> <destination-uids>]`, where the
+/// new UID is the third field (the second is the message's old UID in
+/// the source folder). Sets/ranges yield their first value.
 fn parse_tagged_uid_pair(text: &str, keyword: &str) -> Option<(u32, u32)> {
     let start = text.find(keyword)? + keyword.len();
-    let mut nums = text[start..]
-        .split(|c: char| !c.is_ascii_digit() && c != ':')
-        .filter(|t| !t.is_empty());
-    let first = nums.next()?.split(':').next()?.parse::<u32>().ok()?;
-    let second = nums.next()?.split(':').next()?.parse::<u32>().ok()?;
-    Some((first, second))
+    let end = text[start..].find(']').map_or(text.len(), |e| start + e);
+    let mut fields = text[start..end].split_whitespace();
+    let first_num = |f: &str| -> Option<u32> { f.split([',', ':']).next()?.parse::<u32>().ok() };
+    let uidvalidity = first_num(fields.next()?)?;
+    if keyword == "COPYUID" {
+        fields.next()?; // source UID set
+    }
+    let uid = first_num(fields.next()?)?;
+    Some((uidvalidity, uid))
+}
+
+/// COPYUID from a COPY/MOVE response: the tagged line, or (RFC 6851
+/// UID MOVE) an untagged `* OK [COPYUID …]` sent before it.
+fn copyuid(resp: &ImapResponse) -> Option<(u32, u32)> {
+    parse_tagged_uid_pair(&resp.tagged_text, "COPYUID").or_else(|| {
+        resp.lines
+            .iter()
+            .find_map(|l| parse_tagged_uid_pair(l, "COPYUID"))
+    })
 }
 
 /// Parse a UID set (`1,3,5:9`) from a VANISHED line. Range expansion
@@ -1341,7 +1356,7 @@ impl ImapClient {
             quote_imap(folder)
         ))?;
         resp.check()?;
-        Ok(parse_tagged_uid_pair(&resp.tagged_text, "COPYUID"))
+        Ok(copyuid(&resp))
     }
 
     /// UID MOVE `uids` to `folder` (RFC 6851; requires the MOVE
@@ -1353,7 +1368,7 @@ impl ImapClient {
             quote_imap(folder)
         ))?;
         resp.check()?;
-        Ok(parse_tagged_uid_pair(&resp.tagged_text, "COPYUID"))
+        Ok(copyuid(&resp))
     }
 
     /// UID EXPUNGE `uids` (RFC 4315 UIDPLUS): permanently remove
@@ -1858,6 +1873,38 @@ impl SmtpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uidplus_codes_take_the_new_uid() {
+        // RFC 4315: COPYUID <uidvalidity> <source> <destination>.
+        assert_eq!(
+            parse_tagged_uid_pair("OK [COPYUID 2 830 10] (Success)", "COPYUID"),
+            Some((2, 10))
+        );
+        assert_eq!(
+            parse_tagged_uid_pair("OK [COPYUID 38505 304,319:320 3956:3958] Done", "COPYUID"),
+            Some((38505, 3956))
+        );
+        assert_eq!(
+            parse_tagged_uid_pair("OK [COPYUID 2 830] bad", "COPYUID"),
+            None
+        );
+        assert_eq!(
+            parse_tagged_uid_pair("OK [APPENDUID 38505 3955] APPEND completed", "APPENDUID"),
+            Some((38505, 3955))
+        );
+        // RFC 6851 UID MOVE (Gmail): COPYUID on an untagged OK line.
+        let resp = ImapResponse {
+            lines: vec![
+                "* OK [COPYUID 2 832 12] (Success)".into(),
+                "* 5 EXPUNGE".into(),
+            ],
+            literals: vec![],
+            tagged_status: Some("OK".into()),
+            tagged_text: "OK Success".into(),
+        };
+        assert_eq!(copyuid(&resp), Some((2, 12)));
+    }
 
     #[test]
     fn internal_dates() {

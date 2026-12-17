@@ -317,6 +317,43 @@ fn process_new_message(
     }
 }
 
+/// Drop UID-map entries under `prefix` (`<remote>#<uidvalidity>#`)
+/// whose UID is not in `present`, removing the local copy unless
+/// another entry still maps to it. Local only: nothing is journaled.
+/// Returns the number of entries dropped.
+fn remove_vanished(
+    store: &Store,
+    remote: &str,
+    prefix: &str,
+    present: &[u32],
+    uidmap: &mut UidMap,
+    state: &mut rustbird_store::condstore::CondstoreState,
+    local_locations: &mut HashMap<String, (String, Flags)>,
+) -> usize {
+    let present: HashSet<u32> = present.iter().copied().collect();
+    let gone: Vec<(String, u32)> = uidmap
+        .entries
+        .keys()
+        .filter_map(|k| {
+            let uid = k.strip_prefix(prefix)?.parse::<u32>().ok()?;
+            (!present.contains(&uid)).then(|| (k.clone(), uid))
+        })
+        .collect();
+    for (entry, uid) in &gone {
+        state.forget(remote, *uid);
+        let Some(key) = uidmap.entries.remove(entry) else {
+            continue;
+        };
+        if uidmap.entries.values().any(|v| *v == key) {
+            continue;
+        }
+        if let Some((folder, _)) = local_locations.remove(&key) {
+            let _ = store.expunge_message_local(&folder, &key);
+        }
+    }
+    gone.len()
+}
+
 fn sync_imap(
     store: &Store,
     profile_dir: &Path,
@@ -437,6 +474,23 @@ fn sync_imap(
             &uids,
             &caps,
         );
+        // Server-side removals: UIDs this folder is known to hold
+        // locally that the server no longer lists (deleted or moved by
+        // another client, or a stale mapping) lose their local copy.
+        // CONDSTORE only covers UIDs it has modseqs for, and servers
+        // without CONDSTORE had no removal detection at all. Skipped
+        // when the server lists no UIDs for a non-empty folder.
+        if !(uids.is_empty() && info.exists > 0) {
+            remove_vanished(
+                store,
+                rf,
+                &prefix,
+                &uids,
+                &mut uidmap,
+                &mut cond_state,
+                &mut local_locations,
+            );
+        }
         let mut probe = prefix.clone();
         let mut missing: Vec<u32> = Vec::new();
         for u in uids {
@@ -580,6 +634,72 @@ pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vanished_uids_drop_mapping_and_local_copy() {
+        let root = std::env::temp_dir().join(format!("rustbird-app-vanish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root);
+        store.init().unwrap();
+        let raw = |s: &str| format!("From: a@x\r\nSubject: {}\r\n\r\nbody\r\n", s).into_bytes();
+        let kept = store
+            .add_message("Trash", &raw("kept"), Flags::default())
+            .unwrap();
+        let stale = store
+            .add_message("Trash", &raw("stale"), Flags::default())
+            .unwrap();
+        let shared = store
+            .add_message("Trash", &raw("shared"), Flags::default())
+            .unwrap();
+        let mut uidmap = UidMap::default();
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#10".into(), kept.clone());
+        // A wrong (source) UID recorded by the old COPYUID parsing.
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#830".into(), stale.clone());
+        // Gone here, but the same local message is still mapped elsewhere.
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#831".into(), shared.clone());
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#11".into(), shared.clone());
+        uidmap.entries.insert("INBOX#1#830".into(), "other".into());
+        let mut locations: HashMap<String, (String, Flags)> = HashMap::new();
+        for k in [&kept, &stale, &shared] {
+            locations.insert(k.clone(), ("Trash".into(), Flags::default()));
+        }
+        let mut state = rustbird_store::condstore::CondstoreState::default();
+        let n = remove_vanished(
+            &store,
+            "[Gmail]/Trash",
+            "[Gmail]/Trash#2#",
+            &[10, 11],
+            &mut uidmap,
+            &mut state,
+            &mut locations,
+        );
+        assert_eq!(n, 2);
+        assert!(!uidmap.entries.contains_key("[Gmail]/Trash#2#830"));
+        assert!(
+            uidmap.entries.contains_key("INBOX#1#830"),
+            "other folders untouched"
+        );
+        let left: Vec<String> = store
+            .list_messages("Trash")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(left.contains(&kept) && left.contains(&shared) && !left.contains(&stale));
+        assert!(
+            store.journal_ops().is_empty(),
+            "local-only: nothing journaled"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn account_lock_is_exclusive_and_released_on_drop() {

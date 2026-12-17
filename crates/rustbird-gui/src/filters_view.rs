@@ -582,6 +582,8 @@ impl RustbirdApp {
         });
         self.pending = Some(rx);
         self.pending_label = "Running filters…".to_string();
+        // Moves/flags the filters make go up to the server right after.
+        self.push_after_pending = true;
         self.set_status(format!("Running filters on {}…", self.selected_folder));
         self.start_poll(cx);
     }

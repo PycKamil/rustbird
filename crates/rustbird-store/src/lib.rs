@@ -1063,7 +1063,7 @@ impl Store {
 
     /// Unlink without journaling: for server-originated removals
     /// (CONDSTORE vanished), where the server already agrees.
-    pub(crate) fn expunge_message_local(&self, folder: &str, id: &str) -> StoreResult<()> {
+    pub fn expunge_message_local(&self, folder: &str, id: &str) -> StoreResult<()> {
         self.expunge_inner(folder, id, false)
     }
 

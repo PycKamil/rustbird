@@ -770,10 +770,10 @@ mod tests {
                     w.write_all(format!("{tag} OK [READ-WRITE] done\r\n").as_bytes())
                         .unwrap();
                 } else if l.contains("UID COPY") {
-                    w.write_all(format!("{tag} OK [COPYUID 4242 55] COPY done\r\n").as_bytes())
+                    w.write_all(format!("{tag} OK [COPYUID 4242 7 55] COPY done\r\n").as_bytes())
                         .unwrap();
                 } else if l.contains("UID MOVE") {
-                    w.write_all(format!("{tag} OK [COPYUID 4242 56] MOVE done\r\n").as_bytes())
+                    w.write_all(format!("{tag} OK [COPYUID 4242 7 56] MOVE done\r\n").as_bytes())
                         .unwrap();
                 } else {
                     w.write_all(format!("{tag} OK done\r\n").as_bytes())
