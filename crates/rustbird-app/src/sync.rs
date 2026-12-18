@@ -160,7 +160,9 @@ pub fn sync_accounts(
     let whitelist = AddressBook::load(profile_dir);
     let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
     let mut totals = SyncTotals::default();
+    let mut errors: Vec<String> = Vec::new();
     for acc in accounts {
+        let run = (|| -> AppResult<()> {
         let _lock = lock_account(profile_dir, &acc.id)?;
         let mut mail = |protocol: MailProtocol, (new, junked): (usize, usize)| {
             totals.new += new;
@@ -209,6 +211,17 @@ pub fn sync_accounts(
                 result,
             });
         }
+        Ok(())
+        })();
+        if let Err(e) = run {
+            match e {
+                AppError::Locked(_) => return Err(e),
+                e => errors.push(format!("{}", e)),
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(AppError::Msg(errors.join("; ")));
     }
     // Drop journaled message ops whose key is now known to no
     // account and no longer present locally (POP3/local-only
@@ -277,16 +290,18 @@ fn sync_imap(
         .join("sync")
         .join(format!("{}-condstore.json", acc.id));
     let mut cond_state = rustbird_store::condstore::CondstoreState::load(&cond_path);
+    let acct_prefix = acc.folder_prefix();
     // Replay journaled folder CREATE/DELETE ops first, then refresh
     // the folder list so this same sync sees the results.
     {
         let names: Vec<String> = remote.iter().map(|(n, _)| n.clone()).collect();
-        if rustbird_store::condstore::execute_folder_ops(
+        if rustbird_store::condstore::execute_folder_ops_in(
             store,
             &mut client,
             &names,
             &mut uidmap,
             &mut cond_state,
+            &acct_prefix,
         ) > 0
         {
             remote = client.list_folders_detailed()?;
@@ -312,14 +327,21 @@ fn sync_imap(
         if flags.to_ascii_lowercase().contains("\\noselect") {
             continue;
         }
-        let local = local_folder_for_remote(rf);
+        let local = account_folder_for_remote(acc, rf);
         if !store.folder_exists(&local) {
             store.create_folder(&local)?;
         }
         let info = match client.select(rf) {
             Ok(info) => info,
-            Err(e) if e.to_string().contains("NONEXISTENT") => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                // Some servers list folders they cannot open (for example
+                // mail.com answers "NO unknown folder"). Skip those folders
+                // instead of failing the whole account; only INBOX is vital.
+                if rf.eq_ignore_ascii_case("INBOX") {
+                    return Err(e.into());
+                }
+                continue;
+            }
         };
         let prefix = format!("{}#{}#", rf, info.uidvalidity.unwrap_or(0));
         // Invalidate stale-UIDVALIDITY entries for this folder.
@@ -332,7 +354,7 @@ fn sync_imap(
         // before anything reads the folder's UIDs again (a moved-out
         // UID would otherwise look "missing" and be re-downloaded).
         if info.read_write {
-            let executed = rustbird_store::condstore::execute_message_ops(
+            let executed = rustbird_store::condstore::execute_message_ops_in(
                 store,
                 &mut client,
                 &caps,
@@ -341,6 +363,7 @@ fn sync_imap(
                 &mut uidmap,
                 &mut cond_state,
                 &mut local_locations,
+                &acct_prefix,
             );
             if executed > 0 {
                 uids = client.search_uids("ALL")?;
@@ -441,8 +464,9 @@ fn sync_pop3(
     delete_from_server: bool,
 ) -> AppResult<(usize, usize)> {
     require_password(cfg, "POP3", &acc.id)?;
-    if !store.folder_exists(FOLDER_INBOX) {
-        store.create_folder(FOLDER_INBOX)?;
+    let inbox = account_special_folder(acc, FOLDER_INBOX);
+    if !store.folder_exists(&inbox) {
+        store.create_folder(&inbox)?;
     }
     let map_path = profile_dir
         .join("sync")
@@ -458,10 +482,10 @@ fn sync_pop3(
             continue;
         }
         let raw = client.retr(*num)?;
-        let key = store.add_message(FOLDER_INBOX, &raw, Flags::default())?;
+        let key = store.add_message(&inbox, &raw, Flags::default())?;
         if let Some((filter, whitelist)) = junk {
             if store
-                .classify_new_message(filter, whitelist, FOLDER_INBOX, &key)
+                .classify_new_message(filter, whitelist, &inbox, &key)
                 .unwrap_or(false)
             {
                 total_junk += 1;

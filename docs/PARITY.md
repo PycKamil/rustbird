@@ -1,15 +1,21 @@
 # Parity with Thunderbird — honest gaps
 
 Rustbird ports Thunderbird's **mail engine** (`mailnews/`: IMAP, POP3, SMTP,
-MIME, Maildir/mbox storage, search, address book, compose) plus local
+MIME, Parquet/SQLite/message-file/mbox storage, search, address book, compose) plus local
 calendar. Thunderbird is also a full desktop platform; the parts below are
 not ported. Nothing here is stubbed silently — each gap is a known boundary.
 
+Parity is tracked on two separate axes because Thunderbird and Rustbird
+are two different apps, not one codebase: **functional parity** (does
+Rustbird do what Thunderbird does?) and **design parity** (does Rustbird's
+UI match Thunderbird's layout, controls and interaction design?).
+
 This ledger is the source for the coverage totals in
 [README](../README.md#coverage): one row per Thunderbird feature or
-`mailnews/` subsystem. **Done** = implemented and test-covered, **Gaps** =
-works with the open gaps in Notes, **Left out** = not implemented, whether
-by design or pending.
+`mailnews/` subsystem in the functional ledger, and one row per UI design
+element in the design ledger. **Done** = implemented and test-covered (or
+matches Thunderbird's design), **Gaps** = works with the open gaps in
+Notes, **Left out** = not implemented, whether by design or pending.
 
 ## Coverage ledger
 
@@ -18,11 +24,11 @@ by design or pending.
 | Item | Status | Notes |
 |---|---|---|
 | Accounts, identities, special-folder recognition | Done | Thunderbird/Gmail spellings recognised (`Sent Items`, `[Gmail]/Sent Mail`, `Spam`, …); passwords referenced by env-var name only (see Security & platform) |
-| Maildir store, folder CRUD, move/copy/delete-to-Trash/expunge, flags | Done | Real Maildir (`cur/new/tmp`, `:2,SF` flags: seen/answered/flagged/deleted/draft) |
+| Folder store, CRUD, move/copy/delete-to-Trash/expunge, flags | Done | Per-folder storage selectable between Parquet (default, compressed), Parquet + DuckDB (queryable header columns), SQLite and Message files (`.eml` per message); at-rest AES-256-GCM/AES-128-GCM encryption; existing folders stay readable and convert lazily on next write; legacy Maildir migrated automatically |
 | mbox import/export | Done | Split/join with `>From` escaping; the migration path from Thunderbird's default mbox folders |
-| Nested local folder hierarchy | Done | Maildir++ encoding: display path `A/B/C` lives in `.A.B.C/` (flat folders keep legacy `.Name` dirs; Inbox undotted); IMAP sync preserves the remote hierarchy (`local_folder_for_remote`), so `A/C` and `B/C` no longer collide; parents without their own folder dir are virtual; leaf folders downloaded by pre-nesting syncs stay top-level |
-| Gloda global search index (`mailnews/db/gloda`) | Done | Persistent SQLite FTS5 index (`gloda.sqlite3`), reconciled incrementally on search (adds/changes/moves/deletes by file size+mtime); text-term candidates narrow the scan and are verified with the exact matcher (prefix-token semantics for indexed terms); falls back to a full scan on any index failure |
-| Import from Thunderbird profiles (`.msf` parser, migration wizard) | Left out | mbox import works; profile migration does not |
+| Nested local folder hierarchy | Done | Display path `A/B/C` lives in `.A.B.C.parquet` (or the active storage format's extension; Inbox undotted); per-account namespaces via `Account::folder_prefix()` (`<prefix>/Inbox`); IMAP sync preserves the remote hierarchy (`local_folder_for_remote`), so `A/C` and `B/C` no longer collide; parents without their own folder are virtual |
+| Gloda global search index (`mailnews/db/gloda`) | Done | Persistent SQLite FTS5 index (`gloda.sqlite3`) that also stores listing metadata, reconciled incrementally per folder from a single Parquet read and skipped when the folder's size+mtime fingerprint is unchanged; the index is built/refreshed off the UI thread after startup and after sync, flag edits update it in place, and fresh folders answer interactive searches without reopening Parquet; exact matcher verification preserves semantics; stale folders fall back to a parallel cancellable/capped Parquet scan, and non-ASCII search terms never panic in prefix parsing |
+| Import from Thunderbird profiles (`.msf` parser, migration wizard) | Done | Startup migration imports Thunderbird mbox folders into the Parquet store, accounts/identities/servers/signatures from `prefs.js`, and saved PDF signatures from the profile's IndexedDB; existing Rustbird accounts keep their ids and settings |
 
 ### MIME — `mailnews/mime`
 
@@ -57,8 +63,8 @@ by design or pending.
 | Send now / Save Draft / Send Later (Outbox), Sent copy | Done | |
 | Reply/Forward quoting in GUI compose | Done | Reply-all recipient handling and Bcc exclusion are unit-tested |
 | Threading headers, templates, signatures UI | Done | `In-Reply-To`/`References` emitted from CLI (`--reply`/`--in-reply-to`/`--references`) and GUI replies; account signature appended after `-- ` at build time (CLI `--signature`, GUI account field); templates in `templates.json` (CLI `template` commands + compose `--template`, GUI compose picker) |
-| Search: `from:`/`to:`/`subject:`/`before:`/`after:`/`has:attachment`/`is:*`, quoted phrases, body text | Done | AND-of-terms; Gloda FTS index narrows candidates for text terms, exact matcher verifies |
-| Saved searches, virtual folders, regular expressions | Left out | See Deliberate divergences |
+| Search: `from:`/`to:`/`subject:`/`before:`/`after:`/`has:attachment`/`is:*`, quoted phrases, body text | Done | AND-of-terms; Gloda FTS metadata index answers fresh folders and exact matcher verifies, stale folders scan in parallel with a cancellable/capped (2000 results) worker pool; interactive search is debounced, searches every account's folders, shows an animated loading placeholder while running, and clearing the X reloads the previous list asynchronously so huge folders never freeze the click |
+| Saved searches, virtual folders, regular expressions | Done | Regex terms `/pattern/` or `regex:pattern` on bare text and `from:`/`to:`/`subject:` (case-insensitive); saved searches in `<profile>/searches.json` appear as virtual folders in the folder pane (cross-folder or scoped to one folder), saved from the search box, re-run with the current search terms ANDed in |
 
 ### Address book & calendar — `mailnews/addrbook`, `calendar/` (Lightning)
 
@@ -72,16 +78,17 @@ by design or pending.
 | Timezone conversion (`TZID`) | Done | TZif zoneinfo parser; `TZID` wall times convert to UTC instants, floating times use the system local zone, recurrence expands in wall-clock space (stays put across DST); offsets beyond the last TZif transition use its last type |
 | CalDAV sync (Google Calendar, read-only) | Done | `sync-collection` mirror into local `.ics` calendars via `rustbird-proto::caldav` + `rustbird-calendar::sync`; needs the calendar OAuth scope (re-sign-in for tokens granted before it was added) |
 | Meeting invitations from mail | Done | `text/calendar` parts extract as attachments (the organizer's filename is kept); the reading pane shows an iTIP bar (Accept/Tentative/Decline) that replies via SMTP with an `invite.ics` part and imports the event into the calendar; `<profile>/invites.json` tracks the partstat per UID |
-| Tasks (VTODO), alarms/reminders | Left out | |
+| Tasks (VTODO), alarms/reminders | Done | `VTODO` parsed/built in `.ics` (summary, due date/time, priority, completed status); calendar sidebar lists tasks across visible calendars with add/complete/delete and due-date dots; `VALARM` `TRIGGER` relative reminders parsed/built, editable in the event editor, and fired as desktop notifications (plus status line) within a 5-minute window |
 
 ### Interfaces — XUL mail tab, `jsaccount/`, preferences
 
 | Item | Status | Notes |
 |---|---|---|
-| Desktop GUI: three-pane mail window, compose/account/address-book dialogs | Done | Native GPUI (`rustbird-gui`) replaces the XUL tab; same profile/Maildir as the CLI |
-| CLI with `--json`, plus three-pane terminal UI | Done | Scriptable; ids may be unique prefixes of the Maildir key |
+| Desktop GUI: three-pane mail window, compose/account/address-book dialogs | Done | Native GPUI (`rustbird-gui`) replaces the XUL tab; same profile/store as the CLI |
+| CLI with `--json`, plus three-pane terminal UI | Done | Scriptable; ids may be unique prefixes of the message key; bare folder names resolve to the single account folder |
 | Rendered HTML mail | Done | Sanitized rich-text rendering of the `text/html` part (`<head>`/`<style>`/`<script>`/hidden preheaders dropped, `cid:` images inlined, remote images blocked until requested); plain-text-only mail stays plain; persisted "View as plain text" override (reading pane + Settings) |
 | Background sync (biff) + new-mail notifications | Done | Timer check of every account (Settings: Off/5/10/15/30/60 min); new mail raises a macOS notification (fixed identifier, replaces rather than stacks); IDLE push and startup sync notify, manual Get Messages stays quiet |
+| PDF viewer and signing | Done | Clicking a PDF attachment opens a larger resizable Thunderbird-style PDF viewer (single compact toolbar with page navigation, zoom/fit, download, rendered pages); Edit is an explicit action that reveals compact saved-signature cards, Type/Draw/Import signature creation, Thunderbird signature import, add-text/date stamps, drag/resize/arrow-nudge placement with Reset/Remove, rotation-aware stamping and Save edited PDF; Esc unwinds placement first, then edit mode, then closes the viewer |
 | Localisation infrastructure (Fluent) | Left out | UI strings are English-only |
 | Thunderbird themes | Left out | GUI appearance is System/Light/Dark only |
 
@@ -102,13 +109,49 @@ by design or pending.
 |---|---|---|
 | MCP server: read-only mail/calendar tools for agents | Done (Rustbird-only) | Off by default; stdio or loopback HTTP |
 
+## Design parity ledger
+
+Thunderbird's visual and interaction design, implemented by the second app
+`rustbird-design` (binary `rustbird-design`) over the same profile/store as
+the functional app. This is separate from the functional ledger above: a
+feature can work (functionally Done) while its presentation differs (design
+Gaps).
+
+| Item | Status | Notes |
+|---|---|---|
+| Three-pane mail window (folder pane, message list, reading pane) | Done | Resizable three-pane mail view with drag splitters between folder pane, message list and reading pane |
+| Main toolbar (Get Messages, Write, reply/forward/archive/junk/delete, global search) | Done | Thunderbird-style main toolbar with Get Messages, Write, reply/forward/archive/junk/delete, Move To, quick-filter toggle and a global search box; buttons keep their natural width instead of shrinking |
+| Folder pane (accounts, special folders, unread counts, saved searches) | Done | Per-account groups in account order, expanded by default: each account header expands/collapses and owns its folders (`<account-prefix>/...`), specials sorted first, nested folders indented 9px per level with truncated leaf labels, 22px full-width rows, unread badges; a virtual All accounts group can be toggled in Settings (on by default) and shows merged Inbox/Sent/Drafts/Trash followed by every account's custom folders (labelled `Folder(email)` only when the folder name is duplicated across accounts); Thunderbird `-<email>` identity suffixes and localized special names map to canonical account Sent/Drafts/Trash/etc.; Local Folders and legacy folders in synthetic groups; saved-search virtual folders with delete, inline New Folder creation, right-click Rename/Delete folder menu (no always-visible row icons), and a minimize button that collapses the pane to a slim special-folder rail for the selected account |
+| Message list (columns, sorting, threading, quick filter, indicators) | Done | Column headers (From/Subject/Date/Size) aligned with rows, Subject auto-fits the pane, click-to-sort, drag-resizable columns with horizontal scroll when wider than the pane, threaded view with collapse, quick-filter bar (text/unread/starred/attachments) with toolbar toggle, content-aware quick filter that searches message bodies asynchronously and ranks subject/title matches first, then sender/recipient headers, then content-only matches, right-click message context menu (reply/forward/read/star/archive/move/save/delete), unread/star/attachment indicators |
+| Reading pane (headers, HTML rendering, attachments, remote-image bar, reply actions) | Done | Header block with selectable subject (with Thunderbird-style top spacing), sanitized HTML rendering (selectable body text, Ctrl/Cmd+C copies selection), contextual right-click menu: body offers Copy selection (when selected) and Copy message text, subject offers Copy selection (when selected) and Copy subject, sender offers Copy sender; attachments shown as floating compact chips over the reading pane by default (with a Comprehensive attachment design toggle that switches to a detailed footer list), PDF chips open the viewer, compact paragraph spacing, compact top-left remote-image button, reply/forward actions, Move To and Save as .eml |
+| Compose window (separate window, To/Cc/Bcc, formatting toolbar, attachments) | Done | Separate compose window with From row showing the active identity plus a compact blue `+` directly beside it that opens an in-place dropdown of other identities and Custom (smaller rows, no separator); Custom accepts `Name <address>` or a bare address, shows the Thunderbird-style warning, and uses red border/text plus a light red hover background with the shared validation message when invalid; To/Cc/Bcc (Bcc reveals from the Cc row), templates, subject, body aligned with the From value, attachments list, footer with Send/Save Draft/Send Later/Attach file/Discard, and an OS-specific Ctrl+Enter/Cmd+Enter hint |
+| Tabs for mail/calendar/contacts/settings | Done | Icon-only navigation in the title bar (logo at its original left position + spaced Mail, Address Book, Calendar, Tasks (paper clipboard), Settings icons) with the search box on the right; each view is a full main pane |
+| Account settings (account list, reorder, identity/OAuth/server form) | Done | Account list with up/down reorder, improved drag-to-reorder (lifted drag chip, hovered target account darkened as it will be replaced) and compact form (identity, IMAP/SMTP, security, password env, OAuth client ID/secret env, Google sign-in, Gmail one-click) inside Settings |
+| Settings (full main pane: appearance, sync, junk, storage, backup, profile) | Done | Full-pane Settings tab with Thunderbird-style category sidebar (General, Appearance, Accounts, Junk Filtering, Storage, Profile & Backup), two-column account list/form, mbox import/export, About and one Backup section including profile folder + encrypted, high-compression encrypted profile-data backup (opaque binary exports with no identifying header/extension, random Save As names of random length, standalone or separate key file, alarming monospace one-time key panel, profile data files included, legacy v3/v4/v5 import); Appearance includes date format (Friendly or Day/Month/Year without leading zeros), an optional Show Size toggle (off by default), a Comprehensive attachment design toggle (compact chips by default, or a detailed footer list), a Show All accounts toggle (on by default) and Link URL location (Left replaces the status text, Right replaces the account/folder counts when hovering an email link); Storage offers Parquet (slower but saves more disk space), Parquet + DuckDB (SQL-queryable header columns), SQLite (fast single database) and Message files (.eml), converting folders lazily on the next write while existing rows remain readable, plus at-rest encryption choices wired to the mail store: AES-256-GCM (default, "All emails encrypted with SHA-256"), the lighter AES-128-GCM, and None (plain text), with rows from all schemes remaining readable after switching |
+| PDF viewer and signing | Done | Clicking a PDF attachment opens a larger resizable Thunderbird-style PDF viewer (single compact toolbar with page navigation, zoom/fit, download, rendered pages); Edit is an explicit action that reveals compact saved-signature cards, Type/Draw/Import signature creation, Thunderbird signature import, add-text/date stamps, drag/resize/arrow-nudge placement with Reset/Remove, rotation-aware stamping and Save edited PDF; Esc unwinds placement first, then edit mode, then closes the viewer |
+| Delete confirmation and About dialog | Done | Confirm-before-delete overlay (setting) and About dialog from Settings → Profile & Backup |
+| Agent access (MCP server toggle) | Done | Settings toggle starts/stops the read-only loopback MCP server; port configurable in settings.json |
+| Address book (contact list, search, add/edit, vCard import/export) | Done | Address Book tab with search, contact list, add/edit/delete contacts and vCard import/export |
+| Calendar (Month/Week/Day, sidebar, event editor, tasks) | Done | Full-window calendar with mini month, calendar list, event editor, tasks and reminders |
+| Appearance modes (System/Light/Dark) | Done | System follows OS appearance; Light and Dark force the mode |
+| Thunderbird themes / custom CSS | Left out | System/Light/Dark only |
+| Icons and visual language (Thunderbird SVG icon set, density) | Gaps | gpui-kit icon set and compact spacing; not Thunderbird's icon artwork or density |
+| Keyboard shortcuts (Thunderbird mail key bindings) | Gaps | Cmd+, settings, Cmd+1-5 tabs, Delete, Escape, Cmd+Q, Cmd+C, Up/Down/Home/End message navigation, N/R/Shift+R/Ctrl+R/Ctrl+Shift+R/F/Ctrl+L/J/Shift+J/A/M/S mail keys, calendar keys; not every Thunderbird binding |
+| Localisation (Fluent) | Left out | UI strings are English-only |
+
 ## Deliberate divergences
 
 - **Passwords** resolve env-var first, then the macOS Keychain
   (`password_keychain` item name in accounts.json; the secret itself
   is never in the profile). Non-macOS platforms are env-var only.
-- **Folder hierarchy is nested locally** (Maildir++ `.A.B.C` dirs for
-  display `A/B/C`); a remote folder and its parent are independent
-  local folders, and parents never created locally stay virtual.
-- **Search** is AND-of-terms (indexed for text terms) without
-  Thunderbird's saved-search/virtual folders or regular expressions.
+- **Folder hierarchy is nested locally** (`.`-separated folder files such
+  as `.A.B.C.parquet` for display `A/B/C`), with each account owning a
+  `<account-prefix>/` namespace; a remote folder and its parent are
+  independent local folders, and parents never created locally stay virtual.
+- **Search** is AND-of-terms (indexed for text terms; the background
+  Gloda index stores listings too, so fresh folders search quickly)
+  with `/pattern/`/`regex:` terms and saved-search virtual folders;
+  virtual folders are stored in `searches.json` rather than
+  Thunderbird's `.msf` virtual-folder definitions. The title-bar search
+  region is excluded from the window-caption drag hitbox so selecting
+  text in the search box never moves the window.

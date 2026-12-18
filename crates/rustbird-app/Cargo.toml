@@ -10,3 +10,7 @@ rustbird-core = { path = "../rustbird-core" }
 rustbird-store = { path = "../rustbird-store" }
 rustbird-proto = { path = "../rustbird-proto" }
 rustbird-calendar = { path = "../rustbird-calendar" }
+serde_json.workspace = true
+base64 = "0.22"
+ring = "0.17"
+flate2 = "1"

@@ -20,6 +20,7 @@
 //! through callbacks / return values, never stdout.
 
 pub mod accounts;
+pub mod backup;
 pub mod send;
 pub mod sync;
 

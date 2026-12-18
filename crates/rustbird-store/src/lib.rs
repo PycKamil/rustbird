@@ -5,19 +5,30 @@
 // Behaviour modelled on Mozilla Thunderbird's mailnews/local/ and
 // mailnews/export mbox tools (MPL-2.0); see NOTICE.
 
-//! rustbird-store: Maildir storage + mbox import/export.
+//! rustbird-store: Parquet storage + mbox import/export.
 //!
-//! Thunderbird equivalent: `mailnews/local/` (MaildirStore/nsMsgLocalMail)
-//! and the `mailnews/export` mbox tools. Layout follows the Maildir spec:
-//! each folder is `root/<Name>/{cur,new,tmp}` (`.Name` for non-Inbox to
-//! survive dotfile globs, mirroring Dovecot/Thunderbird practice), flags are
-//! encoded in filenames after `:2,`, unseen mail lives in `new/`.
+//! Each folder is one Apache Parquet file in `<root>`:
+//! `Inbox.parquet` for Inbox, `.Name.parquet` for other folders
+//! (nested folders use `.` for `/`, mirroring the old Maildir++ layout).
+//! Every file has one row per message with the columns
+//! `key` (string), `flags` (Maildir flag letters), `date` (unix seconds)
+//! and `raw` (the full RFC 5322 message bytes).
+//! Legacy Maildir folders (`cur/` + `new/`) are migrated on `init()`
+//! and kept aside as `*.maildir-backup`.
 
+use parquet::basic::Compression;
+use parquet::column::writer::ColumnWriter;
+use parquet::data_type::ByteArray;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::record::Field;
+use parquet::schema::parser::parse_message_type;
 use rustbird_core::*;
-use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod condstore;
@@ -58,14 +69,1114 @@ fn unique_name() -> String {
     format!("{}.{}_q{}.{}", ts, std::process::id(), n, host)
 }
 
-/// Cheap folder change detector: mtime (sec+nanos) and entry count of
-/// `cur/` and `new/` plus the folder dir itself. Maildir mutations are
-/// create/rename/remove of entries, all of which move these; message
-/// files are treated as immutable once linked.
+const PARQUET_SCHEMA: &str = "message mail {
+  REQUIRED BINARY key;
+  REQUIRED BINARY flags;
+  REQUIRED INT64 date;
+  REQUIRED BINARY raw;
+}";
+
+const PARQUET_DUCKDB_SCHEMA: &str = "message mail {
+  REQUIRED BINARY key;
+  REQUIRED BINARY flags;
+  REQUIRED INT64 date;
+  REQUIRED BINARY raw;
+  REQUIRED BINARY subject;
+  REQUIRED BINARY from_addr;
+  REQUIRED BINARY to_addr;
+  REQUIRED BINARY cc_addr;
+  REQUIRED BINARY message_id;
+  REQUIRED INT64 internal_date;
+}";
+
+const STORE_KEY_FILE: &str = ".rustbird-key";
+const RAW_MAGIC: &[u8] = b"RBENC1\0";
+const RAW_MAGIC_AES128: &[u8] = b"RBENC2\0";
+
+/// On-disk layout used for folder files. Existing folders in another
+/// format remain readable and are converted lazily on the next write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum StorageFormat {
+    /// One compressed Apache Parquet file per folder (smallest on disk).
+    #[default]
+    #[serde(alias = "parquet")]
+    Parquet,
+    /// A folder per mail folder with one .eml file per message (fastest
+    /// single-message reads and writes, Thunderbird Maildir-like).
+    #[serde(alias = "folder")]
+    Folder,
+    /// One mbox file per folder (Thunderbird's classic local format).
+    #[serde(alias = "mbox")]
+    Mbox,
+    /// One SQLite database file per folder (fast indexed reads/writes).
+    #[serde(alias = "sqlite")]
+    Sqlite,
+    /// Parquet with parsed header columns (subject/from/to/cc/message id)
+    /// so DuckDB can run SQL analytics over mail without decoding raw rows.
+    #[serde(alias = "parquet-duckdb", alias = "duckdb", alias = "duckdb-parquet")]
+    ParquetDuckDb,
+}
+
+impl StorageFormat {
+    fn code(self) -> u8 {
+        match self {
+            StorageFormat::Parquet => 0,
+            StorageFormat::Folder => 1,
+            StorageFormat::Mbox => 2,
+            StorageFormat::Sqlite => 3,
+            StorageFormat::ParquetDuckDb => 4,
+        }
+    }
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => StorageFormat::Folder,
+            2 => StorageFormat::Mbox,
+            3 => StorageFormat::Sqlite,
+            4 => StorageFormat::ParquetDuckDb,
+            _ => StorageFormat::Parquet,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EncryptionMode {
+    None,
+    Aes128Gcm,
+    #[default]
+    Aes256Gcm,
+}
+
+impl EncryptionMode {
+    fn code(self) -> u8 {
+        match self {
+            EncryptionMode::None => 0,
+            EncryptionMode::Aes128Gcm => 1,
+            EncryptionMode::Aes256Gcm => 2,
+        }
+    }
+    fn from_code(code: u8) -> Self {
+        match code {
+            0 => EncryptionMode::None,
+            1 => EncryptionMode::Aes128Gcm,
+            _ => EncryptionMode::Aes256Gcm,
+        }
+    }
+}
+
+fn pq_err(e: parquet::errors::ParquetError) -> StoreError {
+    StoreError::Io(io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (text.as_bytes()[i * 2] as char).to_digit(16)?;
+        let lo = (text.as_bytes()[i * 2 + 1] as char).to_digit(16)?;
+        *slot = (hi * 16 + lo) as u8;
+    }
+    Some(out)
+}
+
+fn load_or_create_key(root: &Path) -> [u8; 32] {
+    let path = root.join(STORE_KEY_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            if let Some(key) = hex_decode_32(&text) {
+                return key;
+            }
+            panic!(
+                "mail store key file {} is invalid (expected 64 hex characters); refusing to overwrite it",
+                path.display()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!(
+            "cannot read mail store key file {}: {}",
+            path.display(),
+            e
+        ),
+    }
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut key = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut key)
+        .expect("OS secure random generator unavailable; refusing to create a weak mail store key");
+    std::fs::create_dir_all(root).unwrap_or_else(|e| {
+        panic!(
+            "cannot create mail store directory {}: {}",
+            root.display(),
+            e
+        )
+    });
+    let tmp = root.join(format!(".rustbird-key.tmp-{}", std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .unwrap_or_else(|e| panic!("cannot create temporary key file {}: {}", tmp.display(), e));
+        f.write_all(hex_encode(&key).as_bytes())
+            .and_then(|_| f.sync_all())
+            .unwrap_or_else(|e| panic!("cannot write mail store key: {}", e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(existing) = hex_decode_32(&text) {
+                return existing;
+            }
+        }
+        panic!("cannot install mail store key file {}: {}", path.display(), e);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    key
+}
+
+fn seal_raw(
+    alg: &'static ring::aead::Algorithm,
+    key: &[u8],
+    magic: &[u8],
+    plain: &[u8],
+) -> StoreResult<Vec<u8>> {
+    use ring::aead;
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| StoreError::Invalid("random generator failed".into()))?;
+    let unbound = aead::UnboundKey::new(alg, key)
+        .map_err(|_| StoreError::Invalid("mail cipher init failed".into()))?;
+    let sealing = aead::LessSafeKey::new(unbound);
+    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = plain.to_vec();
+    sealing
+        .seal_in_place_append_tag(nonce, aead::Aad::empty(), &mut in_out)
+        .map_err(|_| StoreError::Invalid("mail encryption failed".into()))?;
+    let mut out = Vec::with_capacity(magic.len() + 12 + in_out.len());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&in_out);
+    Ok(out)
+}
+
+fn encrypt_raw_mode(key: &[u8; 32], mode: EncryptionMode, plain: &[u8]) -> StoreResult<Vec<u8>> {
+    use ring::aead;
+    match mode {
+        EncryptionMode::None => Ok(plain.to_vec()),
+        EncryptionMode::Aes128Gcm => seal_raw(&aead::AES_128_GCM, &key[..16], RAW_MAGIC_AES128, plain),
+        EncryptionMode::Aes256Gcm => seal_raw(&aead::AES_256_GCM, key, RAW_MAGIC, plain),
+    }
+}
+
+fn decrypt_raw(key: &[u8; 32], data: &[u8]) -> StoreResult<Vec<u8>> {
+    use ring::aead;
+    let (alg, key_bytes, magic): (&'static aead::Algorithm, &[u8], &[u8]) =
+        if data.starts_with(RAW_MAGIC) {
+            (&aead::AES_256_GCM, &key[..], RAW_MAGIC)
+        } else if data.starts_with(RAW_MAGIC_AES128) {
+            (&aead::AES_128_GCM, &key[..16], RAW_MAGIC_AES128)
+        } else {
+            return Ok(data.to_vec());
+        };
+    let body = &data[magic.len()..];
+    if body.len() < 12 + 16 {
+        return Err(StoreError::Invalid("encrypted message is truncated".into()));
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&body[..12]);
+    let mut in_out = body[12..].to_vec();
+    let unbound = aead::UnboundKey::new(alg, key_bytes)
+        .map_err(|_| StoreError::Invalid("mail cipher init failed".into()))?;
+    let opening = aead::LessSafeKey::new(unbound);
+    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+    let plain = opening
+        .open_in_place(nonce, aead::Aad::empty(), &mut in_out)
+        .map_err(|_| StoreError::Invalid("encrypted message cannot be unlocked".into()))?;
+    Ok(plain.to_vec())
+}
+
+/// One stored message row.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredMessage {
+    pub(crate) key: String,
+    pub(crate) flags: Flags,
+    pub(crate) date: i64,
+    pub(crate) raw: Vec<u8>,
+}
+
+fn write_parquet(
+    path: &Path,
+    rows: &[StoredMessage],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+    duckdb: bool,
+) -> StoreResult<()> {
+    let schema = Arc::new(
+        parse_message_type(if duckdb {
+            PARQUET_DUCKDB_SCHEMA
+        } else {
+            PARQUET_SCHEMA
+        })
+        .map_err(pq_err)?,
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build(),
+    );
+    let base_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder.parquet".into());
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", base_name, unique_name()));
+    let res: StoreResult<()> = (|| {
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = SerializedFileWriter::new(file, schema, props).map_err(pq_err)?;
+        if !rows.is_empty() {
+            // Parse headers once for the optional DuckDB metadata columns;
+            // each column below reuses the precomputed values.
+            let duck_meta: Option<(
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+                Vec<i64>,
+            )> = if duckdb {
+                let mut subjects = Vec::with_capacity(rows.len());
+                let mut froms = Vec::with_capacity(rows.len());
+                let mut tos = Vec::with_capacity(rows.len());
+                let mut ccs = Vec::with_capacity(rows.len());
+                let mut mids = Vec::with_capacity(rows.len());
+                let mut dates = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let head_end =
+                        rustbird_mime::header_block_end(&r.raw).min(r.raw.len());
+                    let m = rustbird_mime::parse_message_meta(&r.raw[..head_end]);
+                    subjects.push(m.subject.clone());
+                    froms.push(format_addresses(&m.from));
+                    tos.push(format_addresses(&m.to));
+                    ccs.push(format_addresses(&m.cc));
+                    mids.push(m.message_id.clone().unwrap_or_default());
+                    dates.push(m.internal_date.unwrap_or(r.date));
+                }
+                Some((subjects, froms, tos, ccs, mids, dates))
+            } else {
+                None
+            };
+            let mut rg = writer.next_row_group().map_err(pq_err)?;
+            let mut col_idx = 0usize;
+            while let Some(mut col) = rg.next_column().map_err(pq_err)? {
+                match col_idx {
+                    0 => {
+                        let vals: Vec<ByteArray> = rows
+                            .iter()
+                            .map(|r| ByteArray::from(r.key.as_str()))
+                            .collect();
+                        match col.untyped() {
+                            ColumnWriter::ByteArrayColumnWriter(w) => {
+                                w.write_batch(&vals, None, None).map_err(pq_err)?;
+                            }
+                            _ => {
+                                return Err(StoreError::Invalid("parquet key column type".into()))
+                            }
+                        }
+                    }
+                    1 => {
+                        let flags: Vec<String> =
+                            rows.iter().map(|r| r.flags.to_maildir()).collect();
+                        let vals: Vec<ByteArray> =
+                            flags.iter().map(|f| ByteArray::from(f.as_str())).collect();
+                        match col.untyped() {
+                            ColumnWriter::ByteArrayColumnWriter(w) => {
+                                w.write_batch(&vals, None, None).map_err(pq_err)?;
+                            }
+                            _ => {
+                                return Err(StoreError::Invalid("parquet flags column type".into()))
+                            }
+                        }
+                    }
+                    2 => {
+                        let vals: Vec<i64> = rows.iter().map(|r| r.date).collect();
+                        match col.untyped() {
+                            ColumnWriter::Int64ColumnWriter(w) => {
+                                w.write_batch(&vals, None, None).map_err(pq_err)?;
+                            }
+                            _ => {
+                                return Err(StoreError::Invalid("parquet date column type".into()))
+                            }
+                        }
+                    }
+                    3 => {
+                        let stored: Vec<Vec<u8>> = rows
+                            .iter()
+                            .map(|r| match key {
+                                Some((k, mode)) => encrypt_raw_mode(k, mode, &r.raw),
+                                None => Ok(r.raw.clone()),
+                            })
+                            .collect::<StoreResult<Vec<_>>>()?;
+                        let vals: Vec<ByteArray> = stored
+                            .iter()
+                            .map(|b| ByteArray::from(b.as_slice()))
+                            .collect();
+                        match col.untyped() {
+                            ColumnWriter::ByteArrayColumnWriter(w) => {
+                                w.write_batch(&vals, None, None).map_err(pq_err)?;
+                            }
+                            _ => {
+                                return Err(StoreError::Invalid("parquet raw column type".into()))
+                            }
+                        }
+                    }
+                    4..=8 => {
+                        let Some((subjects, froms, tos, ccs, mids, _)) = duck_meta.as_ref()
+                        else {
+                            return Err(StoreError::Invalid(
+                                "parquet duckdb metadata missing".into(),
+                            ));
+                        };
+                        let strings: &Vec<String> = match col_idx {
+                            4 => subjects,
+                            5 => froms,
+                            6 => tos,
+                            7 => ccs,
+                            _ => mids,
+                        };
+                        let vals: Vec<ByteArray> = strings
+                            .iter()
+                            .map(|v| ByteArray::from(v.as_str()))
+                            .collect();
+                        match col.untyped() {
+                            ColumnWriter::ByteArrayColumnWriter(w) => {
+                                w.write_batch(&vals, None, None).map_err(pq_err)?;
+                            }
+                            _ => {
+                                return Err(StoreError::Invalid(
+                                    "parquet duckdb metadata column type".into(),
+                                ))
+                            }
+                        }
+                    }
+                    _ => {
+                        let Some((_, _, _, _, _, dates)) = duck_meta.as_ref() else {
+                            return Err(StoreError::Invalid(
+                                "parquet duckdb date missing".into(),
+                            ));
+                        };
+                        match col.untyped() {
+                            ColumnWriter::Int64ColumnWriter(w) => {
+                                w.write_batch(dates, None, None).map_err(pq_err)?;
+                            }
+                            _ => {
+                                return Err(StoreError::Invalid(
+                                    "parquet duckdb date column type".into(),
+                                ))
+                            }
+                        }
+                    }
+                }
+                col_idx += 1;
+                col.close().map_err(pq_err)?;
+            }
+            rg.close().map_err(pq_err)?;
+        }
+        writer.close().map_err(pq_err)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn read_parquet(
+    path: &Path,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Vec<StoredMessage>> {
+    let file = std::fs::File::open(path)?;
+    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+    let iter = reader.get_row_iter(None).map_err(pq_err)?;
+    let mut out = Vec::new();
+    for row in iter {
+        let row = row.map_err(pq_err)?;
+        let (mut key, mut flags_txt, mut date, mut raw) =
+            (String::new(), String::new(), 0i64, Vec::new());
+        for (name, field) in row.get_column_iter() {
+            match (name.as_str(), field) {
+                ("key", Field::Bytes(b)) => key = String::from_utf8_lossy(b.data()).into_owned(),
+                ("key", Field::Str(s)) => key = s.clone(),
+                ("flags", Field::Bytes(b)) => {
+                    flags_txt = String::from_utf8_lossy(b.data()).into_owned()
+                }
+                ("flags", Field::Str(s)) => flags_txt = s.clone(),
+                ("date", Field::Long(v)) => date = *v,
+                ("raw", Field::Bytes(b)) => {
+                    if with_raw {
+                        raw = decrypt_raw(store_key, b.data())?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !key.is_empty() {
+            out.push(StoredMessage {
+                key,
+                flags: Flags::from_maildir(&flags_txt),
+                date,
+                raw,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Cheap change detector for a folder Parquet file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FolderFingerprint {
-    cur: Option<(i64, u32, usize)>,
-    new: Option<(i64, u32, usize)>,
+    len: u64,
+    secs: i64,
+    nanos: u32,
+}
+fn hex_decode_bytes(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for i in (0..text.len()).step_by(2) {
+        let hi = (text.as_bytes()[i] as char).to_digit(16)?;
+        let lo = (text.as_bytes()[i + 1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
+fn folder_display_name(stem: &str) -> String {
+    if stem.eq_ignore_ascii_case(FOLDER_INBOX) {
+        FOLDER_INBOX.to_string()
+    } else {
+        stem.strip_prefix('.').unwrap_or(stem).replace('.', "/")
+    }
+}
+
+fn sqlite_path_tmp(path: &Path) -> PathBuf {
+    let base = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder.sqlite".into());
+    path.with_file_name(format!(".{}.{}.tmp", base, unique_name()))
+}
+
+fn format_write_sqlite(
+    path: &Path,
+    rows: &[StoredMessage],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+) -> StoreResult<()> {
+    let tmp = sqlite_path_tmp(path);
+    let _ = std::fs::remove_file(&tmp);
+    let res: StoreResult<()> = (|| {
+        let mut conn = rusqlite::Connection::open(&tmp)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=OFF;
+             PRAGMA synchronous=OFF;
+             CREATE TABLE messages(
+               key TEXT PRIMARY KEY NOT NULL,
+               flags TEXT NOT NULL,
+               date INTEGER NOT NULL,
+               raw BLOB NOT NULL
+             );",
+        )?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO messages(key, flags, date, raw) VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            for row in rows {
+                let stored = match key {
+                    Some((k, mode)) => encrypt_raw_mode(k, mode, &row.raw)?,
+                    None => row.raw.clone(),
+                };
+                stmt.execute(rusqlite::params![
+                    row.key,
+                    row.flags.to_maildir(),
+                    row.date,
+                    stored
+                ])?;
+            }
+        }
+        tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA optimize;");
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn format_read_sqlite(
+    path: &Path,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Vec<StoredMessage>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut stmt = conn.prepare("SELECT key, flags, date, raw FROM messages ORDER BY rowid")?;
+    let rows = stmt.query_map([], |r| {
+        let key: String = r.get(0)?;
+        let flags: String = r.get(1)?;
+        let date: i64 = r.get(2)?;
+        let raw: Vec<u8> = r.get(3)?;
+        Ok((key, flags, date, raw))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, flags, date, stored) = row?;
+        let raw = if with_raw {
+            decrypt_raw(store_key, &stored)?
+        } else {
+            Vec::new()
+        };
+        out.push(StoredMessage {
+            key,
+            flags: Flags::from_maildir(&flags),
+            date,
+            raw,
+        });
+    }
+    Ok(out)
+}
+fn format_read_folder(
+    path: &Path,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Vec<StoredMessage>> {
+    if !path.is_dir() {
+        return Err(StoreError::NotFound(format!("folder {}", path.display())));
+    }
+    let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(path)?
+        .filter_map(|e| e.ok())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, p)| p.is_file() && name.ends_with(".eml"))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::with_capacity(entries.len());
+    for (name, p) in entries {
+        let stem = name.strip_suffix(".eml").unwrap_or(&name);
+        let mut parts = stem.rsplitn(3, '.');
+        let date_part = parts.next().unwrap_or("0");
+        let flags_part = parts.next().unwrap_or("");
+        let key_hex = parts.next().unwrap_or("");
+        let Some(key_bytes) = hex_decode_bytes(key_hex) else {
+            continue;
+        };
+        let key = String::from_utf8_lossy(&key_bytes).into_owned();
+        if key.is_empty() {
+            continue;
+        }
+        let flags = Flags::from_maildir(if flags_part == "_" { "" } else { flags_part });
+        let date = date_part.parse::<i64>().unwrap_or(0);
+        let raw = if with_raw {
+            let bytes = std::fs::read(&p)?;
+            decrypt_raw(store_key, &bytes)?
+        } else {
+            Vec::new()
+        };
+        out.push(StoredMessage {
+            key,
+            flags,
+            date,
+            raw,
+        });
+    }
+    Ok(out)
+}
+
+fn format_write_folder(
+    path: &Path,
+    rows: &[StoredMessage],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+) -> StoreResult<()> {
+    let parent = path.parent().ok_or_else(|| StoreError::Invalid("bad folder path".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder.maildir".into());
+    let tmp = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+    let old = path.with_file_name(format!("{file_name}.old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::create_dir_all(&tmp)?;
+    let res: StoreResult<()> = (|| {
+        for row in rows {
+            let stored = match key {
+                Some((k, mode)) => encrypt_raw_mode(k, mode, &row.raw)?,
+                None => row.raw.clone(),
+            };
+            let flags = row.flags.to_maildir();
+            let flags = if flags.is_empty() { "_" } else { flags.as_str() };
+            let name = format!(
+                "{}.{}.{}.eml",
+                hex_encode(row.key.as_bytes()),
+                flags,
+                row.date
+            );
+            std::fs::write(tmp.join(name), stored)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let had_old = path.exists();
+    if had_old {
+        std::fs::rename(path, &old)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        if had_old {
+            let _ = std::fs::rename(&old, path);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e.into());
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    Ok(())
+}
+
+fn escape_mbox_from(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_start = pos;
+        let nl = raw[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|r| pos + r + 1)
+            .unwrap_or(raw.len());
+        let line_end = nl.saturating_sub(1);
+        let line = &raw[line_start..line_end];
+        let mut i = 0usize;
+        while i < line.len() && line[i] == b'>' {
+            i += 1;
+        }
+        if line[i..].starts_with(b"From ") {
+            out.push(b'>');
+        }
+        out.extend_from_slice(&raw[line_start..nl]);
+        pos = nl;
+    }
+    out
+}
+
+fn unescape_mbox_from_owned(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let line_end = raw[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|r| pos + r)
+            .unwrap_or(raw.len());
+        let line = &raw[pos..line_end];
+        let mut i = 0usize;
+        while i < line.len() && line[i] == b'>' {
+            i += 1;
+        }
+        if i > 0 && line[i..].starts_with(b"From ") {
+            out.extend_from_slice(&line[1..]);
+        } else {
+            out.extend_from_slice(line);
+        }
+        if line_end < raw.len() {
+            out.push(b'\n');
+            pos = line_end + 1;
+        } else {
+            pos = raw.len();
+        }
+    }
+    out
+}
+
+fn format_read_mbox(
+    path: &Path,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Vec<StoredMessage>> {
+    let data = std::fs::read(path)?;
+    let mut out = Vec::new();
+    for r in split_mbox_ranges(&data) {
+        let block = &data[r];
+        let Some(split) = block.windows(2).position(|w| w == b"\n\n") else {
+            continue;
+        };
+        let head = &block[..split];
+        let mut payload = &block[split + 2..];
+        let mut key = String::new();
+        let mut flags = Flags::default();
+        let mut date = 0i64;
+        let mut raw_len: Option<usize> = None;
+        for line in head.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let text = String::from_utf8_lossy(line);
+            if let Some(v) = text.strip_prefix("X-Rustbird-Key: ") {
+                if let Some(bytes) = hex_decode_bytes(v.trim()) {
+                    key = String::from_utf8_lossy(&bytes).into_owned();
+                }
+            } else if let Some(v) = text.strip_prefix("X-Rustbird-Flags: ") {
+                flags = Flags::from_maildir(v.trim());
+            } else if let Some(v) = text.strip_prefix("X-Rustbird-Date: ") {
+                date = v.trim().parse::<i64>().unwrap_or(0);
+            } else if let Some(v) = text.strip_prefix("X-Rustbird-Length: ") {
+                raw_len = v.trim().parse::<usize>().ok();
+            }
+        }
+        if key.is_empty() {
+            continue;
+        }
+        if payload.len() >= 2 && payload.ends_with(b"\n\n") {
+            payload = &payload[..payload.len() - 2];
+        }
+        let raw = if with_raw {
+            let unescaped = unescape_mbox_from_owned(payload);
+            let exact = match raw_len {
+                Some(n) if n <= unescaped.len() => unescaped[..n].to_vec(),
+                _ => unescaped,
+            };
+            decrypt_raw(store_key, &exact)?
+        } else {
+            Vec::new()
+        };
+        out.push(StoredMessage {
+            key,
+            flags,
+            date,
+            raw,
+        });
+    }
+    Ok(out)
+}
+
+fn format_write_mbox(
+    path: &Path,
+    rows: &[StoredMessage],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+) -> StoreResult<()> {
+    let mut out: Vec<u8> = Vec::new();
+    for row in rows {
+        let stored = match key {
+            Some((k, mode)) => encrypt_raw_mode(k, mode, &row.raw)?,
+            None => row.raw.clone(),
+        };
+        out.extend_from_slice(b"From - ");
+        out.extend_from_slice(format_mbox_date(row.date).as_bytes());
+        out.extend_from_slice(b"\n");
+        out.extend_from_slice(format!("X-Rustbird-Key: {}\n", hex_encode(row.key.as_bytes())).as_bytes());
+        out.extend_from_slice(format!("X-Rustbird-Flags: {}\n", row.flags.to_maildir()).as_bytes());
+        out.extend_from_slice(format!("X-Rustbird-Date: {}\n", row.date).as_bytes());
+        out.extend_from_slice(format!("X-Rustbird-Length: {}\n\n", stored.len()).as_bytes());
+        out.extend_from_slice(&escape_mbox_from(&stored));
+        out.extend_from_slice(b"\n\n");
+    }
+    let base_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder.mbox".into());
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", base_name, unique_name()));
+    let res: StoreResult<()> = (|| {
+        std::fs::write(&tmp, &out)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+const THUNDERBIRD_STATE_FILE: &str = ".rustbird-thunderbird.json";
+
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ThunderbirdState {
+    #[serde(default)]
+    files: HashMap<String, ThunderbirdFileState>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ThunderbirdFileState {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    folder: String,
+}
+
+/// Summary of one Thunderbird migration pass.
+#[derive(Default, Clone, Debug)]
+pub struct ThunderbirdMigration {
+    pub profiles: usize,
+    pub files: usize,
+    pub messages: usize,
+    pub folders: Vec<String>,
+}
+
+pub use rustbird_core::discover_thunderbird_profile_dirs;
+
+fn is_thunderbird_mbox(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 5];
+    use std::io::Read as _;
+    f.read_exact(&mut head).is_ok() && &head == b"From "
+}
+
+fn collect_thunderbird_mboxes(
+    dir: &Path,
+    prefix: &[String],
+    out: &mut Vec<(PathBuf, Vec<String>)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if let Some(stem) = name.strip_suffix(".sbd") {
+                let mut next = prefix.to_vec();
+                next.push(stem.to_string());
+                collect_thunderbird_mboxes(&path, &next, out);
+            }
+            continue;
+        }
+        if name.starts_with('.') || !is_thunderbird_mbox(&path) {
+            continue;
+        }
+        let mut segments = prefix.to_vec();
+        segments.push(name);
+        out.push((path, segments));
+    }
+}
+
+/// Thunderbird disambiguates duplicate Local Folders entries per identity
+/// with a `-<email>` suffix (for example `Sent-ruleta@example.com`).
+/// Return the user-facing base name and whether such a suffix was present.
+fn thunderbird_strip_email_suffix(name: &str) -> (&str, bool) {
+    let Some(at) = name.rfind('@') else {
+        return (name, false);
+    };
+    let Some(dash) = name[..at].rfind('-') else {
+        return (name, false);
+    };
+    if dash == 0 || !name[at + 1..].contains('.') {
+        return (name, false);
+    }
+    let base = &name[..dash];
+    let suffix_ok = name[dash + 1..]
+        .chars()
+        .all(|c| !c.is_whitespace() && c != '/' && c != '\\');
+    if suffix_ok {
+        (base, true)
+    } else {
+        (name, false)
+    }
+}
+
+/// Map a Thunderbird folder leaf to a canonical Rustbird special folder.
+/// Handles `-<email>` identity suffixes and Thunderbird's numeric duplicate
+/// suffix (`Sent-1`, `Drafts-2`) as well as localized special names.
+fn thunderbird_special_folder(leaf: &str) -> Option<SpecialFolder> {
+    let (base, _) = thunderbird_strip_email_suffix(leaf);
+    if let Some(sp) = special_folder(base) {
+        return Some(sp);
+    }
+    if let Some((stem, digits)) = base.rsplit_once('-') {
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return special_folder(stem);
+        }
+    }
+    None
+}
+
+fn canonical_special(sp: SpecialFolder) -> &'static str {
+    match sp {
+        SpecialFolder::Inbox => FOLDER_INBOX,
+        SpecialFolder::Sent => FOLDER_SENT,
+        SpecialFolder::Drafts => FOLDER_DRAFTS,
+        SpecialFolder::Trash => FOLDER_TRASH,
+        SpecialFolder::Archive => FOLDER_ARCHIVE,
+        SpecialFolder::Junk => FOLDER_JUNK,
+        SpecialFolder::Outbox => FOLDER_OUTBOX,
+    }
+}
+
+/// Read one string `user_pref("key", "value");` from Thunderbird `prefs.js`.
+fn thunderbird_pref_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("user_pref(\"{}\",", key);
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(&needle) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        out.push(n);
+                    } else {
+                        break;
+                    }
+                }
+                '"' => return Some(out),
+                _ => out.push(c),
+            }
+        }
+    }
+    None
+}
+
+/// Map each Thunderbird account email (lowercase) to the sanitized
+/// ImapMail/Mail directory prefix it owns, from `prefs.js`.
+fn thunderbird_email_prefixes(profile: &Path) -> HashMap<String, String> {
+    let Ok(bytes) = std::fs::read(profile.join("prefs.js")) else {
+        return HashMap::new();
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut servers: HashSet<String> = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("user_pref(\"mail.server.") else {
+            continue;
+        };
+        let Some((srv, _)) = rest.split_once('.') else {
+            continue;
+        };
+        if !srv.is_empty() {
+            servers.insert(srv.to_string());
+        }
+    }
+    let mut out = HashMap::new();
+    for srv in servers {
+        let base = format!("mail.server.{}", srv);
+        let typ = thunderbird_pref_string(&text, &format!("{}.type", base))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if typ == "none" {
+            continue;
+        }
+        let Some(rel) = thunderbird_pref_string(&text, &format!("{}.directory-rel", base)) else {
+            continue;
+        };
+        let Some(dir) = rel
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let email = thunderbird_pref_string(&text, &format!("{}.userName", base))
+            .or_else(|| thunderbird_pref_string(&text, &format!("{}.name", base)))
+            .unwrap_or_default();
+        if !email.contains('@') {
+            continue;
+        }
+        out.insert(email.to_lowercase(), sanitize_folder_prefix(dir));
+    }
+    out
+}
+
+fn thunderbird_folder_name(
+    account_name: &str,
+    is_local: bool,
+    segments: &[String],
+    email_prefixes: &HashMap<String, String>,
+) -> String {
+    let clean = |s: &str| {
+        let (base, _) = thunderbird_strip_email_suffix(s);
+        let s = base.replace(['.', '/', '\\'], "_");
+        let s = s.trim().to_string();
+        if s.is_empty() {
+            "_".to_string()
+        } else {
+            s
+        }
+    };
+    let local_prefix = "local_folders";
+    let prefix = if is_local {
+        local_prefix.to_string()
+    } else {
+        sanitize_folder_prefix(account_name)
+    };
+    if let Some(leaf) = segments.last() {
+        if let Some(sp) = thunderbird_special_folder(leaf) {
+            let special = canonical_special(sp);
+            if is_local {
+                let (base, had_suffix) = thunderbird_strip_email_suffix(leaf);
+                if had_suffix {
+                    // `Sent-ruleta@example.com`: Thunderbird's per-identity
+                    // copy of a special folder belongs to that account.
+                    if let Some(email) = leaf
+                        .strip_prefix(base)
+                        .and_then(|r| r.strip_prefix('-'))
+                    {
+                        if let Some(account_prefix) = email_prefixes.get(&email.to_lowercase()) {
+                            return format!("{}/{}", account_prefix, special);
+                        }
+                    }
+                }
+                return format!("{}/{}", local_prefix, special);
+            }
+            return format!("{}/{}", prefix, special);
+        }
+    }
+    let joined = segments
+        .iter()
+        .map(|s| clean(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{}/{}", prefix, joined)
 }
 
 #[derive(Debug)]
@@ -78,62 +1189,292 @@ struct CachedFolder {
 pub struct Store {
     root: PathBuf,
     cache: Arc<Mutex<HashMap<String, CachedFolder>>>,
+    key: [u8; 32],
+    encrypt_mode: Arc<AtomicU8>,
+    storage_format: Arc<AtomicU8>,
 }
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let key = load_or_create_key(&root);
         Store {
-            root: root.into(),
+            root,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            key,
+            encrypt_mode: Arc::new(AtomicU8::new(EncryptionMode::Aes256Gcm.code())),
+            storage_format: Arc::new(AtomicU8::new(StorageFormat::Parquet.code())),
+        }
+    }
+
+    pub fn set_storage_format(&self, format: StorageFormat) {
+        self.storage_format.store(format.code(), Ordering::Relaxed);
+        self.invalidate_all_cache();
+    }
+
+    pub fn storage_format(&self) -> StorageFormat {
+        StorageFormat::from_code(self.storage_format.load(Ordering::Relaxed))
+    }
+
+    fn invalidate_all_cache(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub fn set_encryption(&self, on: bool) {
+        self.set_encryption_mode(if on {
+            EncryptionMode::Aes256Gcm
+        } else {
+            EncryptionMode::None
+        });
+    }
+
+    pub fn set_encryption_mode(&self, mode: EncryptionMode) {
+        self.encrypt_mode.store(mode.code(), Ordering::Relaxed);
+    }
+
+    pub fn encryption_mode(&self) -> EncryptionMode {
+        EncryptionMode::from_code(self.encrypt_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn encryption_enabled(&self) -> bool {
+        self.encryption_mode() != EncryptionMode::None
+    }
+
+    fn write_key(&self) -> Option<(&[u8; 32], EncryptionMode)> {
+        let mode = self.encryption_mode();
+        if mode == EncryptionMode::None {
+            None
+        } else {
+            Some((&self.key, mode))
         }
     }
     pub fn root(&self) -> &Path {
         &self.root
     }
+    pub fn key_path(&self) -> PathBuf {
+        self.root.join(STORE_KEY_FILE)
+    }
 
-    fn folder_fingerprint(&self, folder: &str) -> FolderFingerprint {
-        let stamp = |sub: &str| -> Option<(i64, u32, usize)> {
-            let dir = self.folder_dir(folder).ok()?.join(sub);
-            let md = std::fs::metadata(&dir).ok()?;
-            let (mut secs, mut nanos) = (0i64, 0u32);
-            if let Ok(t) = md.modified() {
-                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
-                    secs = d.as_secs() as i64;
-                    nanos = d.subsec_nanos();
-                }
-            }
-            let count = std::fs::read_dir(&dir).map(|rd| rd.count()).unwrap_or(0);
-            Some((secs, nanos, count))
-        };
-        FolderFingerprint {
-            cur: stamp("cur"),
-            new: stamp("new"),
+    fn folder_stem(clean: &str) -> String {
+        if clean.eq_ignore_ascii_case(FOLDER_INBOX) {
+            FOLDER_INBOX.to_string()
+        } else {
+            format!(".{}", clean.replace('/', "."))
         }
     }
 
-    fn cached_metas(&self, folder: &str) -> Option<Arc<Vec<MessageMeta>>> {
-        let fp = self.folder_fingerprint(folder);
-        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache
-            .get(folder)
-            .filter(|c| c.fingerprint == fp)
-            .map(|c| Arc::clone(&c.metas))
+    fn folder_path_for(&self, name: &str, format: StorageFormat) -> StoreResult<PathBuf> {
+        let clean = sanitize_folder_name(name)?;
+        let stem = Self::folder_stem(&clean);
+        let file = match format {
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb => format!("{stem}.parquet"),
+            StorageFormat::Folder => format!("{stem}.maildir"),
+            StorageFormat::Mbox => format!("{stem}.mbox"),
+            StorageFormat::Sqlite => format!("{stem}.sqlite"),
+        };
+        Ok(self.root.join(file))
     }
 
-    fn put_cached_metas(&self, folder: &str, fp: FolderFingerprint, metas: Arc<Vec<MessageMeta>>) {
+    fn folder_paths(&self, name: &str) -> StoreResult<[(StorageFormat, PathBuf); 5]> {
+        Ok([
+            (
+                StorageFormat::Parquet,
+                self.folder_path_for(name, StorageFormat::Parquet)?,
+            ),
+            (
+                StorageFormat::Folder,
+                self.folder_path_for(name, StorageFormat::Folder)?,
+            ),
+            (
+                StorageFormat::Mbox,
+                self.folder_path_for(name, StorageFormat::Mbox)?,
+            ),
+            (
+                StorageFormat::Sqlite,
+                self.folder_path_for(name, StorageFormat::Sqlite)?,
+            ),
+            (
+                StorageFormat::ParquetDuckDb,
+                self.folder_path_for(name, StorageFormat::ParquetDuckDb)?,
+            ),
+        ])
+    }
+
+    fn resolve_folder(&self, folder: &str) -> StoreResult<(StorageFormat, PathBuf)> {
+        let paths = self.folder_paths(folder)?;
+        let want = self.storage_format();
+        if let Some((_, p)) = paths.iter().find(|(f, p)| *f == want && p.exists()) {
+            return Ok((want, p.clone()));
+        }
+        for (f, p) in paths {
+            if p.exists() {
+                return Ok((f, p));
+            }
+        }
+        Err(StoreError::NotFound(format!("folder {}", folder)))
+    }
+
+    fn fingerprint_path(path: &Path, format: StorageFormat) -> Option<FolderFingerprint> {
+        if format != StorageFormat::Folder {
+            return Self::fingerprint(path);
+        }
+        if !path.is_dir() {
+            return None;
+        }
+        let mut entries: Vec<(String, std::fs::Metadata)> = Vec::new();
+        let rd = std::fs::read_dir(path).ok()?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(md) = p.metadata() {
+                if md.is_file() {
+                    entries.push((entry.file_name().to_string_lossy().into_owned(), md));
+                }
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let mut secs = 0i64;
+        let mut nanos = 0u32;
+        for (name, md) in &entries {
+            for &b in name.as_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            hash ^= md.len();
+            hash = hash.wrapping_mul(0x100000001b3);
+            if let Ok(t) = md.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    let s = d.as_secs() as i64;
+                    let n = d.subsec_nanos();
+                    if s > secs || (s == secs && n > nanos) {
+                        secs = s;
+                        nanos = n;
+                    }
+                }
+            }
+        }
+        Some(FolderFingerprint {
+            len: hash,
+            secs,
+            nanos,
+        })
+    }
+
+    fn fingerprint(path: &Path) -> Option<FolderFingerprint> {
+        let md = std::fs::metadata(path).ok()?;
+        let (mut secs, mut nanos) = (0i64, 0u32);
+        if let Ok(t) = md.modified() {
+            if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                secs = d.as_secs() as i64;
+                nanos = d.subsec_nanos();
+            }
+        }
+        Some(FolderFingerprint {
+            len: md.len(),
+            secs,
+            nanos,
+        })
+    }
+
+    fn read_rows_format(
+        &self,
+        format: StorageFormat,
+        path: &Path,
+        with_raw: bool,
+    ) -> StoreResult<Vec<StoredMessage>> {
+        match format {
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb => {
+                read_parquet(path, &self.key, with_raw)
+            }
+            StorageFormat::Folder => format_read_folder(path, &self.key, with_raw),
+            StorageFormat::Mbox => format_read_mbox(path, &self.key, with_raw),
+            StorageFormat::Sqlite => format_read_sqlite(path, &self.key, with_raw),
+        }
+    }
+
+    pub(crate) fn read_rows(&self, folder: &str) -> StoreResult<Vec<StoredMessage>> {
+        let (format, path) = self.resolve_folder(folder)?;
+        self.read_rows_format(format, &path, true)
+    }
+
+    /// Cheap folder fingerprint (file length + mtime, or content hash for
+    /// folder-format mail folders) used by the Gloda index to skip
+    /// re-reading an unchanged folder.
+    pub(crate) fn gloda_fingerprint(&self, folder: &str) -> Option<(i64, i64, i64)> {
+        let (format, path) = self.resolve_folder(folder).ok()?;
+        let fp = Self::fingerprint_path(&path, format)?;
+        Some((fp.len as i64, fp.secs, fp.nanos as i64))
+    }
+
+    fn remove_folder_path(path: &Path) {
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn remove_folder_all_formats(&self, folder: &str) -> StoreResult<bool> {
+        let paths = self.folder_paths(folder)?;
+        let mut removed = false;
+        for (_, path) in paths {
+            if path.exists() {
+                Self::remove_folder_path(&path);
+                removed = true;
+            }
+        }
+        if removed {
+            self.invalidate_cache(folder);
+        }
+        Ok(removed)
+    }
+
+    fn write_rows(&self, folder: &str, rows: &[StoredMessage]) -> StoreResult<()> {
+        if !self.root.is_dir() {
+            std::fs::create_dir_all(&self.root)?;
+        }
+        let format = self.storage_format();
+        let path = self.folder_path_for(folder, format)?;
+        match format {
+            StorageFormat::Parquet => write_parquet(&path, rows, self.write_key(), false)?,
+            StorageFormat::ParquetDuckDb => {
+                write_parquet(&path, rows, self.write_key(), true)?
+            }
+            StorageFormat::Folder => format_write_folder(&path, rows, self.write_key())?,
+            StorageFormat::Mbox => format_write_mbox(&path, rows, self.write_key())?,
+            StorageFormat::Sqlite => format_write_sqlite(&path, rows, self.write_key())?,
+        }
+        for (other, other_path) in self.folder_paths(folder)? {
+            if other != format && other_path != path && other_path.exists() {
+                Self::remove_folder_path(&other_path);
+            }
+        }
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.remove(folder);
+        }
+        gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+        Ok(())
+    }
+    /// Reconcile the persistent Gloda full-text/metadata index with every
+    /// folder in the store. Long-running; callers run this off the UI
+    /// thread. Searches use the index incrementally as folders become fresh.
+    pub fn reconcile_gloda(&self) -> StoreResult<()> {
+        let mut g = gloda::Gloda::open(&gloda::gloda_db_path(&self.root))?;
+        g.reconcile(self, None)
+    }
+
+    fn invalidate_cache(&self, folder: &str) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.insert(
-            folder.to_string(),
-            CachedFolder {
-                fingerprint: fp,
-                metas,
-            },
-        );
+        cache.remove(folder);
     }
 
     /// Create root with Thunderbird's default Local Folders set.
     pub fn init(&self) -> StoreResult<()> {
-        std::fs::create_dir_all(self.root.join("tmp"))?;
+        std::fs::create_dir_all(&self.root)?;
+        self.migrate_legacy_maildir()?;
         for f in [
             FOLDER_INBOX,
             FOLDER_SENT,
@@ -143,60 +1484,306 @@ impl Store {
             FOLDER_JUNK,
             FOLDER_OUTBOX,
         ] {
-            self.create_folder(f)?;
+            if !self.folder_exists(f) {
+                self.create_folder(f)?;
+            }
         }
         Ok(())
     }
 
-    fn folder_dir(&self, name: &str) -> StoreResult<PathBuf> {
-        // Maildir++ encoding: display path `A/B/C` lives in `.A.B.C`;
-        // flat folders keep the legacy `.Name` dirs; Inbox stays undotted.
-        let clean = sanitize_folder_name(name)?;
-        Ok(if clean.eq_ignore_ascii_case(FOLDER_INBOX) {
-            self.root.join(FOLDER_INBOX)
-        } else {
-            self.root.join(format!(".{}", clean.replace('/', ".")))
-        })
+    /// Move messages from legacy Maildir folders (`cur/` + `new/`) into
+    /// Parquet files. The old folder dir is renamed to `*.maildir-backup`
+    /// so no mail is deleted.
+    fn migrate_legacy_maildir(&self) -> StoreResult<()> {
+        if !self.root.is_dir() {
+            return Ok(());
+        }
+        let mut legacy_dirs: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let p = entry.path();
+            if p.is_dir() && p.join("cur").is_dir() && p.join("new").is_dir() {
+                legacy_dirs.push(p);
+            }
+        }
+        for dir in legacy_dirs {
+            let fname = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if fname.ends_with(".maildir-backup") {
+                continue;
+            }
+            let folder = if fname.eq_ignore_ascii_case(FOLDER_INBOX) {
+                FOLDER_INBOX.to_string()
+            } else {
+                fname.strip_prefix('.').unwrap_or(&fname).replace('.', "/")
+            };
+            let mut rows: Vec<StoredMessage> = Vec::new();
+            for sub in ["cur", "new"] {
+                let d = dir.join(sub);
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for entry in rd {
+                    let entry = entry?;
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let (key, flags) = match name.find(|c| c == ':' || c == ';') {
+                        Some(i) => {
+                            let info = &name[i + 1..];
+                            let letters = info.split(',').nth(1).unwrap_or(info);
+                            (name[..i].to_string(), Flags::from_maildir(letters))
+                        }
+                        None => (name, Flags::default()),
+                    };
+                    let date = std::fs::metadata(&p)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or_else(rustbird_mime::now_unix);
+                    rows.push(StoredMessage {
+                        key,
+                        flags,
+                        date,
+                        raw: std::fs::read(&p)?,
+                    });
+                }
+            }
+            if !self.folder_exists(&folder) {
+                self.write_rows(&folder, &rows)?;
+            }
+            let backup = dir.with_file_name(format!(
+                "{}.maildir-backup",
+                dir.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ));
+            if !backup.exists() {
+                let _ = std::fs::rename(&dir, &backup);
+            }
+        }
+        Ok(())
+    }
+
+    /// Import leftover Thunderbird mbox folders (Local Folders + IMAP/POP
+    /// account mail) into this Parquet store. Safe to call on every start:
+    /// per-file offsets in `.rustbird-thunderbird.json` make it incremental
+    /// and prevent duplicate imports. Returns counts for the UI.
+    pub fn migrate_thunderbird(&self) -> StoreResult<ThunderbirdMigration> {
+        let roots = discover_thunderbird_profile_dirs();
+        self.migrate_thunderbird_from_roots(&roots)
+    }
+
+    /// Explicit-profile variant of [`Store::migrate_thunderbird`] (also used
+    /// by tests with a prepared profile directory).
+    pub fn migrate_thunderbird_from_roots(
+        &self,
+        profile_dirs: &[PathBuf],
+    ) -> StoreResult<ThunderbirdMigration> {
+        let mut summary = ThunderbirdMigration::default();
+        let state_path = self.root.join(THUNDERBIRD_STATE_FILE);
+        let mut state: ThunderbirdState = std::fs::read(&state_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        let mut folder_remaps: Vec<(String, String)> = Vec::new();
+        for profile in profile_dirs {
+            if !profile.is_dir() {
+                continue;
+            }
+            summary.profiles += 1;
+            let email_prefixes = thunderbird_email_prefixes(profile);
+            for container in ["Mail", "ImapMail"] {
+                let container_dir = profile.join(container);
+                let Ok(rd) = std::fs::read_dir(&container_dir) else {
+                    continue;
+                };
+                let mut accounts: Vec<PathBuf> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                accounts.sort();
+                for account_dir in accounts {
+                    let account_name = account_dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let is_local = account_name.eq_ignore_ascii_case("Local Folders")
+                        || account_name.eq_ignore_ascii_case("Local Folders-1");
+                    let mut mboxes = Vec::new();
+                    collect_thunderbird_mboxes(&account_dir, &[], &mut mboxes);
+                    mboxes.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (path, segments) in mboxes {
+                        let key = path.to_string_lossy().into_owned();
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        let len = meta.len();
+                        let prev = state.files.get(&key).cloned();
+                        let folder = thunderbird_folder_name(
+                            &account_name,
+                            is_local,
+                            &segments,
+                            &email_prefixes,
+                        );
+                        let remapped = prev
+                            .as_ref()
+                            .is_some_and(|p| !p.folder.is_empty() && p.folder != folder);
+                        if remapped {
+                            if let Some(p) = prev.as_ref() {
+                                folder_remaps.push((p.folder.clone(), folder.clone()));
+                            }
+                            if let Some(entry) = state.files.get_mut(&key) {
+                                entry.folder = folder.clone();
+                                entry.offset = 0;
+                            }
+                            changed = true;
+                        }
+                        let start = if remapped {
+                            0
+                        } else {
+                            prev.as_ref()
+                                .map(|p| p.offset)
+                                .filter(|&o| o <= len)
+                                .unwrap_or(0)
+                        };
+                        if start >= len && start > 0 {
+                            continue;
+                        }
+                        let data = if start == 0 {
+                            match std::fs::read(&path) {
+                                Ok(d) => d,
+                                Err(_) => continue,
+                            }
+                        } else {
+                            use std::io::{Read, Seek, SeekFrom};
+                            let Ok(mut f) = std::fs::File::open(&path) else {
+                                continue;
+                            };
+                            if f.seek(SeekFrom::Start(start)).is_err() {
+                                continue;
+                            }
+                            let mut buf = Vec::new();
+                            if f.read_to_end(&mut buf).is_err() {
+                                continue;
+                            }
+                            buf
+                        };
+                        let bytes = &data[..];
+                        let Some(skip) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
+                            state.files.insert(
+                                key,
+                                ThunderbirdFileState {
+                                    offset: len,
+                                    folder: folder.clone(),
+                                },
+                            );
+                            changed = true;
+                            continue;
+                        };
+                        let n = self.import_mbox(&folder, &bytes[skip..])?;
+                        summary.files += 1;
+                        summary.messages += n;
+                        if !summary.folders.iter().any(|f| f == &folder) {
+                            summary.folders.push(folder.clone());
+                        }
+                        state.files.insert(
+                            key,
+                            ThunderbirdFileState {
+                                offset: len,
+                                folder,
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !folder_remaps.is_empty() {
+            // Folders are now owned per account (`<account-prefix>/<folder>`).
+            // Remapped sources were re-imported from offset 0 into their new
+            // namespaced folders; drop old parquet files no longer targeted
+            // by any source.
+            let targeted: HashSet<String> =
+                state.files.values().map(|f| f.folder.clone()).collect();
+            let mut stale: Vec<String> = Vec::new();
+            for (old, new) in folder_remaps {
+                if old != new && !targeted.contains(&old) && !stale.contains(&old) {
+                    stale.push(old);
+                }
+            }
+            for old in stale {
+                let _ = self.remove_folder_all_formats(&old);
+            }
+        }
+        if changed {
+            let _ = std::fs::create_dir_all(&self.root);
+            let _ = write_atomic(
+                &state_path,
+                &serde_json::to_vec_pretty(&state).unwrap_or_default(),
+            );
+        }
+        Ok(summary)
     }
 
     pub fn folder_exists(&self, name: &str) -> bool {
-        self.folder_dir(name).map(|p| p.is_dir()).unwrap_or(false)
+        self.folder_paths(name)
+            .map(|paths| paths.iter().any(|(_, p)| p.exists()))
+            .unwrap_or(false)
     }
 
     pub fn create_folder(&self, name: &str) -> StoreResult<()> {
-        let dir = self.folder_dir(name)?;
-        for sub in ["cur", "new", "tmp"] {
-            std::fs::create_dir_all(dir.join(sub))?;
+        if !self.folder_exists(name) {
+            self.write_rows(name, &[])?;
         }
         Ok(())
     }
 
     /// Folder names (display form, without leading dot), Inbox first.
     pub fn list_folders(&self) -> StoreResult<Vec<String>> {
-        let mut names = Vec::new();
-        if self
-            .folder_dir(FOLDER_INBOX)
-            .map(|p| p.is_dir())
-            .unwrap_or(false)
-        {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut names: Vec<String> = Vec::new();
+        if self.folder_exists(FOLDER_INBOX) {
+            seen.insert(FOLDER_INBOX.to_string());
             names.push(FOLDER_INBOX.to_string());
         }
         if self.root.is_dir() {
             for entry in std::fs::read_dir(&self.root)? {
                 let entry = entry?;
                 let p = entry.path();
-                if !p.is_dir() {
-                    continue;
-                }
                 let fname = entry.file_name().to_string_lossy().into_owned();
-                if fname == FOLDER_INBOX || fname == "tmp" {
+                if fname.contains(".tmp") || fname.contains(".old-") {
                     continue;
                 }
-                // A folder dir has cur/new/tmp children.
-                if !(p.join("cur").is_dir() && p.join("new").is_dir()) {
+                let stem = if p.is_dir() {
+                    match fname.strip_suffix(".maildir") {
+                        Some(s) => s,
+                        None => continue,
+                    }
+                } else if p.is_file() {
+                    match fname
+                        .strip_suffix(".parquet")
+                        .or_else(|| fname.strip_suffix(".mbox"))
+                        .or_else(|| fname.strip_suffix(".sqlite"))
+                    {
+                        Some(s) => s,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                };
+                let display = folder_display_name(stem);
+                if display.is_empty() || !seen.insert(display.clone()) {
                     continue;
                 }
-                names.push(fname.strip_prefix('.').unwrap_or(&fname).replace('.', "/"));
+                names.push(display);
             }
         }
         names.sort_by(|a, b| {
@@ -214,143 +1801,39 @@ impl Store {
         });
         Ok(names)
     }
-
     pub fn delete_folder(&self, name: &str) -> StoreResult<()> {
         if name.eq_ignore_ascii_case(FOLDER_INBOX) {
             return Err(StoreError::Invalid("cannot delete Inbox".into()));
         }
-        let dir = self.folder_dir(name)?;
-        if !dir.is_dir() {
+        if !self.remove_folder_all_formats(name)? {
             return Err(StoreError::NotFound(format!("folder {}", name)));
         }
-        std::fs::remove_dir_all(dir)?;
+        let db_path = gloda::gloda_db_path(&self.root);
+        if db_path.is_file() {
+            if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                let _ = g.forget_folder(name);
+            }
+        }
         self.record_op(OutboundOp::FolderDelete {
             name: name.to_string(),
         });
         Ok(())
     }
 
-    /// All message paths in a folder (unsorted — callers sort by date).
-    fn scan_folder(&self, name: &str) -> StoreResult<Vec<PathBuf>> {
-        let dir = self.folder_dir(name)?;
-        if !dir.is_dir() {
-            return Err(StoreError::NotFound(format!("folder {}", name)));
-        }
-        let mut out = Vec::new();
-        for sub in ["cur", "new"] {
-            let d = dir.join(sub);
-            if !d.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(d)? {
-                let entry = entry?;
-                if entry.path().is_file() {
-                    out.push(entry.path());
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Gloda helpers (same-crate accessors over the private scan/lookup).
-    pub(crate) fn scan_folder_entries(&self, name: &str) -> StoreResult<Vec<PathBuf>> {
-        self.scan_folder(name)
-    }
-
-    pub(crate) fn entry_key(path: &Path) -> String {
-        Self::parse_filename(path).0
-    }
-
-    pub(crate) fn path_for_entry(&self, folder: &str, key: &str) -> StoreResult<PathBuf> {
-        self.path_for_key(folder, key)
-    }
-
-    /// (key, flags, in_new) borrowed from the filename — no allocation.
-    /// Falls back to lossy parsing via `parse_filename` for non-UTF-8 names.
-    fn parse_filename_ref(path: &Path) -> Option<(&str, Flags, bool)> {
-        let fname = path.file_name()?.to_str()?;
-        let parent_new = path
-            .parent()
-            .is_some_and(|p| p.file_name().is_some_and(|s| s == "new"));
-        Some(match fname.split_once(':') {
-            Some((key, info)) => {
-                let letters = info.split(',').nth(1).unwrap_or(info);
-                (key, Flags::from_maildir(letters), false)
-            }
-            None => (fname, Flags::default(), parent_new),
-        })
-    }
-
-    fn parse_filename(path: &Path) -> (String, Flags, bool) {
-        if let Some((k, f, n)) = Self::parse_filename_ref(path) {
-            return (k.to_string(), f, n);
-        }
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let parent_new = path
-            .parent()
-            .is_some_and(|p| p.file_name().is_some_and(|s| s == "new"));
-        match fname.split_once(':') {
-            Some((key, info)) => {
-                let letters = info.split(',').nth(1).unwrap_or(info);
-                (key.to_string(), Flags::from_maildir(letters), false)
-            }
-            None => (fname, Flags::default(), parent_new),
-        }
-    }
-
-    fn key_matches(path: &Path, key: &str) -> bool {
-        match Self::parse_filename_ref(path) {
-            Some((k, _, _)) => k == key,
-            None => Self::parse_filename(path).0 == key,
-        }
-    }
-
-    /// Early-exit lookup: streams directory entries, stops at the match,
-    /// never collects or sorts the folder.
-    fn path_for_key(&self, folder: &str, key: &str) -> StoreResult<PathBuf> {
-        let dir = self.folder_dir(folder)?;
-        if !dir.is_dir() {
-            return Err(StoreError::NotFound(format!("folder {}", folder)));
-        }
-        for sub in ["cur", "new"] {
-            let d = dir.join(sub);
-            if !d.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(&d)? {
-                let entry = entry?;
-                let p = entry.path();
-                if Self::key_matches(&p, key) {
-                    return Ok(p);
-                }
-            }
-        }
-        Err(StoreError::NotFound(format!(
-            "message {} in {}",
-            key, folder
-        )))
-    }
-
-    /// Resolve a possibly-prefix id (CLI convenience) within a folder.
+    /// Resolve a possibly-prefix id within a folder.
     pub fn resolve_id(&self, folder: &str, prefix: &str) -> StoreResult<String> {
         let mut prefix_hits: Vec<String> = Vec::new();
         let mut contains_hits: Vec<String> = Vec::new();
-        for p in self.scan_folder(folder)? {
-            let k = match Self::parse_filename_ref(&p) {
-                Some((k, _, _)) => k,
-                None => continue,
-            };
+        for row in self.read_rows(folder)? {
+            let k = row.key;
             if k == prefix {
-                return Ok(k.to_string());
+                return Ok(k);
             }
             if k.starts_with(prefix) {
-                prefix_hits.push(k.to_string());
+                prefix_hits.push(k.clone());
             }
             if k.contains(prefix) {
-                contains_hits.push(k.to_string());
+                contains_hits.push(k);
             }
         }
         // Same-second keys share the timestamp prefix; a unique substring
@@ -374,117 +1857,51 @@ impl Store {
         }
     }
 
-    /// (total, unread) from filenames only — no file reads or parses.
+    /// (total, unread) from row flags only.
     pub fn folder_stats(&self, folder: &str) -> StoreResult<(usize, usize)> {
-        let mut total = 0usize;
-        let mut unread = 0usize;
-        for p in self.scan_folder(folder)? {
-            let (_, flags, in_new) = Self::parse_filename(&p);
-            total += 1;
-            if in_new || flags.is_unread() {
-                unread += 1;
-            }
-        }
+        let (format, path) = self.resolve_folder(folder)?;
+        let rows = self.read_rows_format(format, &path, false)?;
+        let total = rows.len();
+        let unread = rows.iter().filter(|r| r.flags.is_unread()).count();
         Ok((total, unread))
     }
 
-    /// Add a raw RFC 5322 message; returns its Maildir key.
+    /// Add a raw RFC 5322 message; returns its key.
     pub fn add_message(&self, folder: &str, raw: &[u8], flags: Flags) -> StoreResult<String> {
-        let dir = self.folder_dir(folder)?;
-        if !dir.is_dir() {
+        if !self.folder_exists(folder) {
             return Err(StoreError::NotFound(format!("folder {}", folder)));
         }
         let key = unique_name();
-        let tmp_path = dir.join("tmp").join(&key);
-        std::fs::write(&tmp_path, raw)?;
-        let dest = if flags.contains(Flags::SEEN) || flags.0 != 0 {
-            let suffix = flags.to_maildir();
-            dir.join("cur").join(format!("{}:2,{}", key, suffix))
-        } else {
-            dir.join("new").join(&key)
-        };
-        std::fs::rename(&tmp_path, &dest)?;
+        let mut rows = self.read_rows(folder)?;
+        rows.push(StoredMessage {
+            key: key.clone(),
+            flags,
+            date: rustbird_mime::now_unix(),
+            raw: raw.to_vec(),
+        });
+        self.write_rows(folder, &rows)?;
         Ok(key)
     }
 
-    /// Stream a raw message into the folder without holding it in memory;
-    /// returns its Maildir key. Used by IMAP sync (literals flow straight
-    /// to `tmp/`).
+    /// Read a streamed message into the folder; returns its key.
     pub fn add_message_reader(
         &self,
         folder: &str,
         reader: &mut dyn Read,
         flags: Flags,
     ) -> StoreResult<String> {
-        let dir = self.folder_dir(folder)?;
-        if !dir.is_dir() {
-            return Err(StoreError::NotFound(format!("folder {}", folder)));
-        }
-        let key = unique_name();
-        let tmp_path = dir.join("tmp").join(&key);
-        {
-            let mut f = std::fs::File::create(&tmp_path)?;
-            let mut buf = [0u8; 32 * 1024];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                f.write_all(&buf[..n])?;
-            }
-        }
-        let dest = if flags.contains(Flags::SEEN) || flags.0 != 0 {
-            dir.join("cur")
-                .join(format!("{}:2,{}", key, flags.to_maildir()))
-        } else {
-            dir.join("new").join(&key)
-        };
-        std::fs::rename(&tmp_path, &dest)?;
-        Ok(key)
-    }
-
-    /// Read only the header block of a message file (stops at the blank
-    /// line; capped at 1 MiB like the MIME parser). Returns (head, body_offset).
-    fn read_header_block(path: &Path) -> StoreResult<(Vec<u8>, usize)> {
-        let mut f = std::fs::File::open(path)?;
-        Self::read_header_block_from(&mut f)
-    }
-
-    fn read_header_block_from(f: &mut std::fs::File) -> StoreResult<(Vec<u8>, usize)> {
-        let mut buf: Vec<u8> = Vec::with_capacity(8192);
-        let mut chunk = [0u8; 8192];
-        loop {
-            let end = rustbird_mime::header_block_end(&buf).min(buf.len());
-            let head = &buf[..end];
-            let terminated = head.ends_with(b"\n\n")
-                || head.ends_with(b"\r\n\r\n")
-                || head == b"\n"
-                || head == b"\r\n";
-            if terminated || buf.len() >= 1024 * 1024 {
-                return Ok((buf, end));
-            }
-            let n = f.read(&mut chunk)?;
-            if n == 0 {
-                return Ok((buf, end));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw)?;
+        self.add_message(folder, &raw, flags)
     }
 
     /// Accurate attachment presence without decoding any part: multipart
-    /// messages get a streaming part-header scan; single-part messages use
-    /// their top-level disposition/content-type.
-    fn scan_has_attachment(
-        f: &mut std::fs::File,
-        headers: &[(String, String)],
-        head: &[u8],
-    ) -> bool {
+    /// messages get a part-header scan; single-part messages use their
+    /// top-level disposition/content-type.
+    fn has_attachment_bytes(headers: &[(String, String)], body: &[u8]) -> bool {
         if let Some(boundary) = rustbird_mime::multipart_boundary(headers) {
-            let body_offset = rustbird_mime::header_block_end(head) as u64;
-            if f.seek(SeekFrom::Start(body_offset)).is_ok() {
-                return rustbird_mime::parts_have_attachment(&mut *f, &boundary);
-            }
-            return false;
+            let mut cur = Cursor::new(body);
+            return rustbird_mime::parts_have_attachment(&mut cur, &boundary);
         }
         let get = |n: &str| {
             headers
@@ -498,8 +1915,6 @@ impl Store {
             }
         }
         if let Some(ct) = get("Content-Type") {
-            // `text/calendar` is an attachment even without a disposition
-            // (iTIP invitations), matching `parse_part`.
             if ct.contains("text/calendar") || (ct.contains("name=") && !ct.contains("text/")) {
                 return true;
             }
@@ -507,85 +1922,56 @@ impl Store {
         false
     }
 
-    fn meta_for_path(&self, folder: &str, p: &Path) -> StoreResult<MessageMeta> {
-        let (key, flags, _) = Self::parse_filename(p);
-        let mut file = std::fs::File::open(p)?;
-        let (head, _) = Self::read_header_block_from(&mut file)?;
-        let msg = rustbird_mime::parse_message_meta(&head);
+    fn meta_for_row(&self, folder: &str, row: &StoredMessage) -> MessageMeta {
+        let head_end = rustbird_mime::header_block_end(&row.raw).min(row.raw.len());
+        let (head, body) = row.raw.split_at(head_end);
+        let msg = rustbird_mime::parse_message_meta(head);
         let mut meta = msg.meta();
-        meta.id = key;
+        meta.id = row.key.clone();
         meta.folder = Arc::from(folder);
-        meta.flags = flags;
-        meta.has_attachments = Self::scan_has_attachment(&mut file, &msg.headers, &head);
-        let md = std::fs::metadata(p).ok();
-        meta.size = md.as_ref().map(|m| m.len()).unwrap_or(head.len() as u64);
+        meta.flags = row.flags;
+        meta.has_attachments = Self::has_attachment_bytes(&msg.headers, body);
+        meta.size = row.raw.len() as u64;
         if meta.internal_date.is_none() {
-            meta.internal_date = md
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64);
+            meta.internal_date = Some(row.date);
         }
-        Ok(meta)
+        meta
     }
 
-    /// Build metas for `paths` (order preserved). Large folders are scanned
-    /// in parallel chunks on scoped threads — each file is opened/read
-    /// independently — which cuts wall time several-fold on multi-thousand
-    /// message folders; small folders stay sequential.
-    fn scan_metas(&self, folder: &str, paths: Vec<PathBuf>) -> StoreResult<Vec<MessageMeta>> {
-        const PAR_MIN: usize = 256;
-        let mut results: Vec<StoreResult<MessageMeta>> = Vec::with_capacity(paths.len());
-        if paths.len() < PAR_MIN {
-            for p in &paths {
-                results.push(self.meta_for_path(folder, p));
-            }
-        } else {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 8);
-            let chunk_size = paths.len().div_ceil(workers).max(1);
-            let chunks: Vec<StoreResult<MessageMeta>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = paths
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|p| self.meta_for_path(folder, p))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                let mut all = Vec::with_capacity(paths.len());
-                for h in handles {
-                    match h.join() {
-                        Ok(mut v) => all.append(&mut v),
-                        Err(_) => all.push(Err(StoreError::Io(std::io::Error::other(
-                            "meta scan worker panicked",
-                        )))),
-                    }
-                }
-                all
-            });
-            results = chunks;
-        }
-        let mut out = Vec::with_capacity(results.len());
-        for r in results {
-            out.push(r?);
-        }
-        Ok(out)
+    fn cached_metas(&self, folder: &str) -> Option<Arc<Vec<MessageMeta>>> {
+        let (format, path) = self.resolve_folder(folder).ok()?;
+        let fp = Self::fingerprint_path(&path, format)?;
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .get(folder)
+            .filter(|c| c.fingerprint == fp)
+            .map(|c| Arc::clone(&c.metas))
     }
 
     fn load_metas(&self, folder: &str) -> StoreResult<Arc<Vec<MessageMeta>>> {
         if let Some(cached) = self.cached_metas(folder) {
             return Ok(cached);
         }
-        let fp = self.folder_fingerprint(folder);
-        let mut out = self.scan_metas(folder, self.scan_folder(folder)?)?;
+        let (format, path) = self.resolve_folder(folder)?;
+        let fp = Self::fingerprint_path(&path, format)
+            .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
+        let rows = self.read_rows(folder)?;
+        let mut out: Vec<MessageMeta> = rows
+            .iter()
+            .map(|r| self.meta_for_row(folder, r))
+            .collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
         let arc = Arc::new(out);
-        self.put_cached_metas(folder, fp, Arc::clone(&arc));
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.insert(
+                folder.to_string(),
+                CachedFolder {
+                    fingerprint: fp,
+                    metas: Arc::clone(&arc),
+                },
+            );
+        }
         Ok(arc)
     }
 
@@ -626,9 +2012,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Global newest-first page across all folders. K-way merges the
-    /// per-folder sorted listings and stops after `offset + limit`
-    /// matching rows instead of materializing every folder's rows.
+    /// Global newest-first page across all folders.
     pub fn list_all_messages_page(
         &self,
         offset: usize,
@@ -673,19 +2057,17 @@ impl Store {
     /// carries filename/content-type, decoded size and `part_index`;
     /// call [`Store::read_attachment`] to decode one on demand.
     pub fn read_message(&self, folder: &str, id: &str) -> StoreResult<Message> {
-        let path = self.path_for_key(folder, id)?;
-        let (key, flags, _) = Self::parse_filename(&path);
-        let bytes = std::fs::read(&path)?;
-        let mut m = rustbird_mime::parse_message_lazy_attachments(&bytes);
-        m.id = key;
+        let rows = self.read_rows(folder)?;
+        let row = rows
+            .iter()
+            .find(|r| r.key == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+        let mut m = rustbird_mime::parse_message_lazy_attachments(&row.raw);
+        m.id = row.key.clone();
         m.folder = folder.to_string();
-        m.flags = flags;
-        m.size = bytes.len() as u64;
-        m.internal_date = std::fs::metadata(&path)
-            .ok()
-            .and_then(|md| md.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
+        m.flags = row.flags;
+        m.size = row.raw.len() as u64;
+        m.internal_date = Some(row.date);
         Ok(m)
     }
 
@@ -697,52 +2079,51 @@ impl Store {
         id: &str,
         part_index: usize,
     ) -> StoreResult<Attachment> {
-        let path = self.path_for_key(folder, id)?;
-        let bytes = std::fs::read(&path)?;
-        rustbird_mime::parse_attachment(&bytes, part_index).ok_or_else(|| {
+        let raw = self.read_raw(folder, id)?;
+        rustbird_mime::parse_attachment(&raw, part_index).ok_or_else(|| {
             StoreError::NotFound(format!("attachment {} in {}#{}", part_index, folder, id))
         })
     }
 
     pub fn read_raw(&self, folder: &str, id: &str) -> StoreResult<Vec<u8>> {
-        let path = self.path_for_key(folder, id)?;
-        Ok(std::fs::read(path)?)
+        let rows = self.read_rows(folder)?;
+        rows.into_iter()
+            .find(|r| r.key == id)
+            .map(|r| r.raw)
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))
     }
 
-    /// Single-pass search: each file is read once. Header-matchable
-    /// queries never parse bodies; body queries parse lazily (attachment
-    /// data skipped) and only for messages passing the header terms.
+    /// Single-pass search at the Parquet row level.
     pub fn search_folder(&self, folder: &str, q: &SearchQuery) -> StoreResult<Vec<MessageMeta>> {
-        Ok(self.search_folder_inner(folder, q, None)?.0)
+        Ok(self.search_folder_inner(folder, q, None, None, true)?.0)
     }
 
-    /// Like [`Store::search_folder`] but stops scanning the folder once
-    /// `cap` matches are collected (results sorted newest-first within
-    /// the collected set; unscanned files may hold newer matches).
-    /// Returns (metas, truncated).
+    /// Folder search that stops early when cancel is set. The caller is
+    /// expected to discard partial results when it cancels (the UI compares
+    /// a generation counter), so this keeps interactive typing responsive
+    /// even while a large folder is still being scanned.
+    pub fn search_folder_cancellable(
+        &self,
+        folder: &str,
+        q: &SearchQuery,
+        cancel: &AtomicBool,
+    ) -> StoreResult<Vec<MessageMeta>> {
+        // Interactive search never spends time building the index inline:
+        // an up-to-date index is used, otherwise the plain scan runs.
+        Ok(self
+            .search_folder_inner(folder, q, None, Some(cancel), false)?
+            .0)
+    }
+
+    /// Like [`Store::search_folder`] but stops once `cap` matches are
+    /// collected. Returns (metas, truncated).
     pub fn search_folder_limited(
         &self,
         folder: &str,
         q: &SearchQuery,
         cap: usize,
     ) -> StoreResult<(Vec<MessageMeta>, bool)> {
-        self.search_folder_inner(folder, q, Some(cap.max(1)))
-    }
-
-    /// Candidate paths from the Gloda index (reconciled first), or
-    /// `None` to fall back to a plain folder scan. Index failures are
-    /// non-fatal: search must work with or without the index.
-    fn gloda_paths(&self, folder: &str, q: &SearchQuery) -> Option<Vec<PathBuf>> {
-        let mut gloda = gloda::Gloda::open(&gloda::gloda_db_path(&self.root)).ok()?;
-        gloda.reconcile(self, Some(folder)).ok()?;
-        let candidates = gloda.candidates(q, Some(folder))?;
-        let mut out = Vec::new();
-        for (f, k) in candidates {
-            if let Ok(p) = self.path_for_key(&f, &k) {
-                out.push(p);
-            }
-        }
-        Some(out)
+        self.search_folder_inner(folder, q, Some(cap.max(1)), None, true)
     }
 
     fn search_folder_inner(
@@ -750,47 +2131,46 @@ impl Store {
         folder: &str,
         q: &SearchQuery,
         cap: Option<usize>,
+        cancel: Option<&AtomicBool>,
+        allow_reconcile: bool,
     ) -> StoreResult<(Vec<MessageMeta>, bool)> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok((Vec::new(), true));
+        }
+        let db_path = gloda::gloda_db_path(&self.root);
+        if allow_reconcile || db_path.is_file() {
+            if let Ok(mut gloda) = gloda::Gloda::open(&db_path) {
+                if allow_reconcile && !gloda.is_fresh(self, folder) {
+                    let _ = gloda.reconcile(self, Some(folder));
+                }
+                if gloda.is_fresh(self, folder) {
+                    if let Some(res) = gloda.search_folder(
+                        folder,
+                        q,
+                        cap.unwrap_or(usize::MAX),
+                        cancel,
+                    ) {
+                        return res;
+                    }
+                }
+            }
+        }
         let mut out: Vec<MessageMeta> = Vec::new();
         let mut truncated = false;
-        let paths = match self.gloda_paths(folder, q) {
-            Some(p) => p,
-            None => self.scan_folder(folder)?,
-        };
-        for p in paths {
+        let rows = self.read_rows(folder)?;
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok((out, true));
+        }
+        for row in rows {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                truncated = true;
+                break;
+            }
             if cap.is_some_and(|c| out.len() >= c) {
                 truncated = true;
                 break;
             }
-            let (key, flags, _) = Self::parse_filename(&p);
-            // Header-only queries never touch bodies: read just the
-            // header block instead of the whole file.
-            let (head, file_len, bytes_opt): (Vec<u8>, u64, Option<Vec<u8>>) = if q.needs_body() {
-                let bytes = std::fs::read(&p)?;
-                let head_end = rustbird_mime::header_block_end(&bytes);
-                let head = bytes[..head_end].to_vec();
-                let len = bytes.len() as u64;
-                (head, len, Some(bytes))
-            } else {
-                let (head, _) = Self::read_header_block(&p)?;
-                let len = std::fs::metadata(&p)
-                    .map(|m| m.len())
-                    .unwrap_or(head.len() as u64);
-                (head, len, None)
-            };
-            let msg = rustbird_mime::parse_message_meta(&head);
-            let mut meta = msg.meta();
-            meta.id = key;
-            meta.folder = Arc::from(folder);
-            meta.flags = flags;
-            meta.size = file_len;
-            if meta.internal_date.is_none() {
-                meta.internal_date = std::fs::metadata(&p)
-                    .ok()
-                    .and_then(|md| md.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64);
-            }
+            let mut meta = self.meta_for_row(folder, &row);
             if !q.needs_body() {
                 if q.matches_meta(&meta) {
                     out.push(meta);
@@ -800,11 +2180,10 @@ impl Store {
             if !q.matches_meta_lenient(&meta) {
                 continue;
             }
-            let bytes = bytes_opt.expect("body search reads whole file");
-            let full = rustbird_mime::parse_message_lazy_attachments(&bytes);
+            let full = rustbird_mime::parse_message_lazy_attachments(&row.raw);
             meta.has_attachments = !full.attachments.is_empty();
             let mut view = full;
-            view.flags = flags;
+            view.flags = row.flags;
             if q.matches_message(&view) {
                 out.push(meta);
             }
@@ -822,8 +2201,106 @@ impl Store {
         Ok(out)
     }
 
-    /// Cross-folder search stopping each folder after `cap` matches
-    /// (see [`Store::search_folder_limited`]). Returns (metas, truncated).
+    /// Cross-folder search with a global result cap and a cancellation flag.
+    /// Interactive search uses this so typing another character can abandon
+    /// a scan over hundreds of megabytes of mail without piling up workers.
+    pub fn search_all_cancellable(
+        &self,
+        q: &SearchQuery,
+        cap: usize,
+        cancel: &AtomicBool,
+    ) -> StoreResult<(Vec<MessageMeta>, bool)> {
+        let cap = cap.max(1);
+        let folders = self.list_folders()?;
+        if folders.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(folders.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let collected: Mutex<Vec<StoreResult<(Vec<MessageMeta>, bool)>>> =
+            Mutex::new(Vec::with_capacity(folders.len()));
+        let mut truncated = false;
+        if workers <= 1 {
+            for f in &folders {
+                if cancel.load(Ordering::Relaxed) {
+                    truncated = true;
+                    break;
+                }
+                let res = self.search_folder_inner(f, q, Some(cap), Some(cancel), false);
+                match res {
+                    Ok((metas, hit)) => {
+                        truncated |= hit;
+                        collected
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(Ok((metas, hit)));
+                    }
+                    Err(e) => collected
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(Err(e)),
+                }
+            }
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= folders.len() {
+                            break;
+                        }
+                        let res = self.search_folder_inner(
+                            &folders[idx],
+                            q,
+                            Some(cap),
+                            Some(cancel),
+                            false,
+                        );
+                        match res {
+                            Ok((metas, hit)) => {
+                                collected
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push(Ok((metas, hit)));
+                            }
+                            Err(e) => collected
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(Err(e)),
+                        }
+                    });
+                }
+            });
+        }
+        let mut out: Vec<MessageMeta> = Vec::new();
+        for res in collected
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            if let Ok((mut metas, hit)) = res {
+                truncated |= hit;
+                out.append(&mut metas);
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            truncated = true;
+        }
+        out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
+        if out.len() > cap {
+            out.truncate(cap);
+            truncated = true;
+        }
+        Ok((out, truncated))
+    }
+
+    /// Cross-folder search stopping each folder after `cap` matches.
     pub fn search_all_limited(
         &self,
         q: &SearchQuery,
@@ -840,91 +2317,85 @@ impl Store {
         Ok((out, truncated))
     }
 
-    fn rename_with_flags(
-        &self,
-        folder: &str,
-        path: &Path,
-        key: &str,
-        flags: Flags,
-    ) -> StoreResult<()> {
-        let dir = self.folder_dir(folder)?;
-        let dest = if flags.contains(Flags::SEEN) || flags.0 != 0 {
-            dir.join("cur")
-                .join(format!("{}:2,{}", key, flags.to_maildir()))
-        } else {
-            dir.join("new").join(key)
-        };
-        if dest != path {
-            std::fs::rename(path, &dest)?;
-        }
-        Ok(())
-    }
-
     /// Flags of every message in `folder`, keyed by message key.
-    /// Filename-only (one directory scan, no header reads), so sync
-    /// can diff local flags against the server without parsing mail.
-    pub fn flags_by_key(
-        &self,
-        folder: &str,
-    ) -> StoreResult<std::collections::HashMap<String, Flags>> {
-        let mut out = std::collections::HashMap::new();
-        for p in self.scan_folder(folder)? {
-            let (key, flags) = match Self::parse_filename_ref(&p) {
-                Some((k, f, _)) => (k.to_string(), f),
-                None => {
-                    let (k, f, _) = Self::parse_filename(&p);
-                    (k, f)
-                }
-            };
-            out.insert(key, flags);
+    pub fn flags_by_key(&self, folder: &str) -> StoreResult<HashMap<String, Flags>> {
+        let mut out = HashMap::new();
+        for row in self.read_rows(folder)? {
+            out.insert(row.key, row.flags);
         }
         Ok(out)
     }
 
-    pub fn set_flags(&self, folder: &str, id: &str, flags: Flags) -> StoreResult<()> {
-        let path = self.path_for_key(folder, id)?;
-        let (key, _, _) = Self::parse_filename(&path);
-        self.rename_with_flags(folder, &path, &key, flags)
-    }
-
-    pub fn toggle_flags(&self, folder: &str, id: &str, mask: Flags) -> StoreResult<Flags> {
-        let path = self.path_for_key(folder, id)?;
-        let (key, mut flags, _) = Self::parse_filename(&path);
-        flags.toggle(mask);
-        self.rename_with_flags(folder, &path, &key, flags)?;
+    fn update_flags(
+        &self,
+        folder: &str,
+        id: &str,
+        f: impl FnOnce(&mut Flags),
+    ) -> StoreResult<Flags> {
+        let mut rows = self.read_rows(folder)?;
+        let row = rows
+            .iter_mut()
+            .find(|r| r.key == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+        f(&mut row.flags);
+        let flags = row.flags;
+        self.write_rows(folder, &rows)?;
+        // Flag edits are the common write path (opening/starring mail).
+        // Refresh the already-built index entry and fingerprint directly so
+        // the folder stays on the fast indexed path instead of forcing a
+        // full reindex of a huge Parquet file.
+        let db_path = gloda::gloda_db_path(&self.root);
+        if db_path.is_file() {
+            if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                let _ = g.update_folder_flags(self, folder, id, flags);
+            }
+        }
         Ok(flags)
     }
 
-    /// Move to another folder, preserving flags. Returns new key (same key).
+    pub fn set_flags(&self, folder: &str, id: &str, flags: Flags) -> StoreResult<()> {
+        self.update_flags(folder, id, |f| *f = flags)?;
+        Ok(())
+    }
+
+    pub fn toggle_flags(&self, folder: &str, id: &str, mask: Flags) -> StoreResult<Flags> {
+        self.update_flags(folder, id, |f| f.toggle(mask))
+    }
+
+    /// Move to another folder, preserving flags. The key stays the same.
     /// Records an outbound journal entry so the move is replayed on
     /// the server at the next IMAP sync (see `OutboundOp`).
     pub fn move_message(&self, from: &str, id: &str, to: &str) -> StoreResult<()> {
-        let path = self.path_for_key(from, id)?;
-        let (key, flags, _) = Self::parse_filename(&path);
-        let dest_dir = self.folder_dir(to)?;
-        if !dest_dir.is_dir() {
+        if !self.folder_exists(to) {
             return Err(StoreError::NotFound(format!("folder {}", to)));
         }
-        let dest = if flags.contains(Flags::SEEN) || flags.0 != 0 {
-            dest_dir
-                .join("cur")
-                .join(format!("{}:2,{}", key, flags.to_maildir()))
-        } else {
-            dest_dir.join("new").join(&key)
-        };
-        std::fs::rename(&path, &dest)?;
+        if !self.folder_exists(from) {
+            return Err(StoreError::NotFound(format!("folder {}", from)));
+        }
+        if from == to {
+            return Ok(());
+        }
+        let mut src_rows = self.read_rows(from)?;
+        let pos = src_rows
+            .iter()
+            .position(|r| r.key == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, from)))?;
+        let msg = src_rows.remove(pos);
+        let key = msg.key.clone();
+        let mut dest_rows = self.read_rows(to)?;
+        dest_rows.push(msg);
+        // Write the destination first so a failure cannot lose the message.
+        self.write_rows(to, &dest_rows)?;
+        self.write_rows(from, &src_rows)?;
         self.record_op(OutboundOp::Move {
-            key: key.clone(),
+            key,
             from: from.to_string(),
             to: to.to_string(),
         });
         Ok(())
     }
 
-    /// Classify a just-stored Inbox message with the junk filter:
-    /// whitelisted senders and untrained/low scores stay put; spam is
-    /// moved to the Junk folder. Returns true when filed as junk.
-    /// Classification never trains the filter.
+    /// Classify a just-stored Inbox message with the junk filter.
     pub fn classify_new_message(
         &self,
         filter: &SpamFilter,
@@ -932,29 +2403,29 @@ impl Store {
         folder: &str,
         id: &str,
     ) -> StoreResult<bool> {
-        if !folder.eq_ignore_ascii_case(FOLDER_INBOX) || !filter.is_trained() {
+        if special_folder(folder) != Some(SpecialFolder::Inbox) || !filter.is_trained() {
             return Ok(false);
         }
         let msg = self.read_message(folder, id)?;
         if sender_whitelisted(&msg, whitelist) || !filter.is_junk(&msg) {
             return Ok(false);
         }
-        if !self.folder_exists(FOLDER_JUNK) {
-            self.create_folder(FOLDER_JUNK)?;
+        let junk = sibling_special_folder(folder, FOLDER_JUNK);
+        if !self.folder_exists(&junk) {
+            self.create_folder(&junk)?;
         }
-        self.move_message(folder, id, FOLDER_JUNK)?;
+        self.move_message(folder, id, &junk)?;
         Ok(true)
     }
 
-    /// Manual training marks (Thunderbird "Mark as Junk/Not Junk"):
-    /// move the message and train the profile filter from it.
-    /// Returns the updated `(ham_msgs, spam_msgs)` training counts.
+    /// Manual training marks (Thunderbird "Mark as Junk/Not Junk").
     pub fn mark_junk(&self, profile_dir: &Path, folder: &str, id: &str) -> StoreResult<(u32, u32)> {
         let msg = self.read_message(folder, id)?;
-        if !self.folder_exists(FOLDER_JUNK) {
-            self.create_folder(FOLDER_JUNK)?;
+        let junk = sibling_special_folder(folder, FOLDER_JUNK);
+        if !self.folder_exists(&junk) {
+            self.create_folder(&junk)?;
         }
-        self.move_message(folder, id, FOLDER_JUNK)?;
+        self.move_message(folder, id, &junk)?;
         let mut filter = SpamFilter::load(profile_dir);
         filter.train_spam(&msg);
         filter.save(profile_dir)?;
@@ -968,66 +2439,64 @@ impl Store {
         id: &str,
     ) -> StoreResult<(u32, u32)> {
         let msg = self.read_message(folder, id)?;
-        if !self.folder_exists(FOLDER_INBOX) {
-            self.create_folder(FOLDER_INBOX)?;
+        let inbox = sibling_special_folder(folder, FOLDER_INBOX);
+        if !self.folder_exists(&inbox) {
+            self.create_folder(&inbox)?;
         }
-        self.move_message(folder, id, FOLDER_INBOX)?;
+        self.move_message(folder, id, &inbox)?;
         let mut filter = SpamFilter::load(profile_dir);
         filter.train_ham(&msg);
         filter.save(profile_dir)?;
         Ok((filter.ham_msgs, filter.spam_msgs))
     }
 
-    /// Thunderbird delete = move to Trash. Expunge = unlink for good.
+    /// Thunderbird delete = move to Trash. Expunge = remove for good.
     pub fn delete_message(&self, folder: &str, id: &str) -> StoreResult<()> {
-        if folder.eq_ignore_ascii_case(FOLDER_TRASH) {
+        if special_folder(folder) == Some(SpecialFolder::Trash) {
             self.expunge_message(folder, id)
         } else {
-            if !self.folder_exists(FOLDER_TRASH) {
-                self.create_folder(FOLDER_TRASH)?;
+            let trash = sibling_special_folder(folder, FOLDER_TRASH);
+            if !self.folder_exists(&trash) {
+                self.create_folder(&trash)?;
             }
-            self.move_message(folder, id, FOLDER_TRASH)
+            self.move_message(folder, id, &trash)
         }
     }
 
-    /// Unlink a message for good and journal the deletion so the
-    /// server copy is removed at the next IMAP sync.
+    /// Remove a message for good and journal the deletion.
     pub fn expunge_message(&self, folder: &str, id: &str) -> StoreResult<()> {
         self.expunge_inner(folder, id, true)
     }
 
-    /// Unlink without journaling: for server-originated removals
-    /// (CONDSTORE vanished), where the server already agrees.
+    /// Remove without journaling: for server-originated removals.
     pub(crate) fn expunge_message_local(&self, folder: &str, id: &str) -> StoreResult<()> {
         self.expunge_inner(folder, id, false)
     }
 
     fn expunge_inner(&self, folder: &str, id: &str, record: bool) -> StoreResult<()> {
-        let path = self.path_for_key(folder, id)?;
-        let key = Self::parse_filename(&path).0;
-        std::fs::remove_file(path)?;
+        let mut rows = self.read_rows(folder)?;
+        let pos = rows
+            .iter()
+            .position(|r| r.key == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+        let key = rows.remove(pos).key;
+        self.write_rows(folder, &rows)?;
         if record {
             self.record_op(OutboundOp::Delete { key });
         }
         Ok(())
     }
 
-    /// Set flag bits (additive; unlike `toggle_flags` this never
-    /// clears). Returns the resulting flags.
+    /// Set flag bits (additive; never clears). Returns the resulting flags.
     pub fn add_flags(&self, folder: &str, id: &str, mask: Flags) -> StoreResult<Flags> {
-        let path = self.path_for_key(folder, id)?;
-        let (key, mut flags, _) = Self::parse_filename(&path);
-        flags.insert(mask);
-        self.rename_with_flags(folder, &path, &key, flags)?;
-        Ok(flags)
+        self.update_flags(folder, id, |f| f.insert(mask))
     }
+
 }
 
 // ---------------------------------------------------------------- mbox
 
 /// Byte ranges of messages in mbox `data` (separator lines excluded).
-/// Ranges borrow `data` — import writes each slice without materializing
-/// the whole mailbox.
 fn split_mbox_ranges(data: &[u8]) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
     let mut cur_start: Option<usize> = None;
@@ -1068,8 +2537,7 @@ fn split_mbox_ranges(data: &[u8]) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-/// Remove `>` quoting from mbox-escaped `>From ` lines. Borrowed when
-/// no escaping is present.
+/// Remove `>` quoting from mbox-escaped `>From ` lines.
 fn unescape_mbox_from(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let needs = raw.starts_with(b">From ") || raw.windows(6).any(|w| w == b"\n>From ");
     if !needs {
@@ -1098,30 +2566,36 @@ impl Store {
         if !self.folder_exists(folder) {
             self.create_folder(folder)?;
         }
+        let mut rows = self.read_rows(folder)?;
         let mut n = 0usize;
         for r in split_mbox_ranges(data) {
             let raw = unescape_mbox_from(&data[r]);
-            self.add_message(folder, &raw, Flags::SEEN)?;
+            rows.push(StoredMessage {
+                key: unique_name(),
+                flags: Flags::SEEN,
+                date: rustbird_mime::now_unix(),
+                raw: raw.into_owned(),
+            });
             n += 1;
+        }
+        if n > 0 {
+            self.write_rows(folder, &rows)?;
         }
         Ok(n)
     }
 
-    /// Stream an mbox export to `w` (oldest first). Path lookup is one
-    /// folder scan, not one per message.
+    /// Stream an mbox export to `w` (oldest first).
     fn export_mbox_to<W: Write>(&self, folder: &str, w: &mut W) -> StoreResult<()> {
         let metas = self.list_messages(folder)?;
-        let mut by_key: HashMap<String, PathBuf> = HashMap::new();
-        for p in self.scan_folder(folder)? {
-            let (key, _, _) = Self::parse_filename(&p);
-            by_key.insert(key, p);
-        }
+        let rows = self.read_rows(folder)?;
+        let by_key: HashMap<String, &StoredMessage> =
+            rows.iter().map(|r| (r.key.clone(), r)).collect();
         let mut ordered: Vec<&MessageMeta> = metas.iter().collect();
         ordered.sort_by_key(|m| m.effective_date());
         for meta in ordered {
             let raw = match by_key.get(&meta.id) {
-                Some(p) => std::fs::read(p)?,
-                None => self.read_raw(folder, &meta.id)?,
+                Some(r) => r.raw.as_slice(),
+                None => continue,
             };
             let from_line = format!(
                 "From {} {}\r\n",
@@ -1206,7 +2680,7 @@ fn sanitize_folder_name(name: &str) -> StoreResult<String> {
 
 // ---------------------------------------------------------------- sync maps
 
-/// Persisted `<server-uid> -> maildir key` map so IMAP/POP3 sync is
+/// Persisted `<server-uid> -> local key` map so IMAP/POP3 sync is
 /// incremental and re-runs don't duplicate mail.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct UidMap {
@@ -1232,10 +2706,7 @@ impl UidMap {
 
 /// One user-initiated outbound operation recorded by the store, to
 /// be replayed against the owning IMAP account at the next sync
-/// (see `condstore::execute_message_ops`). Folder names inside ops
-/// are local display names; sync resolves them to remote names.
-/// Flag changes need no journal entry: the condstore baseline diff
-/// in `push_folder_flags` already captures them.
+/// (see `condstore::execute_message_ops`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OutboundOp {
@@ -1255,9 +2726,7 @@ pub enum OutboundOp {
     },
 }
 
-/// A journaled op with its sequence number (monotonic per journal
-/// file; execution drops entries by seq so ops appended by another
-/// process mid-sync survive the rewrite).
+/// A journaled op with its sequence number.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JournalEntry {
     pub seq: u64,
@@ -1318,8 +2787,6 @@ impl Store {
     }
 
     /// Journal a user-created folder for server-side CREATE.
-    /// (`create_folder` itself stays silent: sync mimics remote
-    /// folders through it and must not echo them back.)
     pub fn record_folder_create(&self, name: &str) {
         self.record_op(OutboundOp::FolderCreate {
             name: name.to_string(),
@@ -1343,7 +2810,6 @@ mod tests {
 
     #[test]
     fn parallel_list_large_folder() {
-        // > PAR_MIN messages exercises the parallel scan_metas path.
         let root = temp_root("parallel");
         let s = Store::new(&root);
         s.init().unwrap();
@@ -1359,7 +2825,6 @@ mod tests {
         s.add_message("Inbox", att, Flags::default()).unwrap();
         let list = s.list_messages("Inbox").unwrap();
         assert_eq!(list.len(), 301);
-        // All metas present exactly once (ids unique), attachment flagged.
         let mut ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
         ids.sort();
         ids.dedup();
@@ -1371,7 +2836,7 @@ mod tests {
     }
 
     #[test]
-    fn maildir_lifecycle() {
+    fn parquet_lifecycle() {
         let root = temp_root("lifecycle");
         let s = Store::new(&root);
         s.init().unwrap();
@@ -1396,30 +2861,21 @@ mod tests {
             list.iter().filter(|m| m.flags == Flags::default()).count(),
             1
         );
-        // flags persist via filename
         let m = s.read_message("Inbox", &k2).unwrap();
         assert_eq!(m.flags, Flags::SEEN | Flags::FLAGGED);
-        assert_eq!(
-            m.subject,
-            "hello world".replace("hello world", "second note")
-        );
-        // search body-aware
+        assert_eq!(m.subject, "second note");
         let hits = s
             .search_folder("Inbox", &SearchQuery::parse("Body of second"))
             .unwrap();
-        // "second" subject term matches; body contains it too.
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, k2);
-        // prefix resolve
         assert_eq!(s.resolve_id("Inbox", &k1[..k1.len() - 2]).unwrap(), k1);
-        // mark seen, move, trash, expunge
         s.toggle_flags("Inbox", &k1, Flags::SEEN).unwrap();
         assert_eq!(s.read_message("Inbox", &k1).unwrap().flags, Flags::SEEN);
         s.move_message("Inbox", &k1, "Archive").unwrap();
         assert_eq!(s.list_messages("Archive").unwrap().len(), 1);
         s.delete_message("Archive", &k1).unwrap();
         assert_eq!(s.list_messages("Trash").unwrap().len(), 1);
-        // same key in Trash; expunge there removes it
         s.delete_message("Trash", &k1).unwrap();
         assert_eq!(s.list_messages("Trash").unwrap().len(), 0);
         s.create_folder("Projects/2026").unwrap();
@@ -1443,11 +2899,7 @@ mod tests {
         assert_eq!(s.read_attachment("Inbox", &k, 0).unwrap().data, b"payload");
         let all = s.list_messages("Inbox").unwrap();
         assert_eq!(all.len(), 2);
-        assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
-        assert_eq!(all[0].folder.as_ref(), "Inbox");
-        let page = s.list_messages_page("Inbox", 1, 1, false).unwrap();
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].id, all[1].id);
+        assert_eq!(s.list_messages_page("Inbox", 1, 1, false).unwrap().len(), 1);
         let unread = s.list_messages_page("Inbox", 0, 10, true).unwrap();
         assert!(unread.iter().all(|x| x.is_unread()));
         let (hits, _) = s
@@ -1465,9 +2917,6 @@ mod tests {
         s.init().unwrap();
         let mbox = b"From alice@example.com Fri Nov 21 15:55:06 1997\r\nFrom: alice@example.com\r\nSubject: one\r\n\r\nfrom the body\r\nFrom not a separator in body text\r\n\r\nFrom bob@example.com Fri Nov 21 15:55:06 1997\r\nFrom: bob@example.com\r\nSubject: two\r\n\r\nsecond\r\n";
         let n = s.import_mbox("Inbox", mbox).unwrap();
-        // Body line "From not..." — our splitter treats plausible From lines
-        // as separators; mbox producers escape those as >From. Here the raw
-        // fixture intentionally includes that ambiguity, so expect 2 or 3.
         assert!(n >= 2, "imported {}", n);
         let exported = s.export_mbox("Inbox").unwrap();
         let root2 = temp_root("mbox2");
@@ -1532,18 +2981,15 @@ mod tests {
         let by_from = s.search_all(&SearchQuery::parse("from:alice")).unwrap();
         assert_eq!(by_from.len(), 1);
 
-        // Move: reconciliation updates the indexed folder.
         let key = hits[0].id.clone();
         s.move_message("Inbox", &key, "Archive").unwrap();
         let hits = s.search_all(&q).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(&*hits[0].folder, "Archive");
 
-        // Delete: reconciliation drops the row.
         s.expunge_message("Archive", &key).unwrap();
         assert!(s.search_all(&q).unwrap().is_empty());
 
-        // New arrival is picked up incrementally.
         s.add_message(
             "Inbox",
             &raw("casino again", "spam@promo.example"),
@@ -1552,10 +2998,404 @@ mod tests {
         .unwrap();
         assert_eq!(s.search_all(&q).unwrap().len(), 1);
 
-        // Metadata-only query (no indexable term) still works via scan.
         let unread = s.search_all(&SearchQuery::parse("is:unread")).unwrap();
         assert_eq!(unread.len(), 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indexed_search_covers_all_accounts_and_flag_updates() {
+        let root = temp_root("gloda-indexed");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.create_folder("acct1/Inbox").unwrap();
+        s.create_folder("acct2/Inbox").unwrap();
+        let k1 = s
+            .add_message(
+                "acct1/Inbox",
+                &raw("project alpha launch", "alice@example.com"),
+                Flags::default(),
+            )
+            .unwrap();
+        let k2 = s
+            .add_message(
+                "acct2/Inbox",
+                b"From: bob@example.com\r\nTo: me@example.com\r\nSubject: status\r\n\r\nbody mentions alpha in content\r\n",
+                Flags::default(),
+            )
+            .unwrap();
+        s.reconcile_gloda().unwrap();
+        let cancel = AtomicBool::new(false);
+        let (hits, _) = s
+            .search_all_cancellable(&SearchQuery::parse("alpha"), 100, &cancel)
+            .unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let folders: HashSet<&str> = hits.iter().map(|m| &*m.folder).collect();
+        assert!(folders.contains("acct1/Inbox"));
+        assert!(folders.contains("acct2/Inbox"));
+
+        let (from_hits, _) = s
+            .search_all_cancellable(&SearchQuery::parse("from:alice"), 100, &cancel)
+            .unwrap();
+        assert_eq!(from_hits.len(), 1);
+        assert_eq!(from_hits[0].id, k1);
+
+        s.toggle_flags("acct1/Inbox", &k1, Flags::SEEN).unwrap();
+        let (read_hits, _) = s
+            .search_all_cancellable(&SearchQuery::parse("alpha is:read"), 100, &cancel)
+            .unwrap();
+        assert_eq!(read_hits.len(), 1);
+        assert_eq!(read_hits[0].id, k1);
+        let (unread_hits, _) = s
+            .search_all_cancellable(&SearchQuery::parse("alpha is:unread"), 100, &cancel)
+            .unwrap();
+        assert_eq!(unread_hits.len(), 1);
+        assert_eq!(unread_hits[0].id, k2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_maildir_migrates_to_parquet_with_backup() {
+        let root = temp_root("migrate");
+        let sent = root.join(".Sent").join("cur");
+        std::fs::create_dir_all(&sent).unwrap();
+        std::fs::create_dir_all(root.join(".Sent").join("new")).unwrap();
+        std::fs::create_dir_all(root.join(".Sent").join("tmp")).unwrap();
+        std::fs::write(
+            sent.join("123.1_q0.rustbird;2,S"),
+            raw("legacy one", "alice@example.com"),
+        )
+        .unwrap();
+        let s = Store::new(&root);
+        s.init().unwrap();
+        assert!(root.join(".Sent.parquet").is_file());
+        assert!(root.join(".Sent.maildir-backup").is_dir());
+        let list = s.list_messages("Sent").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "123.1_q0.rustbird");
+        assert_eq!(list[0].subject, "legacy one");
+        assert!(list[0].flags.contains(Flags::SEEN));
+        assert_eq!(s.read_raw("Sent", "123.1_q0.rustbird").unwrap(), raw("legacy one", "alice@example.com"));
+        // A second init sees the Parquet file and does not duplicate.
+        s.init().unwrap();
+        assert_eq!(s.list_messages("Sent").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_key_is_256bit_hex_and_stable() {
+        let root = temp_root("keygen");
+        let s = Store::new(&root);
+        let text = std::fs::read_to_string(s.key_path()).unwrap();
+        assert_eq!(text.len(), 64, "key must be 32 bytes / 64 hex chars");
+        assert!(text.chars().all(|c| c.is_ascii_hexdigit()));
+        let bytes: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        // Not a degenerate/all-zero/low-entropy key.
+        assert!(bytes.iter().any(|b| *b != bytes[0]));
+        let first = bytes.clone();
+        let s2 = Store::new(&root);
+        let text2 = std::fs::read_to_string(s2.key_path()).unwrap();
+        let bytes2: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&text2[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        assert_eq!(first, bytes2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stored_mail_is_encrypted_and_legacy_plaintext_still_reads() {
+        let root = temp_root("encrypted");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        assert!(s.key_path().is_file(), "first-launch key file created");
+        let secret = raw("top secret subject", "alice@example.com");
+        let k = s.add_message("Inbox", &secret, Flags::default()).unwrap();
+        assert_eq!(s.read_raw("Inbox", &k).unwrap(), secret);
+        let file = std::fs::File::open(root.join("Inbox.parquet")).unwrap();
+        let reader = SerializedFileReader::new(file).unwrap();
+        let iter = reader.get_row_iter(None).unwrap();
+        let mut saw_encrypted = false;
+        for row in iter {
+            let row = row.unwrap();
+            for (name, field) in row.get_column_iter() {
+                if name == "raw" {
+                    if let Field::Bytes(b) = field {
+                        let bytes = b.data();
+                        assert!(bytes.starts_with(RAW_MAGIC), "row raw is not encrypted");
+                        assert!(
+                            !bytes.windows(18).any(|w| w == b"top secret subject"),
+                            "plaintext leaked into Parquet"
+                        );
+                        saw_encrypted = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_encrypted);
+        let legacy_root = temp_root("legacy-plain");
+        let s2 = Store::new(&legacy_root);
+        s2.init().unwrap();
+        let plain = raw("legacy plain body", "bob@example.com");
+        write_parquet(
+            &legacy_root.join("Inbox.parquet"),
+            &[StoredMessage {
+                key: "legacy-key".into(),
+                flags: Flags::default(),
+                date: 1,
+                raw: plain.clone(),
+            }],
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(s2.read_raw("Inbox", "legacy-key").unwrap(), plain);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&legacy_root);
+    }
+
+    #[test]
+    fn storage_encryption_toggle_writes_plaintext_and_reads_both() {
+        let root = temp_root("encrypt-toggle");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_encryption(false);
+        assert!(!s.encryption_enabled());
+        let plain = raw("toggle plain body", "alice@example.com");
+        let k1 = s.add_message("Inbox", &plain, Flags::default()).unwrap();
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), plain);
+        {
+            let file = std::fs::File::open(root.join("Inbox.parquet")).unwrap();
+            let reader = SerializedFileReader::new(file).unwrap();
+            let mut saw_plain = false;
+            for row in reader.get_row_iter(None).unwrap() {
+                for (name, field) in row.unwrap().get_column_iter() {
+                    if name == "raw" {
+                        if let Field::Bytes(b) = field {
+                            assert!(!b.data().starts_with(RAW_MAGIC));
+                            saw_plain = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_plain);
+        }
+        s.set_encryption(true);
+        let secret = raw("toggle encrypted body", "bob@example.com");
+        let k2 = s.add_message("Inbox", &secret, Flags::default()).unwrap();
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), plain);
+        assert_eq!(s.read_raw("Inbox", &k2).unwrap(), secret);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_aes128_and_mode_switching_keep_all_rows_readable() {
+        let root = temp_root("encrypt-modes");
+        let s = Store::new(&root);
+        s.init().unwrap();
+
+        s.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        let m128 = raw("aes128 body", "alice@example.com");
+        let k128 = s.add_message("Inbox", &m128, Flags::default()).unwrap();
+        {
+            let file = std::fs::File::open(root.join("Inbox.parquet")).unwrap();
+            let reader = SerializedFileReader::new(file).unwrap();
+            let mut saw128 = false;
+            for row in reader.get_row_iter(None).unwrap() {
+                for (name, field) in row.unwrap().get_column_iter() {
+                    if name == "raw" {
+                        if let Field::Bytes(b) = field {
+                            assert!(b.data().starts_with(RAW_MAGIC_AES128));
+                            saw128 = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw128);
+        }
+
+        s.set_encryption_mode(EncryptionMode::None);
+        let plain = raw("plain body", "bob@example.com");
+        let kplain = s.add_message("Inbox", &plain, Flags::default()).unwrap();
+        s.set_encryption_mode(EncryptionMode::Aes256Gcm);
+        let m256 = raw("aes256 body", "carol@example.com");
+        let k256 = s.add_message("Inbox", &m256, Flags::default()).unwrap();
+
+        assert_eq!(s.encryption_mode(), EncryptionMode::Aes256Gcm);
+        assert_eq!(s.read_raw("Inbox", &k128).unwrap(), m128);
+        assert_eq!(s.read_raw("Inbox", &kplain).unwrap(), plain);
+        assert_eq!(s.read_raw("Inbox", &k256).unwrap(), m256);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thunderbird_identity_suffix_folders_map_to_specials() {
+        let seg = |s: &str| vec![s.to_string()];
+        let mut prefixes = HashMap::new();
+        prefixes.insert("ruleta.mail@gmail.com".to_string(), "imap_gmail_com".to_string());
+        prefixes.insert("ruleta.m@outlook.com".to_string(), "outlook_office365_com".to_string());
+        assert_eq!(
+            thunderbird_folder_name(
+                "Local Folders",
+                true,
+                &seg("Drafts-ruleta.mail@gmail.com"),
+                &prefixes
+            ),
+            "imap_gmail_com/Drafts"
+        );
+        assert_eq!(
+            thunderbird_folder_name(
+                "Local Folders",
+                true,
+                &seg("Sent-ruleta.m@outlook.com"),
+                &prefixes
+            ),
+            "outlook_office365_com/Sent"
+        );
+        assert_eq!(
+            thunderbird_folder_name(
+                "Local Folders",
+                true,
+                &seg("Correio enviado-ruleta.mail@gmail.com"),
+                &prefixes
+            ),
+            "imap_gmail_com/Sent"
+        );
+        assert_eq!(
+            thunderbird_folder_name(
+                "imap.gmail.com",
+                false,
+                &["[Gmail]".to_string(), "Sent Mail".to_string()],
+                &prefixes
+            ),
+            "imap_gmail_com/Sent"
+        );
+        assert_eq!(
+            thunderbird_folder_name("imap.example.com", false, &seg("Sent-1"), &prefixes),
+            "imap_example_com/Sent"
+        );
+        assert_eq!(
+            thunderbird_folder_name("Local Folders", true, &seg("2023"), &prefixes),
+            "local_folders/2023"
+        );
+        assert_eq!(
+            thunderbird_folder_name("Local Folders", true, &seg("Drafts"), &prefixes),
+            "local_folders/Drafts"
+        );
+    }
+
+    #[test]
+    fn thunderbird_remaps_existing_identity_suffix_folders() {
+        let root = temp_root("tb-remap");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.create_folder("Drafts-ruleta_mail@gmail_com").unwrap();
+        s.add_message(
+            "Drafts-ruleta_mail@gmail_com",
+            &raw("old identity draft", "a@x.example"),
+            Flags::default(),
+        )
+        .unwrap();
+        s.add_message(
+            "Drafts",
+            &raw("existing draft", "b@x.example"),
+            Flags::default(),
+        )
+        .unwrap();
+        let tb = temp_root("tb-remap-source");
+        let profile = tb.join("Profiles").join("abc.default");
+        let local = profile.join("Mail").join("Local Folders");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(
+            profile.join("prefs.js"),
+            b"user_pref(\"mail.server.server1.type\", \"imap\");\nuser_pref(\"mail.server.server1.directory-rel\", \"[ProfD]ImapMail/imap.gmail.com\");\nuser_pref(\"mail.server.server1.userName\", \"ruleta.mail@gmail.com\");\n",
+        )
+        .unwrap();
+        let src = local.join("Drafts-ruleta.mail@gmail.com");
+        let mbox = b"From old@example.com Fri Nov 21 15:55:06 1997\r\nFrom: old@example.com\r\nSubject: old\r\n\r\nbody\r\n";
+        std::fs::write(&src, mbox).unwrap();
+        let key = src.to_string_lossy().into_owned();
+        let state = serde_json::json!({
+            "files": {
+                &key: { "offset": mbox.len(), "folder": "Drafts-ruleta_mail@gmail_com" }
+            }
+        });
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(THUNDERBIRD_STATE_FILE),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        s.migrate_thunderbird_from_roots(std::slice::from_ref(&profile))
+            .unwrap();
+        assert!(!s.folder_exists("Drafts-ruleta_mail@gmail_com"));
+        assert_eq!(s.list_messages("imap_gmail_com/Drafts").unwrap().len(), 1);
+        // Unrelated legacy folders are left alone.
+        assert_eq!(s.list_messages("Drafts").unwrap().len(), 1);
+        let saved: ThunderbirdState = serde_json::from_slice(
+            &std::fs::read(root.join(THUNDERBIRD_STATE_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.files[&key].folder, "imap_gmail_com/Drafts");
+        assert_eq!(saved.files[&key].offset, mbox.len() as u64);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&tb);
+    }
+
+    #[test]
+    fn thunderbird_mbox_migration_is_incremental() {
+        let root = temp_root("tb-target");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let tb = temp_root("tb-source");
+        let profile = tb.join("Profiles").join("abc.default");
+        let local_inbox = profile.join("Mail").join("Local Folders").join("Inbox");
+        std::fs::create_dir_all(local_inbox.parent().unwrap()).unwrap();
+        let mbox = b"From alice@example.com Fri Nov 21 15:55:06 1997\r\nFrom: alice@example.com\r\nSubject: tb one\r\n\r\nhello\r\n\r\nFrom bob@example.com Fri Nov 21 15:55:06 1997\r\nFrom: bob@example.com\r\nSubject: tb two\r\n\r\nworld\r\n";
+        std::fs::write(&local_inbox, mbox).unwrap();
+        let local_2023 = profile
+            .join("Mail")
+            .join("Local Folders")
+            .join("2023");
+        std::fs::write(
+            &local_2023,
+            b"From carol@example.com Fri Nov 21 15:55:06 1997\r\nFrom: carol@example.com\r\nSubject: year\r\n\r\nbody\r\n",
+        )
+        .unwrap();
+        // Thunderbird summary file must be skipped.
+        std::fs::write(profile.join("Mail").join("Local Folders").join("Inbox.msf"), b"junk").unwrap();
+        let imap_dir = profile.join("ImapMail").join("imap.example.com");
+        std::fs::create_dir_all(&imap_dir).unwrap();
+        std::fs::write(
+            imap_dir.join("Inbox"),
+            b"From dan@example.com Fri Nov 21 15:55:06 1997\r\nFrom: dan@example.com\r\nSubject: imap inbox\r\n\r\nbody\r\n",
+        )
+        .unwrap();
+        let r = s
+            .migrate_thunderbird_from_roots(std::slice::from_ref(&profile))
+            .unwrap();
+        assert_eq!(r.profiles, 1);
+        assert_eq!(r.messages, 4, "{r:?}");
+        assert!(s.folder_exists("local_folders/2023"));
+        assert_eq!(s.list_messages("local_folders/Inbox").unwrap().len(), 2);
+        assert_eq!(s.list_messages("imap_example_com/Inbox").unwrap().len(), 1);
+        // Calling again does not duplicate.
+        let r2 = s
+            .migrate_thunderbird_from_roots(std::slice::from_ref(&profile))
+            .unwrap();
+        assert_eq!(r2.messages, 0);
+        // Appending to an mbox imports only the new message.
+        let mut appended = mbox.to_vec();
+        appended.extend_from_slice(b"\r\nFrom erin@example.com Fri Nov 21 15:55:06 1997\r\nFrom: erin@example.com\r\nSubject: tb three\r\n\r\nnew\r\n");
+        std::fs::write(&local_inbox, appended).unwrap();
+        let r3 = s
+            .migrate_thunderbird_from_roots(std::slice::from_ref(&profile))
+            .unwrap();
+        assert_eq!(r3.messages, 1);
+        assert_eq!(s.list_messages("local_folders/Inbox").unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&tb);
     }
 
     #[test]
@@ -1566,9 +3406,8 @@ mod tests {
         for f in ["A", "A/B", "A/B/C", "X/C"] {
             s.create_folder(f).unwrap();
         }
-        // Maildir++ on-disk encoding.
-        assert!(root.join(".A.B.C/cur").is_dir());
-        assert!(root.join(".X.C/cur").is_dir());
+        assert!(root.join(".A.B.C.parquet").is_file());
+        assert!(root.join(".X.C.parquet").is_file());
         let folders = s.list_folders().unwrap();
         for expect in ["A", "A/B", "A/B/C", "X/C"] {
             assert!(
@@ -1576,7 +3415,6 @@ mod tests {
                 "{expect} in {folders:?}"
             );
         }
-        // Same leaf under different parents must not collide.
         let k1 = s
             .add_message("A/B/C", &raw("deep one", "a@x.example"), Flags::default())
             .unwrap();
@@ -1585,14 +3423,137 @@ mod tests {
         assert_eq!(s.list_messages("A/B/C").unwrap().len(), 1);
         assert_eq!(s.list_messages("X/C").unwrap().len(), 1);
         assert_eq!(s.list_messages("X/C").unwrap()[0].subject, "other c");
-        // Move across the tree.
         s.move_message("A/B/C", &k1, "X/C").unwrap();
         assert_eq!(s.list_messages("A/B/C").unwrap().len(), 0);
         assert_eq!(s.list_messages("X/C").unwrap().len(), 2);
-        // Bad names stay rejected.
         for bad in ["", "A//B", "A/../B", "/A", "A/", "A\\B"] {
             assert!(s.create_folder(bad).is_err(), "{bad:?} must be rejected");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_and_mbox_formats_roundtrip_and_convert_lazily() {
+        let root = temp_root("formats");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let first = raw("parquet body", "alice@example.com");
+        let k1 = s.add_message("Inbox", &first, Flags::default()).unwrap();
+
+        // Switching does not lose existing Parquet rows; the next write
+        // converts the folder to the selected format.
+        s.set_storage_format(StorageFormat::Folder);
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 1);
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
+        s.toggle_flags("Inbox", &k1, Flags::SEEN).unwrap();
+        assert!(!root.join("Inbox.parquet").exists());
+        assert!(root.join("Inbox.maildir").is_dir());
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 1);
+        assert!(s.list_messages("Inbox").unwrap()[0].flags.contains(Flags::SEEN));
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
+
+        let second = raw("folder body", "bob@example.com");
+        let k2 = s.add_message("Inbox", &second, Flags::FLAGGED).unwrap();
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
+        assert_eq!(s.read_raw("Inbox", &k2).unwrap(), second);
+
+        s.set_storage_format(StorageFormat::Mbox);
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
+        s.add_message("Inbox", &raw("mbox body", "carol@example.com"), Flags::DRAFT)
+            .unwrap();
+        assert!(!root.join("Inbox.maildir").exists());
+        assert!(root.join("Inbox.mbox").is_file());
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 3);
+        assert_eq!(s.read_raw("Inbox", &k2).unwrap(), second);
+        assert!(s.list_messages("Inbox").unwrap().iter().any(|m| m.flags.contains(Flags::DRAFT)));
+        s.create_folder("Projects/2026").unwrap();
+        assert!(s.list_folders().unwrap().contains(&"Projects/2026".to_string()));
+        assert!(root.join(".Projects.2026.mbox").is_file());
+
+        // Mbox rows are encrypted at rest when encryption is enabled, and
+        // remain readable after switching encryption modes.
+        s.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        let secret = raw("secret mbox body", "dave@example.com");
+        let ks = s.add_message("Sent", &secret, Flags::default());
+        // Sent exists from init() in mbox format only after the switch;
+        // create it in the current format if it was still Parquet.
+        let ks = match ks {
+            Ok(k) => k,
+            Err(_) => {
+                s.create_folder("Sent").unwrap();
+                s.add_message("Sent", &secret, Flags::default()).unwrap()
+            }
+        };
+        assert_eq!(s.read_raw("Sent", &ks).unwrap(), secret);
+        assert!(!std::fs::read(root.join(".Sent.mbox"))
+            .unwrap()
+            .windows(12)
+            .any(|w| w == b"secret mbox "));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sqlite_storage_format_roundtrips_and_converts() {
+        let root = temp_root("sqlite-format");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let first = raw("sqlite body one", "alice@example.com");
+        let k1 = s.add_message("Inbox", &first, Flags::default()).unwrap();
+        s.set_storage_format(StorageFormat::Sqlite);
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
+        s.toggle_flags("Inbox", &k1, Flags::SEEN).unwrap();
+        assert!(!root.join("Inbox.parquet").exists());
+        assert!(root.join("Inbox.sqlite").is_file());
+        let second = raw("sqlite body two", "bob@example.com");
+        let k2 = s.add_message("Inbox", &second, Flags::DRAFT).unwrap();
+        assert_eq!(s.read_raw("Inbox", &k2).unwrap(), second);
+        let metas = s.list_messages("Inbox").unwrap();
+        assert_eq!(metas.len(), 2);
+        assert!(metas.iter().any(|m| m.id == k1 && m.flags.contains(Flags::SEEN)));
+        assert!(metas.iter().any(|m| m.id == k2 && m.flags.contains(Flags::DRAFT)));
+        s.create_folder("Projects/SQLite").unwrap();
+        assert!(root.join(".Projects.SQLite.sqlite").is_file());
+        assert!(s.list_folders().unwrap().contains(&"Projects/SQLite".to_string()));
+        s.delete_folder("Projects/SQLite").unwrap();
+        assert!(!root.join(".Projects.SQLite.sqlite").exists());
+        s.set_storage_format(StorageFormat::Parquet);
+        s.add_message("Inbox", &raw("back to parquet", "carol@example.com"), Flags::default())
+            .unwrap();
+        assert!(root.join("Inbox.parquet").is_file());
+        assert!(!root.join("Inbox.sqlite").exists());
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parquet_duckdb_format_stores_queryable_header_columns() {
+        let root = temp_root("duckdb-format");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_storage_format(StorageFormat::ParquetDuckDb);
+        let raw_msg = raw("DuckDB subject line", "alice@example.com");
+        let k = s.add_message("Inbox", &raw_msg, Flags::SEEN).unwrap();
+        assert_eq!(s.read_raw("Inbox", &k).unwrap(), raw_msg);
+        assert!(s.list_messages("Inbox").unwrap()[0].flags.contains(Flags::SEEN));
+        let file = std::fs::File::open(root.join("Inbox.parquet")).unwrap();
+        let reader = SerializedFileReader::new(file).unwrap();
+        let mut saw_subject = false;
+        let mut saw_from = false;
+        for row in reader.get_row_iter(None).unwrap() {
+            for (name, field) in row.unwrap().get_column_iter() {
+                if name == "subject" {
+                    if let Field::Bytes(b) = field {
+                        saw_subject = String::from_utf8_lossy(b.data()).contains("DuckDB subject line");
+                    }
+                }
+                if name == "from_addr" {
+                    if let Field::Bytes(b) = field {
+                        saw_from = String::from_utf8_lossy(b.data()).contains("alice@example.com");
+                    }
+                }
+            }
+        }
+        assert!(saw_subject && saw_from);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

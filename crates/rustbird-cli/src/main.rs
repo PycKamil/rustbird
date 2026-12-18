@@ -151,10 +151,88 @@ impl Ctx {
         Ok(p.save(&self.profile_dir)?)
     }
 
+    /// Resolve a user-supplied folder name to its stored folder.
+    ///
+    /// Account mail lives under `<account-prefix>/<folder>`; a bare name
+    /// like `Inbox` or `Drafts` resolves to the single account folder that
+    /// owns it. Names containing `/` are always taken literally, and a bare
+    /// default folder created by `init` is only used when no account folder
+    /// matches it.
+    fn resolve_folder(&self, name: &str) -> CliResult<String> {
+        if name.contains('/') {
+            return Ok(name.to_string());
+        }
+        let special = special_folder(name).is_some();
+        let candidates: Vec<String> = self
+            .store
+            .list_folders()?
+            .into_iter()
+            .filter(|f| {
+                let Some((_, rest)) = f.split_once('/') else {
+                    return false;
+                };
+                if rest.contains('/') {
+                    return false;
+                }
+                if special {
+                    rest.eq_ignore_ascii_case(name)
+                } else {
+                    rest == name
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(name.to_string());
+        }
+        let count = |folder: &str| {
+            self.store
+                .folder_stats(folder)
+                .map(|(total, _)| total)
+                .unwrap_or(0)
+        };
+        let exact_nonempty = self.store.folder_exists(name) && count(name) > 0;
+        if exact_nonempty {
+            let mut all = vec![name.to_string()];
+            all.extend(
+                candidates
+                    .iter()
+                    .filter(|c| count(c) > 0)
+                    .cloned(),
+            );
+            if all.len() == 1 {
+                return Ok(name.to_string());
+            }
+            return Err(CliError::Msg(format!(
+                "folder '{}' is ambiguous; use one of: {}",
+                name,
+                all.join(", ")
+            )));
+        }
+        if candidates.len() == 1 {
+            return Ok(candidates.into_iter().next().unwrap());
+        }
+        Err(CliError::Msg(format!(
+            "folder '{}' exists in multiple accounts: {}; pass the full folder name",
+            name,
+            candidates.join(", ")
+        )))
+    }
+
+    /// Destination folder for `mail move`. A bare special folder moves
+    /// within the source account's namespace; otherwise resolve normally.
+    fn move_target(&self, from: &str, to: &str) -> CliResult<String> {
+        if !to.contains('/') && special_folder(to).is_some() && from.contains('/') {
+            return Ok(sibling_special_folder(from, to));
+        }
+        self.resolve_folder(to)
+    }
+
     /// Find (folder, resolved key) for a possibly-prefix id.
     fn locate(&self, id: &str, folder: Option<&str>) -> CliResult<(String, String)> {
         if let Some(f) = folder {
-            return Ok((f.to_string(), self.store.resolve_id(f, id)?));
+            let folder = self.resolve_folder(f)?;
+            let key = self.store.resolve_id(&folder, id)?;
+            return Ok((folder, key));
         }
         for f in self.store.list_folders()? {
             if let Ok(k) = self.store.resolve_id(&f, id) {
@@ -303,19 +381,19 @@ fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
                 .pos
                 .first()
                 .ok_or_else(|| usage_err("import-mbox needs FILE"))?;
-            let folder = args.opt("folder").unwrap_or(FOLDER_INBOX);
-            if !ctx.store.folder_exists(folder) {
-                ctx.store.create_folder(folder)?;
+            let folder = ctx.resolve_folder(args.opt("folder").unwrap_or(FOLDER_INBOX))?;
+            if !ctx.store.folder_exists(&folder) {
+                ctx.store.create_folder(&folder)?;
             }
             let data = std::fs::read(file)?;
-            let n = ctx.store.import_mbox(folder, &data)?;
+            let n = ctx.store.import_mbox(&folder, &data)?;
             ctx.out(&format!("imported {} messages into {}", n, folder));
             Ok(())
         }
         "export-mbox" => {
-            let folder = args.opt("folder").unwrap_or(FOLDER_INBOX);
+            let folder = ctx.resolve_folder(args.opt("folder").unwrap_or(FOLDER_INBOX))?;
             let out = args.need("out")?;
-            let bytes = ctx.store.export_mbox(folder)?;
+            let bytes = ctx.store.export_mbox(&folder)?;
             std::fs::write(out, &bytes)?;
             ctx.out(&format!("exported {} to {}", folder, out));
             Ok(())
@@ -324,7 +402,11 @@ fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
         "addressbook" => addressbook_cmd(ctx, &args),
         "tui" => {
             ctx.store.init()?;
-            tui::run(&ctx.store, args.opt("folder")).map_err(CliError::Io)
+            let folder = args
+                .opt("folder")
+                .map(|f| ctx.resolve_folder(f))
+                .transpose()?;
+            tui::run(&ctx.store, folder.as_deref()).map_err(CliError::Io)
         }
         "mcp" => {
             ctx.store.init()?;
@@ -469,6 +551,7 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 smtp,
                 signature: args.opt("signature").map(|s| s.to_string()),
                 sync_exclude_folders: exclude_folders,
+                folder_prefix: None,
             };
             let id = p.upsert_account(acc);
             ctx.save_profile(&p)?;
@@ -478,7 +561,6 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         "oauth" => {
             // Interactive Google sign-in (loopback): prints the consent URL,
             // opens the browser, exchanges the returned code, and stores the
-            // resulting refresh token in <profile>/oauth.json (0600).
             let mut p = ctx.load_profile();
             let idx = match args.opt("account") {
                 Some(id) => p
@@ -657,7 +739,8 @@ fn folder_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 .pos
                 .get(1)
                 .ok_or_else(|| usage_err("folder delete needs NAME"))?;
-            ctx.store.delete_folder(name)?;
+            let name = ctx.resolve_folder(name)?;
+            ctx.store.delete_folder(&name)?;
             ctx.out(&format!("deleted folder {}", name));
             Ok(())
         }
@@ -711,12 +794,13 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
     let sub = args.pos.first().map(|s| s.as_str()).unwrap_or("");
     match sub {
         "list" => {
-            let folder = args.opt("folder");
-            let limit: usize = args.opt("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
-            let mut metas: Vec<MessageMeta> = match folder {
-                Some(f) => ctx.store.list_messages(f)?,
-                None => ctx.store.list_messages(FOLDER_INBOX).unwrap_or_default(),
+            let folder = match args.opt("folder") {
+                Some(f) => ctx.resolve_folder(f)?,
+                None => ctx.resolve_folder(FOLDER_INBOX)?,
             };
+            let limit: usize = args.opt("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
+            let mut metas: Vec<MessageMeta> =
+                ctx.store.list_messages(&folder).unwrap_or_default();
             if args.has("unread") {
                 metas.retain(|m| m.is_unread());
             }
@@ -731,7 +815,10 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             }
             let q = SearchQuery::parse(&qtext);
             let metas = match args.opt("folder") {
-                Some(f) => ctx.store.search_folder(f, &q)?,
+                Some(f) => {
+                    let folder = ctx.resolve_folder(f)?;
+                    ctx.store.search_folder(&folder, &q)?
+                }
                 None => ctx.store.search_all(&q)?,
             };
             print_metas(ctx, &metas);
@@ -827,8 +914,9 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         }
         "move" => {
             let id = args.pos.get(1).ok_or_else(|| usage_err("move needs ID"))?;
-            let to = args.need("to")?.to_string();
+            let to_raw = args.need("to")?.to_string();
             let (folder, key) = ctx.locate(id, args.opt("folder"))?;
+            let to = ctx.move_target(&folder, &to_raw)?;
             if !ctx.store.folder_exists(&to) {
                 ctx.store.create_folder(&to)?;
             }
@@ -1094,12 +1182,20 @@ fn compose_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
 
     if args.has("draft") {
         let key = send::save_draft(&ctx.store, &ctx.profile_dir, Some(account), &raw)?;
-        ctx.out(&format!("saved draft {} in {}", key, FOLDER_DRAFTS));
+        ctx.out(&format!(
+            "saved draft {} in {}",
+            key,
+            account_special_folder(account, FOLDER_DRAFTS)
+        ));
         return Ok(());
     }
     if args.has("send-later") {
-        let key = send::queue_outbox(&ctx.store, &raw)?;
-        ctx.out(&format!("queued {} in {}", key, FOLDER_OUTBOX));
+        let key = send::queue_outbox(&ctx.store, account, &raw)?;
+        ctx.out(&format!(
+            "queued {} in {}",
+            key,
+            account_special_folder(account, FOLDER_OUTBOX)
+        ));
         return Ok(());
     }
     if account.smtp.is_none() {
@@ -1113,7 +1209,10 @@ fn compose_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
     }
     ctx.out(&format!(
         "sent (SMTP: {}) stored as {}:{} in {}",
-        sent.server_reply, FOLDER_SENT, sent.sent_key, FOLDER_SENT
+        sent.server_reply,
+        FOLDER_SENT,
+        sent.sent_key,
+        account_special_folder(account, FOLDER_SENT)
     ));
     Ok(())
 }

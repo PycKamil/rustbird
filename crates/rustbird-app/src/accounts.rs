@@ -132,6 +132,7 @@ fn provision_gmail(
         } else {
             vec![GMAIL_DEFAULT_EXCLUDE.to_string()]
         },
+        folder_prefix: None,
     };
     let mut profile = Profile::load(profile_dir);
     acc.id = profile.upsert_account(acc.clone());

@@ -182,7 +182,7 @@ fn full_cli_journey() {
     // One mock server socket can only be reused if it loops accepts;
     // instead spin a fresh listener per network op and re-add account.
     run_ok(&prof, &["init"]);
-    assert!(prof.join("Mail/Inbox").is_dir());
+    assert!(prof.join("Mail/Inbox.parquet").is_file());
 
     let (smtp_port, captured, smtp_server) = smtp_capture_mock();
     // Multi-accept: this journey opens several IMAP connections to

@@ -59,11 +59,12 @@ pub fn send_message(
     }
     let server_reply = client.data(raw)?.trim().to_string();
     let _ = client.quit();
-    let sent_key = file_in(store, FOLDER_SENT, raw, Flags::SEEN)?;
+    let sent_folder = account_special_folder(account, FOLDER_SENT);
+    let sent_key = file_in(store, &sent_folder, raw, Flags::SEEN)?;
     append_to_imap(
         profile_dir,
         account,
-        FOLDER_SENT,
+        &sent_folder,
         &sent_key,
         raw,
         Flags::SEEN,
@@ -83,12 +84,15 @@ pub fn save_draft(
     account: Option<&Account>,
     raw: &[u8],
 ) -> AppResult<String> {
-    let key = file_in(store, FOLDER_DRAFTS, raw, Flags::DRAFT | Flags::SEEN)?;
+    let folder = account
+        .map(|a| account_special_folder(a, FOLDER_DRAFTS))
+        .unwrap_or_else(|| FOLDER_DRAFTS.to_string());
+    let key = file_in(store, &folder, raw, Flags::DRAFT | Flags::SEEN)?;
     if let Some(acc) = account {
         append_to_imap(
             profile_dir,
             acc,
-            FOLDER_DRAFTS,
+            &folder,
             &key,
             raw,
             Flags::SEEN | Flags::DRAFT,
@@ -129,8 +133,9 @@ fn append_to_imap(
         .into_iter()
         .map(|(n, _)| n)
         .collect();
-    let Some(remote) = rustbird_store::condstore::resolve_remote_folder(
+    let Some(remote) = rustbird_store::condstore::resolve_remote_folder_in(
         local_folder,
+        &account.folder_prefix(),
         &remote_list,
         Some(&mut client),
     ) else {
@@ -155,9 +160,10 @@ fn append_to_imap(
     let _ = state.save(&cond_path);
 }
 
-/// Queue in the Outbox for Send Later; returns the Maildir key.
-pub fn queue_outbox(store: &Store, raw: &[u8]) -> AppResult<String> {
-    file_in(store, FOLDER_OUTBOX, raw, Flags::SEEN)
+/// Queue in the account's Outbox for Send Later; returns the Maildir key.
+pub fn queue_outbox(store: &Store, account: &Account, raw: &[u8]) -> AppResult<String> {
+    let folder = account_special_folder(account, FOLDER_OUTBOX);
+    file_in(store, &folder, raw, Flags::SEEN)
 }
 
 fn file_in(store: &Store, folder: &str, raw: &[u8], flags: Flags) -> AppResult<String> {

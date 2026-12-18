@@ -352,6 +352,7 @@ mod tests {
             smtp: None,
             signature: None,
             sync_exclude_folders: vec![],
+            folder_prefix: None,
         };
         let msg = s
             .to_message(&acc, &Store::new(std::env::temp_dir()))

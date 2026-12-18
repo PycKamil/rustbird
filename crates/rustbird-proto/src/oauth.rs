@@ -3,21 +3,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! OAuth2 (XOAUTH2) for Google IMAP/POP3/SMTP, plus CalDAV.
-//!
-//! Flow (installed-app loopback, RFC 8252): start a listener on
-//! 127.0.0.1:`<ephemeral>`, open the Google consent URL in the browser with
-//! `access_type=offline&prompt=consent` (so a refresh token is always
-//! issued), receive the redirect with `?code=…`, exchange the code at
-//! `https://oauth2.googleapis.com/token`.
-//!
-//! Tokens are stored in `<profile>/oauth.json` (0600 on Unix):
-//! key = `host:port:username`, value = refresh token + cached access
-//! token with expiry. The client *secret* is read from the env var named
-//! in `OAuthConfig::client_secret_env` (or a same-named entry in
-//! `<profile>/.env`) and never persisted in the profile config.
-//! No OAuth client ships with Rustbird: each user registers their own
-//! Google OAuth client (Desktop app type) and supplies its ID/secret
-//! via the environment — see `.env.example` at the repo root.
 
 use crate::{ProtoError, ProtoResult};
 use rustbird_core::ServerConfig;
@@ -33,10 +18,7 @@ const GMAIL_SCOPE: &str =
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_HOST: &str = "oauth2.googleapis.com";
 
-/// Env var holding the user's own Google OAuth client ID
-/// (a Google Cloud "Desktop app" OAuth client registered by the user).
 const GOOGLE_OAUTH_CLIENT_ID_ENV: &str = "GOOGLE_OAUTH_CLIENT_ID";
-/// Default env var holding the Google OAuth client secret.
 pub const GOOGLE_OAUTH_SECRET_ENV: &str = "GOOGLE_OAUTH_SECRET";
 
 fn b64url_nopad(data: &[u8]) -> String {
@@ -58,26 +40,13 @@ fn b64url_nopad(data: &[u8]) -> String {
     out
 }
 
-/// PKCE verifier from OS randomness (43 chars, RFC 7636 minimum length).
-fn pkce_verifier() -> String {
+fn pkce_verifier() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
     let mut buf = [0u8; 32];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        // Fallback mixer (still unique-timestamped); /dev/urandom should
-        // exist on every supported platform, incl. Windows via Git Bash —
-        // on native Windows this path is only a best-effort fallback.
-        let seed = now_unix() as u64 ^ (std::process::id() as u64) << 32;
-        let mut x = seed;
-        for b in buf.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x & 0xff) as u8;
-        }
-    }
-    b64url_nopad(&buf)
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| "OS secure random generator unavailable".to_string())?;
+    Ok(b64url_nopad(&buf))
 }
 
 /// PKCE S256 challenge: base64url-nopad(SHA256(verifier)).
@@ -359,10 +328,6 @@ struct TokenResponse {
     pub id_token: Option<String>,
 }
 
-/// Extract the `email` claim from a Google ID token. The token arrives
-/// directly from Google's TLS token endpoint during code exchange, so
-/// the signature does not need re-verification for account setup; the
-/// bearer token itself is what authenticates mail access.
 fn email_from_id_token(id_token: &str) -> Option<String> {
     let payload = id_token.split('.').nth(1)?;
     let bytes = b64url_decode(payload)?;
@@ -526,7 +491,7 @@ pub fn run_loopback_oauth<F: FnOnce(&str)>(
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect_uri = format!("http://127.0.0.1:{}/", port);
-    let verifier = pkce_verifier();
+    let verifier = pkce_verifier()?;
     let url = build_auth_url(client_id, &redirect_uri, &pkce_challenge(&verifier));
     announce_url(&url);
     open_browser(&url);
@@ -621,7 +586,7 @@ mod tests {
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-        let v = pkce_verifier();
+        let v = pkce_verifier().unwrap();
         assert_eq!(v.len(), 43);
         assert!(v
             .bytes()
@@ -653,7 +618,6 @@ mod tests {
             resolve_secret_with(&mk_cfg("own-client"), env).unwrap(),
             "my-secret"
         );
-        // No env value: hard error, never a built-in fallback secret.
         let none = |_: &str| None;
         let err = resolve_secret_with(&mk_cfg("own-client"), none).unwrap_err();
         assert!(err.to_string().contains("GOOGLE_OAUTH_SECRET"), "{}", err);

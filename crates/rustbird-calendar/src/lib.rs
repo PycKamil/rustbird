@@ -39,6 +39,22 @@ pub struct CalendarEvent {
     /// IANA zone from `DTSTART;TZID=…` (normalized), if any. Recurrence
     /// expands in this zone's wall clock so times stay put across DST.
     pub tzid: Option<String>,
+    /// Minutes before the start to fire a `VALARM` reminder (negative =
+    /// after the start); `None` = no reminder.
+    pub reminder_minutes: Option<i64>,
+}
+
+/// A `VTODO` task stored alongside events in a calendar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CalendarTask {
+    pub uid: String,
+    pub summary: String,
+    pub description: String,
+    /// Due date/time (epoch seconds); `None` = no due date.
+    pub due: Option<i64>,
+    pub all_day: bool,
+    pub completed: bool,
+    pub priority: Option<u8>,
 }
 
 impl CalendarEvent {
@@ -573,6 +589,7 @@ fn parse_duration(v: &str) -> Option<i64> {
 struct ParsedCalendar {
     pub name: Option<String>,
     pub events: Vec<CalendarEvent>,
+    pub tasks: Vec<CalendarTask>,
 }
 
 pub(crate) fn unescape(s: &str) -> String {
@@ -654,8 +671,11 @@ pub(crate) fn split_prop(line: &str) -> Option<(String, HashMap<String, String>,
 fn parse_ics(text: &str) -> Result<ParsedCalendar, String> {
     let mut name: Option<String> = None;
     let mut events: Vec<CalendarEvent> = Vec::new();
+    let mut tasks: Vec<CalendarTask> = Vec::new();
     let mut cur: Option<CalendarEvent> = None;
+    let mut cur_task: Option<CalendarTask> = None;
     let mut cur_duration: Option<i64> = None;
+    let mut in_alarm = false;
     let mut saw_calendar = false;
     for line in unfold(text) {
         let upper = line.to_ascii_uppercase();
@@ -666,6 +686,7 @@ fn parse_ics(text: &str) -> Result<ParsedCalendar, String> {
         if upper == "BEGIN:VEVENT" {
             cur = Some(CalendarEvent::default());
             cur_duration = None;
+            in_alarm = false;
             continue;
         }
         if upper == "END:VEVENT" {
@@ -684,48 +705,104 @@ fn parse_ics(text: &str) -> Result<ParsedCalendar, String> {
                 }
                 events.push(ev);
             }
+            in_alarm = false;
+            continue;
+        }
+        if upper == "BEGIN:VTODO" {
+            cur_task = Some(CalendarTask::default());
+            continue;
+        }
+        if upper == "END:VTODO" {
+            if let Some(mut t) = cur_task.take() {
+                if t.uid.is_empty() {
+                    t.uid = format!("rustbird-task-{}-{}", t.due.unwrap_or(0), tasks.len());
+                }
+                tasks.push(t);
+            }
+            continue;
+        }
+        if upper == "BEGIN:VALARM" {
+            in_alarm = true;
+            continue;
+        }
+        if upper == "END:VALARM" {
+            in_alarm = false;
             continue;
         }
         let Some((prop, params, value)) = split_prop(&line) else {
             continue;
         };
-        if cur.is_none() {
-            if prop == "X-WR-CALNAME" {
-                name = Some(unescape(value.trim()));
+        if let Some(ev) = cur.as_mut() {
+            if in_alarm {
+                if prop == "TRIGGER" && ev.reminder_minutes.is_none() {
+                    if let Some(secs) = parse_duration(value.trim()) {
+                        // TRIGGER is relative to DTSTART; negative = before.
+                        ev.reminder_minutes = Some(-secs / 60);
+                    }
+                }
+                continue;
+            }
+            match prop.as_str() {
+                "UID" => ev.uid = value.trim().to_string(),
+                "SUMMARY" => ev.summary = unescape(&value),
+                "DESCRIPTION" => ev.description = unescape(&value),
+                "LOCATION" => ev.location = unescape(&value),
+                "RRULE" => ev.rrule = Some(value.trim().to_string()),
+                "DURATION" => cur_duration = parse_duration(value.trim()),
+                "DTSTART" => {
+                    if let Some((ts, is_date, tzid)) = dt_to_epoch(value.trim(), &params) {
+                        ev.start = ts;
+                        ev.tzid = tzid;
+                        ev.all_day = is_date
+                            || params
+                                .get("VALUE")
+                                .map(|v| v.eq_ignore_ascii_case("DATE"))
+                                .unwrap_or(false);
+                    }
+                }
+                "DTEND" => {
+                    if let Some((ts, _, _)) = dt_to_epoch(value.trim(), &params) {
+                        ev.end = ts;
+                    }
+                }
+                _ => {}
             }
             continue;
         }
-        let ev = cur.as_mut().unwrap();
-        match prop.as_str() {
-            "UID" => ev.uid = value.trim().to_string(),
-            "SUMMARY" => ev.summary = unescape(&value),
-            "DESCRIPTION" => ev.description = unescape(&value),
-            "LOCATION" => ev.location = unescape(&value),
-            "RRULE" => ev.rrule = Some(value.trim().to_string()),
-            "DURATION" => cur_duration = parse_duration(value.trim()),
-            "DTSTART" => {
-                if let Some((ts, is_date, tzid)) = dt_to_epoch(value.trim(), &params) {
-                    ev.start = ts;
-                    ev.tzid = tzid;
-                    ev.all_day = is_date
-                        || params
-                            .get("VALUE")
-                            .map(|v| v.eq_ignore_ascii_case("DATE"))
-                            .unwrap_or(false);
+        if let Some(t) = cur_task.as_mut() {
+            match prop.as_str() {
+                "UID" => t.uid = value.trim().to_string(),
+                "SUMMARY" => t.summary = unescape(&value),
+                "DESCRIPTION" => t.description = unescape(&value),
+                "STATUS" => t.completed = value.trim().eq_ignore_ascii_case("COMPLETED"),
+                "PRIORITY" => t.priority = value.trim().parse().ok(),
+                "DUE" => {
+                    if let Some((ts, is_date, _)) = dt_to_epoch(value.trim(), &params) {
+                        t.due = Some(ts);
+                        t.all_day = is_date
+                            || params
+                                .get("VALUE")
+                                .map(|v| v.eq_ignore_ascii_case("DATE"))
+                                .unwrap_or(false);
+                    }
                 }
+                "COMPLETED" => t.completed = true,
+                _ => {}
             }
-            "DTEND" => {
-                if let Some((ts, _, _)) = dt_to_epoch(value.trim(), &params) {
-                    ev.end = ts;
-                }
-            }
-            _ => {}
+            continue;
+        }
+        if prop == "X-WR-CALNAME" {
+            name = Some(unescape(value.trim()));
         }
     }
-    if !saw_calendar && events.is_empty() {
-        return Err("not an iCalendar file (no VCALENDAR/VEVENT found)".into());
+    if !saw_calendar && events.is_empty() && tasks.is_empty() {
+        return Err("not an iCalendar file (no VCALENDAR/VEVENT/VTODO found)".into());
     }
-    Ok(ParsedCalendar { name, events })
+    Ok(ParsedCalendar {
+        name,
+        events,
+        tasks,
+    })
 }
 
 // ------------------------------------------------------------------- build
@@ -748,7 +825,12 @@ pub(crate) fn fold_line(line: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
 fn build_ics(name: &str, events: &[CalendarEvent]) -> String {
+    build_ics_full(name, events, &[])
+}
+
+fn build_ics_full(name: &str, events: &[CalendarEvent], tasks: &[CalendarTask]) -> String {
     let mut sorted: Vec<&CalendarEvent> = events.iter().collect();
     sorted.sort_by_key(|e| (e.start, e.uid.clone()));
     let mut lines: Vec<String> = vec![
@@ -805,7 +887,56 @@ fn build_ics(name: &str, events: &[CalendarEvent]) -> String {
                 lines.push(format!("RRULE:{}", rr.trim()));
             }
         }
+        if let Some(m) = ev.reminder_minutes {
+            let trigger = if m >= 0 {
+                format!("-PT{}M", m)
+            } else {
+                format!("PT{}M", -m)
+            };
+            lines.push("BEGIN:VALARM".into());
+            lines.push("ACTION:DISPLAY".into());
+            lines.push(format!("DESCRIPTION:{}", escape(&ev.summary)));
+            lines.push(format!("TRIGGER:{}", trigger));
+            lines.push("END:VALARM".into());
+        }
         lines.push("END:VEVENT".into());
+    }
+    let mut sorted_tasks: Vec<&CalendarTask> = tasks.iter().collect();
+    sorted_tasks.sort_by_key(|t| (t.due.unwrap_or(i64::MAX), t.uid.clone()));
+    for t in sorted_tasks {
+        lines.push("BEGIN:VTODO".into());
+        lines.push(format!("UID:{}", t.uid));
+        lines.push(format!(
+            "DTSTAMP:{}",
+            format_dt_value(t.due.unwrap_or(0), false)
+        ));
+        lines.push(format!("SUMMARY:{}", escape(&t.summary)));
+        if !t.description.is_empty() {
+            lines.push(format!("DESCRIPTION:{}", escape(&t.description)));
+        }
+        if let Some(due) = t.due {
+            if t.all_day {
+                lines.push(format!(
+                    "DUE;VALUE=DATE:{}",
+                    format_dt_value(due, true)
+                ));
+            } else {
+                lines.push(format!("DUE:{}", format_dt_value(due, false)));
+            }
+        }
+        if let Some(p) = t.priority {
+            lines.push(format!("PRIORITY:{}", p));
+        }
+        if t.completed {
+            lines.push("STATUS:COMPLETED".into());
+            lines.push(format!(
+                "COMPLETED:{}",
+                format_dt_value(t.due.unwrap_or(0), false)
+            ));
+        } else {
+            lines.push("STATUS:NEEDS-ACTION".into());
+        }
+        lines.push("END:VTODO".into());
     }
     lines.push("END:VCALENDAR".into());
     let mut out = String::new();
@@ -825,6 +956,7 @@ pub struct StoredCalendar {
     pub id: String,
     pub name: String,
     pub events: Vec<CalendarEvent>,
+    pub tasks: Vec<CalendarTask>,
 }
 
 pub fn slugify(name: &str) -> String {
@@ -874,6 +1006,7 @@ impl CalendarStore {
                                 id,
                                 name,
                                 events: parsed.events,
+                                tasks: parsed.tasks,
                             });
                         }
                     }
@@ -893,6 +1026,7 @@ impl CalendarStore {
             id: "calendar".into(),
             name: "Calendar".into(),
             events: Vec::new(),
+            tasks: Vec::new(),
         };
         let _ = self.save(&cal);
         cals.push(cal.clone());
@@ -911,6 +1045,7 @@ impl CalendarStore {
             id,
             name: name.trim().to_string(),
             events: Vec::new(),
+            tasks: Vec::new(),
         };
         let _ = self.save(&cal);
         cal
@@ -922,12 +1057,15 @@ impl CalendarStore {
 
     pub fn save(&self, cal: &StoredCalendar) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        std::fs::write(self.path_for(&cal.id), build_ics(&cal.name, &cal.events))
-            .map_err(|e| e.to_string())
+        std::fs::write(
+            self.path_for(&cal.id),
+            build_ics_full(&cal.name, &cal.events, &cal.tasks),
+        )
+        .map_err(|e| e.to_string())
     }
 
-    /// Merge events from ICS text into calendar `id` (by UID).
-    /// Returns the number of events imported.
+    /// Merge events and tasks from ICS text into calendar `id` (by UID).
+    /// Returns the number of events and tasks imported.
     pub fn import_into(&self, id: &str, ics_text: &str) -> Result<usize, String> {
         let parsed = parse_ics(ics_text)?;
         let mut cals = self.list();
@@ -935,12 +1073,19 @@ impl CalendarStore {
             .iter()
             .position(|c| c.id == id)
             .ok_or_else(|| format!("no such calendar: {}", id))?;
-        let n = parsed.events.len();
+        let n = parsed.events.len() + parsed.tasks.len();
         for ev in parsed.events {
             if let Some(existing) = cals[idx].events.iter_mut().find(|e| e.uid == ev.uid) {
                 *existing = ev;
             } else {
                 cals[idx].events.push(ev);
+            }
+        }
+        for task in parsed.tasks {
+            if let Some(existing) = cals[idx].tasks.iter_mut().find(|t| t.uid == task.uid) {
+                *existing = task;
+            } else {
+                cals[idx].tasks.push(task);
             }
         }
         self.save(&cals[idx])?;
@@ -968,7 +1113,7 @@ impl CalendarStore {
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| format!("no such calendar: {}", id))?;
-        Ok(build_ics(&cal.name, &cal.events))
+        Ok(build_ics_full(&cal.name, &cal.events, &cal.tasks))
     }
 
     fn path_for(&self, id: &str) -> PathBuf {
@@ -1018,6 +1163,7 @@ mod tests {
             all_day: false,
             rrule: Some("FREQ=WEEKLY;BYDAY=MO,WE".into()),
             tzid: None,
+            reminder_minutes: None,
         };
         let text = build_ics("Work", std::slice::from_ref(&ev));
         assert!(text.lines().all(|l| l.len() <= 76));
@@ -1028,6 +1174,10 @@ mod tests {
 
     #[test]
     fn tzid_parse_and_roundtrip() {
+        if tz::local_to_utc("Europe/Berlin", ts(2026, 1, 15, 9, 0)).is_none() {
+            eprintln!("skipping: no system IANA zoneinfo database");
+            return;
+        }
         // Winter CET (+1): 09:00 Berlin = 08:00Z. Summer CEST (+2): 07:00Z.
         let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:w1\nDTSTART;TZID=Europe/Berlin:20260115T090000\nDTEND;TZID=Europe/Berlin:20260115T100000\nSUMMARY:Winter\nEND:VEVENT\nBEGIN:VEVENT\nUID:s1\nDTSTART;TZID=Europe/Berlin:20260715T090000\nSUMMARY:Summer\nEND:VEVENT\nEND:VCALENDAR\n";
         let parsed = parse_ics(ics).unwrap();
@@ -1051,6 +1201,10 @@ mod tests {
 
     #[test]
     fn tzid_recurrence_stays_at_wall_clock_across_dst() {
+        if tz::local_to_utc("Europe/Berlin", ts(2026, 1, 15, 9, 0)).is_none() {
+            eprintln!("skipping: no system IANA zoneinfo database");
+            return;
+        }
         // Mondays 09:00 Berlin; DST starts Sun 2026-03-29.
         let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:dst\nDTSTART;TZID=Europe/Berlin:20260323T090000\nDTEND;TZID=Europe/Berlin:20260323T100000\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Weekly\nEND:VEVENT\nEND:VCALENDAR\n";
         let ev = parse_ics(ics).unwrap().events.into_iter().next().unwrap();
@@ -1199,6 +1353,37 @@ mod tests {
         store.delete(&cal.id);
         assert!(store.list().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_and_builds_tasks_and_alarms() {
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:e1\nDTSTART:20260105T090000Z\nDTEND:20260105T100000Z\nSUMMARY:Standup\nBEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Reminder\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT\nBEGIN:VTODO\nUID:t1\nSUMMARY:Pay invoice\nDUE;VALUE=DATE:20260110\nPRIORITY:1\nSTATUS:NEEDS-ACTION\nEND:VTODO\nBEGIN:VTODO\nUID:t2\nSUMMARY:Done thing\nDUE:20260111T120000Z\nSTATUS:COMPLETED\nEND:VTODO\nEND:VCALENDAR\n";
+        let parsed = parse_ics(ics).unwrap();
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].reminder_minutes, Some(15));
+        assert_eq!(parsed.tasks.len(), 2);
+        assert_eq!(parsed.tasks[0].uid, "t1");
+        assert_eq!(parsed.tasks[0].summary, "Pay invoice");
+        assert_eq!(
+            parsed.tasks[0].due,
+            Some(days_from_civil(2026, 1, 10) * 86400)
+        );
+        assert!(parsed.tasks[0].all_day);
+        assert_eq!(parsed.tasks[0].priority, Some(1));
+        assert!(!parsed.tasks[0].completed);
+        assert!(parsed.tasks[1].completed);
+        assert_eq!(parsed.tasks[1].due, Some(ts(2026, 1, 11, 12, 0)));
+
+        let text = build_ics_full("Work", &parsed.events, &parsed.tasks);
+        assert!(text.contains("BEGIN:VALARM"));
+        assert!(text.contains("TRIGGER:-PT15M"));
+        assert!(text.contains("BEGIN:VTODO"));
+        assert!(text.contains("STATUS:COMPLETED"));
+        let round = parse_ics(&text).unwrap();
+        assert_eq!(round.events[0].reminder_minutes, Some(15));
+        assert_eq!(round.tasks.len(), 2);
+        assert_eq!(round.tasks[0].summary, "Pay invoice");
+        assert!(round.tasks[1].completed);
     }
 
     #[test]
