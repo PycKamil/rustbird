@@ -206,8 +206,10 @@ pub struct EncryptionScope {
     pub bytes: u64,
 }
 
-/// On-disk layout used for folder files. Existing folders in another
-/// format remain readable and are converted lazily on the next write.
+/// On-disk layout used for folder files. Choosing a format immediately
+/// converts every folder atomically via [`Store::convert_storage_format`] and
+/// removes other format files; legacy folders in another format remain
+/// readable until converted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum StorageFormat {
     /// One compressed Apache Parquet file per folder without extra columns.

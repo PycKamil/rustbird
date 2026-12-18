@@ -202,8 +202,7 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
 - Settings is a full main pane (Appearance, accounts, sync, storage,
   profile import/export, backup), with Reset layout / Reset columns controls
   and persistence of pane/column widths, selected account/folder/message,
-  sorting, threaded collapse state, scroll positions and window size/position. Backups export either standalone (key embedded)
-  or with a separate key file; exports are opaque binary with no
+  sorting, threaded collapse state, scroll positions and window size/position. Backup offers **Export single file** (one encrypted file with the key embedded; convenient but less safe) and **Export and key** (the backup plus a separate one-time key; safer, and the two are not the same — store the key apart); exports are opaque binary with no
   identifying header/extension and Save As suggests a random alphanumeric
   name of random length so a found file does not reveal what it is. Stored
   mail defaults to Parquet + DuckDB (queryable header columns) and can be
@@ -211,7 +210,10 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   CAS + lossless recompression (content-addressed, deduplicated compressed
   blobs), Message files (one .eml per message) or Mbox (Thunderbird-compatible
   single file per folder), encrypted at rest with AES-256-GCM (or AES-128-GCM /
-  None selectable in Storage). Keys use envelope encryption: a rotatable master
+  None selectable in Storage). Choosing a format immediately converts every
+  folder atomically with rollback protection and removes the other format's
+  files, so only the selected database format is kept while the app is open.
+  Keys use envelope encryption: a rotatable master
   key wraps a data-encryption key, so the padlock beside Move To rotates the
   master key near-instantly without rewriting mail; Storage also offers a full
   re-encrypt/repair pass with live per-folder progress, last-rotation metadata,
@@ -341,8 +343,9 @@ $RUSTBIRD_HOME/
 
 Each logical folder is one file (`.parquet`, `.sqlite`, `.cas`, `.mbox` or a
 `.maildir/` directory of `.eml` files), chosen in Settings -> Storage
-(default: Parquet + DuckDB).
-Writes are atomic and encrypted at rest with the profile's store key
+(default: Parquet + DuckDB). Choosing a format immediately converts every
+folder atomically and removes the other format files, leaving only one
+database format. Writes are atomic and encrypted at rest with the profile's store key
 (AES-256-GCM by default). Legacy Maildir folders are migrated automatically;
 mbox import/export is supported for migration from Thunderbird's default
 mbox folders.
