@@ -1574,6 +1574,13 @@ pub struct KeyRotation {
     pub envelope_only: bool,
 }
 
+/// Result of converting every folder to a newly chosen storage format.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FormatConversion {
+    pub folders: usize,
+    pub messages: usize,
+}
+
 #[derive(Debug)]
 struct CachedFolder {
     fingerprint: FolderFingerprint,
@@ -1639,6 +1646,107 @@ impl Store {
 
     pub fn storage_format(&self) -> StorageFormat {
         StorageFormat::from_code(self.storage_format.load(Ordering::Relaxed))
+    }
+
+    /// Convert every folder to `new_format` right now and remove all other
+    /// format files, so the store keeps exactly one database format while the
+    /// app is open. Writes use atomic temp+rename; old files are removed only
+    /// after every folder converted, and a failure rolls back newly written
+    /// target files.
+    pub fn convert_storage_format(
+        &self,
+        new_format: StorageFormat,
+    ) -> StoreResult<FormatConversion> {
+        let _guard = self.io_lock.write().unwrap_or_else(|p| p.into_inner());
+        let folders = self.list_folders_locked()?;
+        let key = self.current_key();
+        let mode = self.encryption_mode();
+        let mut converted: Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> = Vec::new();
+        let mut messages = 0usize;
+        let result: StoreResult<()> = (|| {
+            for folder in &folders {
+                let (format, path) = match self.resolve_folder(folder) {
+                    Ok(v) => v,
+                    Err(StoreError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let target = self.folder_path_for(folder, new_format)?;
+                let others: Vec<PathBuf> = self
+                    .folder_paths(folder)?
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .filter(|p| p != &target && p.exists())
+                    .collect();
+                if format == new_format && others.is_empty() {
+                    // Already only in the target format.
+                    continue;
+                }
+                let rows = self.read_rows_format_locked(format, &path, true)?;
+                messages += rows.len();
+                let mut backup: Option<PathBuf> = None;
+                if target.exists() {
+                    let b = target.with_file_name(format!(
+                        "{}.old-{}",
+                        target
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "folder".into()),
+                        unique_name()
+                    ));
+                    std::fs::rename(&target, &b)?;
+                    backup = Some(b);
+                }
+                let wk = match mode {
+                    EncryptionMode::None => None,
+                    mode => Some((&key, mode)),
+                };
+                if let Err(e) = self.write_rows_format_at(new_format, &target, &rows, wk) {
+                    if let Some(b) = backup {
+                        if target.exists() {
+                            Self::remove_folder_path(&target);
+                        }
+                        let _ = std::fs::rename(&b, &target);
+                    }
+                    return Err(e);
+                }
+                converted.push((target, others, backup));
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                let converted_folders = converted.len();
+                for (target, others, backup) in converted {
+                    for old in others {
+                        if old != target {
+                            Self::remove_folder_path(&old);
+                        }
+                    }
+                    if let Some(b) = backup {
+                        Self::remove_folder_path(&b);
+                    }
+                }
+                self.storage_format
+                    .store(new_format.code(), Ordering::Relaxed);
+                self.invalidate_all_cache();
+                Ok(FormatConversion {
+                    folders: converted_folders,
+                    messages,
+                })
+            }
+            Err(e) => {
+                for (target, _, backup) in converted.into_iter().rev() {
+                    if let Some(b) = backup {
+                        Self::remove_folder_path(&target);
+                        let _ = std::fs::rename(&b, &target);
+                    } else if target.exists() {
+                        Self::remove_folder_path(&target);
+                    }
+                }
+                self.invalidate_all_cache();
+                Err(e)
+            }
+        }
     }
 
     fn invalidate_all_cache(&self) {
@@ -2621,6 +2729,10 @@ impl Store {
     /// Folder names (display form, without leading dot), Inbox first.
     pub fn list_folders(&self) -> StoreResult<Vec<String>> {
         let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+        self.list_folders_locked()
+    }
+
+    fn list_folders_locked(&self) -> StoreResult<Vec<String>> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut names: Vec<String> = Vec::new();
         if self.folder_exists(FOLDER_INBOX) {
@@ -4861,6 +4973,73 @@ mod tests {
             .unwrap()
             .windows(12)
             .any(|w| w == b"secret mbox "));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn choosing_a_storage_format_replaces_every_other_database_immediately() {
+        let root = temp_root("atomic-format");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let first = raw("first atomic", "alice@example.com");
+        let second = raw("second atomic", "bob@example.com");
+        let third = raw("third atomic", "carol@example.com");
+        let k1 = s.add_message("Inbox", &first, Flags::SEEN).unwrap();
+        let k2 = s.add_message("Inbox", &second, Flags::FLAGGED).unwrap();
+        s.create_folder("Projects/2026").unwrap();
+        let k3 = s
+            .add_message("Projects/2026", &third, Flags::DRAFT)
+            .unwrap();
+
+        for format in [
+            StorageFormat::Parquet,
+            StorageFormat::Folder,
+            StorageFormat::Mbox,
+            StorageFormat::Sqlite,
+            StorageFormat::Cas,
+            StorageFormat::ParquetDuckDb,
+            StorageFormat::Parquet,
+        ] {
+            let conv = s.convert_storage_format(format).unwrap();
+            assert!(conv.folders >= 3, "{format:?}: {conv:?}");
+            assert!(conv.messages >= 3, "{format:?}: {conv:?}");
+            assert_eq!(s.storage_format(), format);
+            assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
+            assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
+            assert_eq!(s.read_raw("Inbox", &k2).unwrap(), second);
+            assert!(s
+                .list_messages("Inbox")
+                .unwrap()
+                .iter()
+                .any(|m| m.id == k2 && m.flags.contains(Flags::FLAGGED)));
+            assert_eq!(s.read_raw("Projects/2026", &k3).unwrap(), third);
+            for folder in ["Inbox", "Projects/2026", "Sent"] {
+                let target = s.folder_path_for(folder, format).unwrap();
+                assert!(target.exists(), "{format:?}: missing {}", target.display());
+                for (_, path) in s.folder_paths(folder).unwrap() {
+                    if path != target {
+                        assert!(
+                            !path.exists(),
+                            "{format:?}: leftover {} for {}",
+                            path.display(),
+                            folder
+                        );
+                    }
+                }
+            }
+            for entry in std::fs::read_dir(&root).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".old-"), "leftover backup {name}");
+            }
+        }
+
+        // Re-selecting the active format also cleans up stale duplicate files.
+        let stale = root.join("Inbox.mbox");
+        std::fs::copy(root.join("Inbox.parquet"), &stale).unwrap();
+        let conv = s.convert_storage_format(StorageFormat::Parquet).unwrap();
+        assert!(conv.folders >= 1);
+        assert!(!stale.exists());
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -555,6 +555,7 @@ pub struct DesignApp {
     pub rotation_progress: Option<Arc<rustbird_store::KeyRotationProgress>>,
     pub key_export_note: Option<String>,
     pub startup_notice: Option<String>,
+    pub pending_storage_format: Option<StorageFormat>,
     pub layout_dirty: bool,
     pub idle_rx: Option<Receiver<()>>,
     pub startup_rx: Option<Receiver<StartupData>>,
@@ -755,6 +756,7 @@ impl DesignApp {
             rotation_progress: None,
             key_export_note: None,
             startup_notice,
+            pending_storage_format: None,
             layout_dirty: false,
             idle_rx: None,
             startup_rx: None,
@@ -2157,6 +2159,44 @@ impl DesignApp {
         self.start_poll(cx);
     }
 
+    /// Immediately convert every folder to a chosen storage format and remove
+    /// the old format's files. Runs in the background while the app stays open;
+    /// the store I/O lock keeps readers/writers consistent during the swap.
+    pub fn change_storage_format(&mut self, format: StorageFormat, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            self.set_status("Wait for the current operation to finish");
+            return;
+        }
+        let (tx, rx) = channel::<PendingResult>();
+        let store = self.store.clone();
+        thread::spawn(move || {
+            let text = match store.convert_storage_format(format) {
+                Ok(c) if c.folders == 0 => {
+                    "OK: Storage format unchanged; no duplicate format files were found".to_string()
+                }
+                Ok(c) => format!(
+                    "OK: Storage format replaced: converted {} folder(s), {} message(s) and removed old format files",
+                    c.folders, c.messages
+                ),
+                Err(e) => format!("ERR: Storage format conversion failed: {}", e),
+            };
+            let _ = tx.send(PendingResult {
+                text,
+                new_mail: Vec::new(),
+                notify: false,
+                sync_account: None,
+                sync_errors: Vec::new(),
+                attempted_accounts: Vec::new(),
+                details: Vec::new(),
+            });
+        });
+        self.pending = Some(rx);
+        self.pending_storage_format = Some(format);
+        self.pending_label = "Converting storage format.".to_string();
+        self.set_status("Converting all folders to the new storage format...");
+        self.start_poll(cx);
+    }
+
     /// Jump from a folder-pane/status error indicator to the account
     /// settings where the problem can be fixed.
     pub fn open_account_problem(&mut self, account_id: Option<&str>, cx: &mut Context<Self>) {
@@ -2607,6 +2647,10 @@ impl DesignApp {
                 }
                 let is_ok = res.text.starts_with("OK:");
                 if let Some(rest) = res.text.strip_prefix("OK:") {
+                    if let Some(fmt) = self.pending_storage_format.take() {
+                        self.settings.storage_format = fmt;
+                        self.save_settings();
+                    }
                     self.set_status(rest.trim().to_string());
                     if !res.attempted_accounts.is_empty() {
                         self.profile = Profile::load(&self.profile_dir);
@@ -2615,6 +2659,7 @@ impl DesignApp {
                         self.kick_gloda_reconcile();
                     }
                 } else {
+                    self.pending_storage_format = None;
                     let raw = res.text.strip_prefix("ERR:").unwrap_or(&res.text);
                     let err = raw.split(" ERR:").last().unwrap_or(raw).trim().to_string();
                     self.set_status(format!("Failed: {}", err));
@@ -2631,6 +2676,7 @@ impl DesignApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
                 self.pending_label.clear();
+                self.pending_storage_format = None;
                 self.rotation_progress = None;
                 true
             }

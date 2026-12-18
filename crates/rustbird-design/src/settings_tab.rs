@@ -1866,7 +1866,7 @@ impl DesignApp {
                                     .pb(px(4.0))
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Mail stays readable when switching formats and is converted the next time it is saved."),
+                                    .child("Choosing a format immediately converts every folder and removes the other format's files."),
                             )
                             .child(self.storage_option(
                                 "storage-cas",
@@ -1874,12 +1874,8 @@ impl DesignApp {
                                 "",
                                 storage_format == StorageFormat::Cas,
                                 cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Cas;
-                                    app.store.set_storage_format(StorageFormat::Cas);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
+                                |app, cx| {
+                                    app.change_storage_format(StorageFormat::Cas, cx);
                                 },
                             ))
                             .child(self.storage_option(
@@ -1888,12 +1884,8 @@ impl DesignApp {
                                 "",
                                 storage_format == StorageFormat::Parquet,
                                 cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Parquet;
-                                    app.store.set_storage_format(StorageFormat::Parquet);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
+                                |app, cx| {
+                                    app.change_storage_format(StorageFormat::Parquet, cx);
                                 },
                             ))
                             .child(self.storage_option(
@@ -1902,12 +1894,8 @@ impl DesignApp {
                                 "",
                                 storage_format == StorageFormat::ParquetDuckDb,
                                 cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::ParquetDuckDb;
-                                    app.store.set_storage_format(StorageFormat::ParquetDuckDb);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
+                                |app, cx| {
+                                    app.change_storage_format(StorageFormat::ParquetDuckDb, cx);
                                 },
                             ))
                             .child(self.storage_option(
@@ -1916,12 +1904,8 @@ impl DesignApp {
                                 "",
                                 storage_format == StorageFormat::Mbox,
                                 cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Mbox;
-                                    app.store.set_storage_format(StorageFormat::Mbox);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
+                                |app, cx| {
+                                    app.change_storage_format(StorageFormat::Mbox, cx);
                                 },
                             ))
                             .child(self.storage_option(
@@ -1930,12 +1914,8 @@ impl DesignApp {
                                 "",
                                 storage_format == StorageFormat::Folder,
                                 cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Folder;
-                                    app.store.set_storage_format(StorageFormat::Folder);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
+                                |app, cx| {
+                                    app.change_storage_format(StorageFormat::Folder, cx);
                                 },
                             ))
                             .child(self.storage_option(
@@ -1944,12 +1924,8 @@ impl DesignApp {
                                 "",
                                 storage_format == StorageFormat::Sqlite,
                                 cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Sqlite;
-                                    app.store.set_storage_format(StorageFormat::Sqlite);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
+                                |app, cx| {
+                                    app.change_storage_format(StorageFormat::Sqlite, cx);
                                 },
                             ))                    )
                     .child(
