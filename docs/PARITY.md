@@ -82,6 +82,7 @@ by design or pending.
 | Item | Status | Notes |
 |---|---|---|
 | Desktop GUI: three-pane mail window, compose/account/address-book dialogs | Done | Native GPUI (`rustbird-gui`) replaces the XUL tab; same profile/Maildir as the CLI |
+| Threaded message list (thread pane threads) | Done | Strict threading from `References:`/`In-Reply-To:` (`rustbird_core::threads`, no subject matching, like Thunderbird's default); a reply whose parent is missing hangs off its nearest present ancestor, and replies sharing a missing origin group together; threads sort by newest message; collapsed threads show the reply count and any-unread state; → / ← and View › Expand/Collapse All Threads; View › Threaded turns it off (persisted). Threads stay within one folder; search results are flat |
 | CLI with `--json`, plus three-pane terminal UI | Done | Scriptable; ids may be unique prefixes of the Maildir key |
 | Rendered HTML mail | Done | Sanitized rich-text rendering of the `text/html` part (`<head>`/`<style>`/`<script>`/hidden preheaders dropped, `cid:` images inlined, remote images blocked until requested); plain-text-only mail stays plain; persisted "View as plain text" override (reading pane + Settings) |
 | Background sync (biff) + new-mail notifications | Done | Timer check of every account (Settings: Off/5/10/15/30/60 min); new mail raises a macOS notification (fixed identifier, replaces rather than stacks); IDLE push and startup sync notify, manual Get Messages stays quiet |

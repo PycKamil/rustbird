@@ -16,12 +16,14 @@
 // Release builds on Windows are GUI-subsystem apps (no console window).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accounts_view;
 mod calendar_view;
 mod compose;
 mod filters_view;
 mod html_view;
 mod remote_images;
 mod tags_view;
+mod thread_list;
 
 // GPUI Kit re-exports GPUI at its root; aliasing it as `gpui` keeps every
 // existing `gpui::` path (and GPUI macro output) resolving to Kit's GPUI.
@@ -50,7 +52,7 @@ use rustbird_app::sync::{CalendarSync, SyncEvent, SyncOptions};
 use rustbird_calendar::{imip, CalendarEvent, CalendarStore, StoredCalendar};
 use rustbird_core::*;
 use rustbird_store::Store;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -112,6 +114,9 @@ mod cmd {
             FindInFolder,
             TogglePlainText,
             ToggleHtmlSource,
+            ToggleThreads,
+            ExpandAllThreads,
+            CollapseAllThreads,
             ShowMail,
             ShowCalendar,
             GetNewMail,
@@ -179,6 +184,7 @@ struct MenuState {
     view: AppView,
     plain_text: bool,
     html_source: bool,
+    threaded: bool,
 }
 
 /// The macOS menu bar, laid out like Apple Mail's. Rarely used commands
@@ -225,6 +231,10 @@ fn app_menus(st: MenuState) -> Vec<gpui::Menu> {
             MenuItem::separator(),
             MenuItem::action("Plain Text Only", cmd::TogglePlainText).checked(st.plain_text),
             MenuItem::action("HTML Source", cmd::ToggleHtmlSource).checked(st.html_source),
+            MenuItem::separator(),
+            MenuItem::action("Threaded", cmd::ToggleThreads).checked(st.threaded),
+            MenuItem::action("Expand All Threads", cmd::ExpandAllThreads),
+            MenuItem::action("Collapse All Threads", cmd::CollapseAllThreads),
         ]),
         Menu::new("Mailbox").items([
             MenuItem::action("Get New Mail", cmd::GetNewMail),
@@ -258,7 +268,7 @@ fn app_menus(st: MenuState) -> Vec<gpui::Menu> {
 
 // ------------------------------------------------------------------ layout
 /// Fixed pane widths in logical px. One source for the layout and for the
-/// text-fit budgets (`ellipsize`/`wrap_line`) that must agree with it. The
+/// text-fit budgets (`ellipsize`) that must agree with it. The
 /// reading pane takes the surplus.
 const RAIL_W: f32 = 68.0;
 const FOLDER_PANE_W: f32 = 220.0;
@@ -506,13 +516,24 @@ struct AccountForm {
     smtp_user: String,
     smtp_sec: Security,
     password_env: String,
-    password_keychain: String,
     password: String,
     oauth_client_id: String,
     oauth_secret_env: String,
     exclude_folders: String,
     signature: String,
     error: String,
+    /// Field the error belongs to; `None` shows it in the footer.
+    error_field: Option<FieldId>,
+    /// Id of the account being edited; `None` adds a new one.
+    editing: Option<String>,
+    /// Keychain entry the edited account already uses (blank password
+    /// field = keep it).
+    saved_keychain: Option<String>,
+    /// Incoming protocol shown: POP3 instead of IMAP.
+    incoming_pop3: bool,
+    /// Browser (OAuth) sign-in instead of a password.
+    use_oauth: bool,
+    show_advanced: bool,
 }
 
 /// OAuth provider implied by the form's servers: Microsoft-hosted
@@ -525,14 +546,6 @@ fn form_oauth_provider(f: &AccountForm) -> OAuthProvider {
         .unwrap_or("");
     // Strip an optional ":port".
     OAuthProvider::for_host(host.rsplit_once(':').map_or(host, |(h, _)| h))
-}
-
-fn sec_label(s: Security) -> &'static str {
-    match s {
-        Security::Plain => "Plain",
-        Security::StartTls => "STARTTLS",
-        Security::Tls => "SSL/TLS",
-    }
 }
 
 fn endpoint(hostport: &str, default_port: u16) -> (String, u16) {
@@ -877,62 +890,11 @@ fn char_em(c: char) -> f32 {
 /// possible, hard-break overlong tokens (URLs, base64). GPUI text in this
 /// flex/scroll layout does not reliably wrap on its own, so the reading
 /// pane wraps by measured pane width instead. Tabs expand to 4 spaces.
-fn wrap_line(line: &str, max_em: f32) -> Vec<String> {
-    let mut expanded = String::with_capacity(line.len());
-    for c in line.chars() {
-        if c == '\t' {
-            expanded.push_str("    ");
-        } else {
-            expanded.push(c);
-        }
-    }
-    let chars: Vec<char> = expanded.chars().collect();
-    if chars.iter().map(|&c| char_em(c)).sum::<f32>() <= max_em {
-        return vec![expanded];
-    }
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let mut width = 0.0f32;
-        let mut end = start;
-        while end < chars.len() {
-            let w = char_em(chars[end]);
-            if width + w > max_em && end > start {
-                break;
-            }
-            width += w;
-            end += 1;
-        }
-        if end == chars.len() {
-            out.push(chars[start..].iter().collect());
-            break;
-        }
-        let mut brk = None;
-        for i in (start + 1..end).rev() {
-            if chars[i].is_whitespace() && chars[start..i].iter().any(|c| !c.is_whitespace()) {
-                brk = Some(i);
-                break;
-            }
-        }
-        match brk {
-            Some(i) => {
-                out.push(chars[start..i].iter().collect());
-                start = i + 1;
-                while start < chars.len() && chars[start] == ' ' {
-                    start += 1;
-                }
-            }
-            None => {
-                out.push(chars[start..end].iter().collect());
-                start = end;
-            }
-        }
-    }
-    if out.is_empty() {
-        vec![String::new()]
-    } else {
-        out
-    }
+/// Escape text for embedding in the reading pane's HTML views.
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Ellipsize `s` to fit `max_em` (char_em model), appending `…` when cut.
@@ -988,7 +950,6 @@ enum FieldId {
     OauthSecretEnv,
     ExcludeFolders,
     AcctSignature,
-    AcctPasswordKeychain,
     AcctPassword,
     CalNewName,
     NewFolderName,
@@ -1008,7 +969,7 @@ enum FieldId {
 }
 
 impl FieldId {
-    const SINGLE_LINE: [FieldId; 32] = [
+    const SINGLE_LINE: [FieldId; 31] = [
         FieldId::Search,
         FieldId::ComposeTo,
         FieldId::ComposeCc,
@@ -1035,7 +996,6 @@ impl FieldId {
         FieldId::CalTitle,
         FieldId::CalDate,
         FieldId::AcctSignature,
-        FieldId::AcctPasswordKeychain,
         FieldId::AcctPassword,
         FieldId::CalStart,
         FieldId::CalEnd,
@@ -1052,21 +1012,16 @@ impl FieldId {
             FieldId::ContactName => "Name",
             FieldId::ContactEmail => "Email",
             FieldId::ContactPhone => "Phone",
+            FieldId::AcctName => "Jane Doe",
             FieldId::AcctEmail => "you@example.com",
-            FieldId::ImapHost => "mail.example.com:993",
-            FieldId::Pop3Host => "mail.example.com:995",
-            FieldId::SmtpHost => "mail.example.com:465",
-            FieldId::PasswordEnv => "e.g. MYMAIL_PW (never stored)",
-            FieldId::OauthClientId => {
-                "client ID (blank = GOOGLE_/MICROSOFT_OAUTH_CLIENT_ID env/.env)"
-            }
-            FieldId::OauthSecretEnv => {
-                "secret env var (Google default GOOGLE_OAUTH_SECRET; Microsoft: blank)"
-            }
-            FieldId::ExcludeFolders => "[Gmail]/All Mail, Spam (comma-separated)",
-            FieldId::AcctSignature => "signature text (\\n = line break, blank = none)",
-            FieldId::AcctPasswordKeychain => "keychain account name (blank = use env var)",
-            FieldId::AcctPassword => "password (stored only in the system keychain)",
+            FieldId::ImapHost => "imap.example.com",
+            FieldId::Pop3Host => "pop.example.com",
+            FieldId::SmtpHost => "smtp.example.com",
+            FieldId::ImapUser | FieldId::Pop3User | FieldId::SmtpUser => "Same as email address",
+            FieldId::PasswordEnv => "e.g. MAIL_PASSWORD",
+            FieldId::OauthClientId | FieldId::OauthSecretEnv => "Default",
+            FieldId::ExcludeFolders => "e.g. [Gmail]/All Mail, Spam",
+            FieldId::AcctSignature => "Optional",
             FieldId::CalNewName => "New calendar…",
             FieldId::NewFolderName => "Folder name (use / to nest)",
             FieldId::CalTitle => "Add a title",
@@ -1203,6 +1158,9 @@ struct GuiSettings {
     /// Loopback port for the MCP HTTP server (`mcp_port` in settings.json).
     #[serde(default = "default_mcp_port")]
     mcp_port: u16,
+    /// Message list grouped into conversation threads (View › Threaded).
+    #[serde(default = "default_junk_enabled")]
+    threaded: bool,
 }
 
 /// Top-level section shown in the main window (picked in the nav rail).
@@ -1230,6 +1188,7 @@ impl Default for GuiSettings {
             view: AppView::Mail,
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
+            threaded: true,
         }
     }
 }
@@ -1384,12 +1343,26 @@ struct RustbirdApp {
     folders: Vec<FolderInfo>,
     selected_folder: String,
     metas: Vec<MessageMeta>,
+    /// Threads of `metas` (empty = flat list; see thread_list).
+    threads: Vec<rustbird_core::threads::Thread>,
+    /// `metas` index → `threads` index.
+    thread_of: Vec<usize>,
+    /// Visible message-list rows.
+    rows: Vec<thread_list::ListRow>,
+    /// Root message ids of expanded threads.
+    expanded_threads: HashSet<String>,
     selected_id: Option<String>,
     message: Option<Message>,
     search: String,
     status: String,
     compose: Option<ComposeState>,
     show_accounts: bool,
+    accounts_page: accounts_view::AccountsPage,
+    /// Account id awaiting the "Remove …?" confirmation.
+    confirm_remove_account: Option<String>,
+    /// A browser sign-in started from Settings › Accounts is running.
+    account_signin_active: bool,
+    account_signin_provider: OAuthProvider,
     show_addrbook: bool,
     /// Message Filters dialog (list, or the editor when `filter_editing`).
     show_filters: bool,
@@ -1538,6 +1511,10 @@ impl RustbirdApp {
             folders: Vec::new(),
             selected_folder: FOLDER_INBOX.to_string(),
             metas: Vec::new(),
+            threads: Vec::new(),
+            thread_of: Vec::new(),
+            rows: Vec::new(),
+            expanded_threads: HashSet::new(),
             selected_id: None,
             message: None,
             search: String::new(),
@@ -1567,12 +1544,11 @@ impl RustbirdApp {
             applied_mode: None,
             dock_badge: None,
             show_html_source: false,
-            account_form: AccountForm {
-                imap_sec: Security::Tls,
-                pop3_sec: Security::Tls,
-                smtp_sec: Security::StartTls,
-                ..Default::default()
-            },
+            account_form: AccountForm::blank(),
+            accounts_page: Default::default(),
+            confirm_remove_account: None,
+            account_signin_active: false,
+            account_signin_provider: OAuthProvider::Google,
             addr_search: String::new(),
             contact_name: String::new(),
             contact_email: String::new(),
@@ -1777,17 +1753,19 @@ impl RustbirdApp {
     /// and the new first message still needs loading.
     fn apply_metas_inner(&mut self, metas: Vec<MessageMeta>) -> bool {
         self.metas = metas;
+        self.rebuild_threads();
         let still = self
             .selected_id
             .as_ref()
             .map(|id| self.metas.iter().any(|m| &m.id == id))
             .unwrap_or(false);
         if !still {
-            self.selected_id = self.metas.first().map(|m| m.id.clone());
+            self.selected_id = self.rows.first().map(|r| self.metas[r.meta].id.clone());
             self.message = None;
             self.reading_cache = None;
             return self.selected_id.is_some();
         }
+        self.reveal_selected();
         false
     }
 
@@ -1873,6 +1851,7 @@ impl RustbirdApp {
 
     fn select_message(&mut self, id: &str) {
         self.selected_id = Some(id.to_string());
+        self.reveal_selected();
         self.load_selected(self.settings.mark_read_on_open);
     }
 
@@ -2158,8 +2137,8 @@ impl RustbirdApp {
 
     fn compose_new(&mut self) {
         if self.profile.accounts.is_empty() {
-            self.show_accounts = true;
-            self.set_status("Add an account first (Account Settings)");
+            self.open_add_account();
+            self.set_status("Add an account first");
             return;
         }
         self.compose = Some(ComposeState::new(self.default_account_id()));
@@ -2473,6 +2452,7 @@ impl RustbirdApp {
                     self.push_requested = true;
                 }
                 if let Some(rest) = res.text.strip_prefix("OK:") {
+                    self.account_signin_finished(Ok(()));
                     if was_sync {
                         self.last_sync_at = Some(now_ts());
                     }
@@ -2493,6 +2473,7 @@ impl RustbirdApp {
                         .trim()
                         .to_string();
                     self.set_status(format!("Failed: {}", err));
+                    self.account_signin_finished(Err(err.clone()));
                     if was_sending {
                         if let Some(c) = &mut self.compose {
                             c.error = err;
@@ -2514,6 +2495,7 @@ impl RustbirdApp {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
+                self.account_signin_active = false;
                 self.pending_quiet = false;
                 self.pending_label.clear();
                 true
@@ -2603,8 +2585,8 @@ impl RustbirdApp {
             return;
         }
         if self.profile.accounts.is_empty() {
-            self.show_accounts = true;
-            self.set_status("No accounts configured — add one in Account Settings");
+            self.open_add_account();
+            self.set_status("No accounts yet. Add one to get messages.");
             return;
         }
         let (tx, rx) = channel::<PendingResult>();
@@ -2660,7 +2642,7 @@ impl RustbirdApp {
             .cloned()
             .or_else(|| self.profile.accounts.first().cloned())
         else {
-            self.show_accounts = true;
+            self.open_add_account();
             return;
         };
         // Build (resolving attachment bytes) under an immutable borrow;
@@ -2716,7 +2698,7 @@ impl RustbirdApp {
             ComposeAction::Send => {
                 if account.smtp.is_none() {
                     if let Some(c) = &mut self.compose {
-                        c.error = "Account has no SMTP server configured. Add one in Account Settings, or Save Draft.".into();
+                        c.error = "Account has no SMTP server configured. Add one in Settings › Accounts, or save a draft.".into();
                     }
                     return;
                 }
@@ -2962,115 +2944,6 @@ impl RustbirdApp {
         }
     }
 
-    fn add_account_from_form(&mut self) {
-        let f = &self.account_form;
-        let email = f.email.trim().to_string();
-        if !email.contains('@') {
-            self.account_form.error = "Enter a valid email address.".into();
-            return;
-        }
-        let mut imap = server_from(
-            &f.imap_host,
-            &f.imap_user,
-            f.imap_sec,
-            if f.imap_sec == Security::Tls {
-                993
-            } else {
-                143
-            },
-            &f.password_env,
-        );
-        let mut pop3 = server_from(
-            &f.pop3_host,
-            &f.pop3_user,
-            f.pop3_sec,
-            if f.pop3_sec == Security::Tls {
-                995
-            } else {
-                110
-            },
-            &f.password_env,
-        );
-        let mut smtp = server_from(
-            &f.smtp_host,
-            &f.smtp_user,
-            f.smtp_sec,
-            if f.smtp_sec == Security::Tls {
-                465
-            } else {
-                587
-            },
-            &f.password_env,
-        );
-        if imap.is_none() && pop3.is_none() && smtp.is_none() {
-            self.account_form.error = "Enter at least one server (IMAP, POP3, or SMTP).".into();
-            return;
-        }
-        if !f.oauth_client_id.trim().is_empty() {
-            // Provider follows the servers (Microsoft-hosted → Microsoft).
-            let provider = form_oauth_provider(f);
-            if f.oauth_secret_env.trim().is_empty() && provider == OAuthProvider::Google {
-                self.account_form.error = "OAuth client ID needs the secret env var name.".into();
-                return;
-            }
-            let oauth = OAuthConfig {
-                provider,
-                client_id: f.oauth_client_id.trim().to_string(),
-                client_secret_env: f.oauth_secret_env.trim().to_string(),
-            };
-            for c in [&mut imap, &mut pop3, &mut smtp].into_iter().flatten() {
-                c.oauth = Some(oauth.clone());
-            }
-        }
-        let exclude_folders: Vec<String> = f
-            .exclude_folders
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !f.password_keychain.trim().is_empty() {
-            let label = f.password_keychain.trim().to_string();
-            if f.password.is_empty() {
-                self.account_form.error = "Enter the password to store in the Keychain.".into();
-                return;
-            }
-            match keychain_set(&label, &f.password) {
-                Ok(()) => {
-                    for c in [&mut imap, &mut pop3, &mut smtp].into_iter().flatten() {
-                        c.password_keychain = Some(label.clone());
-                    }
-                }
-                Err(e) => {
-                    self.account_form.error = format!("Keychain store failed: {}", e);
-                    return;
-                }
-            }
-        }
-        let id = email.split('@').next().unwrap_or("account").to_string();
-        let acc = Account {
-            id: id.clone(),
-            name: if f.name.trim().is_empty() {
-                email.clone()
-            } else {
-                f.name.trim().to_string()
-            },
-            email,
-            imap,
-            pop3,
-            smtp,
-            signature: sig_from_form(&f.signature),
-            sync_exclude_folders: exclude_folders,
-        };
-        let id = self.profile.upsert_account(acc);
-        match self.profile.save(&self.profile_dir) {
-            Ok(()) => {
-                self.account_form.error.clear();
-                self.set_status(format!("Account {} saved", id));
-            }
-            Err(e) => self.account_form.error = format!("Save failed: {}", e),
-        }
-    }
-
     fn start_oauth_signin(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
@@ -3111,18 +2984,23 @@ impl RustbirdApp {
             })
         };
         let mut cfgs: Vec<ServerConfig> = Vec::new();
-        if let Some(c) = mk(&f.imap_host, &user_or_email(&f.imap_user), f.imap_sec, 993) {
+        use accounts_view::{default_port, Proto};
+        let (in_host, in_user, in_sec, in_proto) = if f.incoming_pop3 {
+            (&f.pop3_host, &f.pop3_user, f.pop3_sec, Proto::Pop3)
+        } else {
+            (&f.imap_host, &f.imap_user, f.imap_sec, Proto::Imap)
+        };
+        let in_port = default_port(in_proto, in_sec);
+        if let Some(c) = mk(in_host, &user_or_email(in_user), in_sec, in_port) {
             cfgs.push(c);
         }
-        if let Some(c) = mk(&f.pop3_host, &user_or_email(&f.pop3_user), f.pop3_sec, 995) {
-            cfgs.push(c);
-        }
-        if let Some(c) = mk(&f.smtp_host, &user_or_email(&f.smtp_user), f.smtp_sec, 465) {
+        let smtp_user = user_or_email(&f.smtp_user);
+        let smtp_port = default_port(Proto::Smtp, f.smtp_sec);
+        if let Some(c) = mk(&f.smtp_host, &smtp_user, f.smtp_sec, smtp_port) {
             cfgs.push(c);
         }
         if cfgs.is_empty() {
-            self.account_form.error =
-                "Enter at least one server host above before signing in.".into();
+            self.account_form.error = "Enter the mail servers before signing in.".into();
             return;
         }
         let secret = match rustbird_proto::oauth::resolve_client_secret(&cfgs[0], &self.profile_dir)
@@ -3252,7 +3130,6 @@ impl RustbirdApp {
             FieldId::OauthSecretEnv => &self.account_form.oauth_secret_env,
             FieldId::ExcludeFolders => &self.account_form.exclude_folders,
             FieldId::AcctSignature => &self.account_form.signature,
-            FieldId::AcctPasswordKeychain => &self.account_form.password_keychain,
             FieldId::AcctPassword => &self.account_form.password,
             FieldId::CalNewName => &self.cal_new_name,
             FieldId::NewFolderName => &self.new_folder_name,
@@ -3295,7 +3172,6 @@ impl RustbirdApp {
             FieldId::OauthSecretEnv => &mut self.account_form.oauth_secret_env,
             FieldId::ExcludeFolders => &mut self.account_form.exclude_folders,
             FieldId::AcctSignature => &mut self.account_form.signature,
-            FieldId::AcctPasswordKeychain => &mut self.account_form.password_keychain,
             FieldId::AcctPassword => &mut self.account_form.password,
             FieldId::CalNewName => &mut self.cal_new_name,
             FieldId::NewFolderName => &mut self.new_folder_name,
@@ -3351,6 +3227,8 @@ impl RustbirdApp {
             self.confirm_delete_folder = None;
         } else if self.show_new_folder {
             self.show_new_folder = false;
+        } else if self.show_accounts && self.accounts_back() {
+            // Remove confirmation or Accounts sub-page: back one level.
         } else if self.show_accounts {
             self.show_accounts = false;
         } else if self.show_addrbook {
@@ -3417,6 +3295,13 @@ impl RustbirdApp {
                     self.select_adjacent(if ks.key == "down" { 1 } else { -1 });
                     cx.notify();
                 }
+                // Thunderbird: → expands the selected thread, ← collapses.
+                "right" | "left" if !ks.modifiers.shift => {
+                    if self.thread_key(ks.key == "right") {
+                        self.scroll_to_selected();
+                        cx.notify();
+                    }
+                }
                 // Thunderbird tag keys: 1–9 toggle a tag, 0 removes all.
                 k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && !ks.modifiers.shift => {
                     self.tag_shortcut(k.as_bytes()[0] - b'0');
@@ -3435,21 +3320,21 @@ impl RustbirdApp {
     /// Move the selection `delta` rows through the visible list and keep
     /// it in view. With nothing selected, Down/Up start at the top.
     fn select_adjacent(&mut self, delta: isize) {
-        if self.metas.is_empty() {
+        if self.rows.is_empty() {
             return;
         }
         let current = self
             .selected_id
             .as_deref()
-            .and_then(|id| self.metas.iter().position(|m| m.id == id));
+            .and_then(|id| self.rows.iter().position(|r| self.metas[r.meta].id == id));
         let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, self.metas.len() as isize - 1) as usize,
+            Some(i) => (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
             None => 0,
         };
         if current == Some(next) {
             return;
         }
-        let id = self.metas[next].id.clone();
+        let id = self.metas[self.rows[next].meta].id.clone();
         self.select_message(&id);
         self.list_scroll
             .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
@@ -3466,6 +3351,7 @@ impl RustbirdApp {
             || self.show_about
             || self.show_new_folder
             || self.confirm_delete_folder.is_some()
+            || self.confirm_remove_account.is_some()
     }
 
     /// Install the menu bar when its labels or check marks change.
@@ -3474,6 +3360,7 @@ impl RustbirdApp {
             view: self.view,
             plain_text: self.settings.body_as_plain_text,
             html_source: self.show_html_source,
+            threaded: self.settings.threaded,
         };
         if self.menu_state != Some(st) {
             self.menu_state = Some(st);
@@ -3504,6 +3391,7 @@ impl RustbirdApp {
         let folder = self.selected_folder.clone();
         let deletable = mail && Self::can_delete_folder(&folder);
         let unread = mail && self.folder_unread(&folder) > 0;
+        let app_threaded = mail && self.settings.threaded && !self.threads.is_empty();
         root.key_context(MAIN_CONTEXT)
             // Always available.
             .on_action(cx.listener(|app, _: &cmd::About, _w, cx| {
@@ -3594,6 +3482,25 @@ impl RustbirdApp {
                     app.open_new_folder();
                     cx.notify();
                 }))
+                .on_action(cx.listener(|app, _: &cmd::ToggleThreads, _w, cx| {
+                    app.toggle_threaded();
+                    app.scroll_to_selected();
+                    cx.notify();
+                }))
+                .when(app_threaded, |d| {
+                    d.on_action(cx.listener(|app, _: &cmd::ExpandAllThreads, _w, cx| {
+                        app.set_all_threads_expanded(true);
+                        app.scroll_to_selected();
+                        cx.notify();
+                    }))
+                    .on_action(cx.listener(
+                        |app, _: &cmd::CollapseAllThreads, _w, cx| {
+                            app.set_all_threads_expanded(false);
+                            app.scroll_to_selected();
+                            cx.notify();
+                        },
+                    ))
+                })
                 .on_action(cx.listener(
                     |app, _: &cmd::TogglePlainText, _w, cx| {
                         app.settings.body_as_plain_text = !app.settings.body_as_plain_text;
@@ -3760,6 +3667,27 @@ impl RustbirdApp {
             self.create_folder_from_dialog();
         } else if field == FieldId::TagName {
             self.add_tag_from_settings();
+        } else if self.show_accounts
+            && self.accounts_page == accounts_view::AccountsPage::Form
+            && matches!(
+                field,
+                FieldId::AcctName
+                    | FieldId::AcctEmail
+                    | FieldId::ImapHost
+                    | FieldId::ImapUser
+                    | FieldId::Pop3Host
+                    | FieldId::Pop3User
+                    | FieldId::SmtpHost
+                    | FieldId::SmtpUser
+                    | FieldId::PasswordEnv
+                    | FieldId::OauthClientId
+                    | FieldId::OauthSecretEnv
+                    | FieldId::ExcludeFolders
+                    | FieldId::AcctSignature
+                    | FieldId::AcctPassword
+            )
+        {
+            self.save_account_form(cx);
         } else if self.show_event_editor
             && matches!(
                 field,
@@ -4041,35 +3969,6 @@ impl RustbirdApp {
             .into_any_element()
     }
 
-    fn security_picker(
-        &self,
-        current: Security,
-        prefix: &'static str,
-        cx: &mut Context<Self>,
-        set: impl Fn(&mut RustbirdApp, Security) + 'static + Copy,
-    ) -> gpui::AnyElement {
-        let mut row = div().flex().flex_row().gap_1();
-        for (sec, label) in [
-            (Security::Plain, "Plain"),
-            (Security::StartTls, "STARTTLS"),
-            (Security::Tls, "SSL/TLS"),
-        ] {
-            let id: &'static str = match (prefix, sec) {
-                ("imap", Security::Plain) => "sec-imap-plain",
-                ("imap", Security::StartTls) => "sec-imap-starttls",
-                ("imap", _) => "sec-imap-tls",
-                ("pop3", Security::Plain) => "sec-pop3-plain",
-                ("pop3", Security::StartTls) => "sec-pop3-starttls",
-                ("pop3", _) => "sec-pop3-tls",
-                ("smtp", Security::Plain) => "sec-smtp-plain",
-                ("smtp", Security::StartTls) => "sec-smtp-starttls",
-                _ => "sec-smtp-tls",
-            };
-            row =
-                row.child(self.chip(id, label, current == sec, cx, move |app, _cx| set(app, sec)));
-        }
-        row.into_any_element()
-    }
     /// Initials avatar. Accepts a bare name or a `Name <addr>` string;
     /// initials always come from the display name, never the `<`.
     fn avatar(&self, name: &str, size_px: f32) -> gpui::AnyElement {
@@ -4711,7 +4610,7 @@ impl RustbirdApp {
                     BtnStyle::Normal,
                     true,
                     cx,
-                    |app, _cx| app.show_accounts = true,
+                    |app, _cx| app.open_add_account(),
                 ))
         };
         col = col.child(
@@ -4726,11 +4625,19 @@ impl RustbirdApp {
         col.into_any_element()
     }
 
-    fn message_row(&self, idx: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn message_row(&self, row_ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
-        let m = &self.metas[idx];
+        let row_info = self.rows[row_ix];
+        let m = &self.metas[row_info.meta];
         let selected = self.selected_id.as_deref() == Some(m.id.as_str());
         let unread = m.is_unread();
+        // Root row of a thread with replies: count toggle, and while
+        // collapsed it stands for the whole thread (any unread, newest date).
+        let thread = self.thread_badge(row_info);
+        let collapsed = thread.filter(|t| !t.expanded);
+        let show_unread = unread || collapsed.is_some_and(|t| t.unread > 0);
+        let indent = f32::from(row_info.depth.min(thread_list::THREAD_MAX_INDENT))
+            * thread_list::THREAD_INDENT;
         let flagged = m.flags.contains(Flags::FLAGGED);
         let is_sent_like = matches!(
             special_folder(&m.folder),
@@ -4746,10 +4653,13 @@ impl RustbirdApp {
         // Text column width: list pane - 16 slot px - 20 row px - 60 fixed
         // (unread dot 8 + avatar 32 + two 10px gaps). Sender budget also
         // reserves the date label; subject budget reserves the marker
-        // icons. 0.92 factor covers char_em model error (see wrap_line use
-        // in the reading pane).
-        let text_px = LIST_PANE_W - 96.0;
-        let date_label = date_friendly(m.date.or(m.internal_date));
+        // icons. 0.92 factor covers char_em model error.
+        let toggle_px = if thread.is_some() { 44.0 } else { 0.0 };
+        let text_px = LIST_PANE_W - 96.0 - indent;
+        let date_label = date_friendly(match collapsed {
+            Some(t) => Some(t.latest),
+            None => m.date.or(m.internal_date),
+        });
         let date_px = date_label.chars().map(char_em).sum::<f32>() * 12.0;
         let sender_em = ((text_px - 8.0 - date_px) / 14.0 * 0.92).max(4.0);
         let who_shown = ellipsize(&who, sender_em);
@@ -4758,7 +4668,8 @@ impl RustbirdApp {
             8.0 + f32::from(marker_icons) * 17.0
         } else {
             0.0
-        } + tags_view::tag_dots_px(&m.tags);
+        } + tags_view::tag_dots_px(&m.tags)
+            + toggle_px;
         let subject_em = ((text_px - markers_px) / 14.0 * 0.92).max(4.0);
         let subject = ellipsize(
             if m.subject.is_empty() {
@@ -4787,6 +4698,31 @@ impl RustbirdApp {
                     .text_color(p.warning),
             );
         }
+        if let Some(badge) = thread {
+            let (t, expanded) = (badge.thread, badge.expanded);
+            let label = badge.count.to_string();
+            markers = markers.child(
+                Button::new(SharedString::from(format!("thread-{}", m.id)))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if expanded {
+                        KitIcon::ChevronDown
+                    } else {
+                        KitIcon::ChevronRight
+                    }))
+                    .label(label)
+                    .tooltip(if expanded {
+                        "Collapse thread (←)"
+                    } else {
+                        "Expand thread (→)"
+                    })
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.toggle_thread(t);
+                        cx.notify();
+                    })),
+            );
+        }
         let mut row = div()
             .id(SharedString::from(format!("msg-{}", m.id)))
             .flex()
@@ -4794,7 +4730,8 @@ impl RustbirdApp {
             .gap(px(10.0))
             .items_start()
             .w_full()
-            .px(px(10.0))
+            .pl(px(10.0) + px(indent))
+            .pr(px(10.0))
             .py(px(10.0))
             .rounded_lg()
             .cursor_pointer()
@@ -4811,7 +4748,7 @@ impl RustbirdApp {
                         .w(px(8.0))
                         .h(px(8.0))
                         .rounded_full()
-                        .when(unread, |d| d.bg(p.accent)),
+                        .when(show_unread, |d| d.bg(p.accent)),
                 ),
             )
             .child(self.avatar(&person, 32.0))
@@ -4834,7 +4771,7 @@ impl RustbirdApp {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .font_weight(if unread {
+                                    .font_weight(if show_unread {
                                         FontWeight::SEMIBOLD
                                     } else {
                                         FontWeight::MEDIUM
@@ -4846,7 +4783,7 @@ impl RustbirdApp {
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .text_color(if unread { p.accent } else { p.muted })
+                                    .text_color(if show_unread { p.accent } else { p.muted })
                                     .child(date_label),
                             ),
                     )
@@ -4862,8 +4799,8 @@ impl RustbirdApp {
                                     .flex_1()
                                     .truncate()
                                     .text_sm()
-                                    .text_color(if unread { p.fg } else { p.muted })
-                                    .font_weight(if unread {
+                                    .text_color(if show_unread { p.fg } else { p.muted })
+                                    .font_weight(if show_unread {
                                         FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
@@ -5000,7 +4937,7 @@ impl RustbirdApp {
             // Virtualized: only visible rows are built (uniform row height).
             let list = gpui::uniform_list(
                 "msg-list",
-                self.metas.len(),
+                self.rows.len(),
                 cx.processor(|app, range: std::ops::Range<usize>, _window, cx| {
                     range.map(|i| app.message_row(i, cx)).collect::<Vec<_>>()
                 }),
@@ -5428,7 +5365,7 @@ impl RustbirdApp {
                                 BtnStyle::Primary,
                                 true,
                                 cx,
-                                |app, _cx| app.show_accounts = true,
+                                |app, _cx| app.open_add_account(),
                             ))
                             .child(Self::action_button(
                                 "welcome-import",
@@ -5487,13 +5424,11 @@ impl RustbirdApp {
             .unwrap_or_default();
 
         // Inner reading-pane width in px: viewport minus rail, folder pane,
-        // message list and body padding (28*2). The subject
-        // is wrapped to this width (see wrap_line); the body is laid out
-        // by the rich text view itself.
+        // message list and body padding (28*2). Subject and body are
+        // laid out by rich text views themselves.
         let pane_inner_px =
             (window.viewport_size().width.as_f32() - RAIL_W - FOLDER_PANE_W - LIST_PANE_W - 56.0)
                 .max(160.0);
-        let subject_max_em = pane_inner_px / 20.0 * 0.85;
         // Build the display body once per message and the wrapped subject
         // once per width (bucketed to 10px so resizes do not rewrap every
         // frame); HTML source is capped at 64 KiB.
@@ -5584,7 +5519,9 @@ impl RustbirdApp {
                 width_bucket,
                 body_html,
                 remote_urls,
-                subject: SharedString::from(wrap_line(&subject_text, subject_max_em).join("\n")),
+                // Selectable rich text so the subject can be copied; the
+                // view wraps it to the pane itself.
+                subject: SharedString::from(format!("<p>{}</p>", escape_html(&subject_text))),
                 html,
                 html_truncated,
                 invitation,
@@ -5788,7 +5725,16 @@ impl RustbirdApp {
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
-                            .child(subject_cached),
+                            .child(
+                                gpui_base::TextView::html(
+                                    gpui::ElementId::Name(SharedString::from(format!(
+                                        "subject-{}-{}",
+                                        msg.folder, msg.id
+                                    ))),
+                                    subject_cached,
+                                )
+                                .selectable(true),
+                            ),
                     )
                     .children(self.tag_line(&msg.tags, p.fg))
                     .child(
@@ -6271,220 +6217,6 @@ impl RustbirdApp {
         )
     }
 
-    fn accounts_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let p = palette(cx);
-        let mut body = div().flex().flex_col().gap_3().p_5();
-        body = body.child(self.settings_tabs(1, cx));
-        if self.profile.accounts.is_empty() {
-            body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child("No accounts yet. Add one below."),
-            );
-        }
-        for a in &self.profile.accounts {
-            let aid = a.id.clone();
-            let srv = |n: &str, c: &Option<ServerConfig>| match c {
-                Some(c) => format!("{}: {}:{} ({})", n, c.host, c.port, sec_label(c.security)),
-                None => String::new(),
-            };
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(p.border)
-                .bg(p.soft)
-                .p_3();
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(self.avatar(if a.name.is_empty() { &a.email } else { &a.name }, 34.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.fg)
-                            .child(format!("{} <{}>", a.name, a.email)),
-                    )
-                    .child(self.button(
-                        SharedString::from(format!("acct-remove-{}", a.id)),
-                        "Remove",
-                        BtnStyle::Danger,
-                        true,
-                        cx,
-                        move |app, _cx| {
-                            app.profile.accounts.retain(|x| x.id != aid);
-                            let _ = app.profile.save(&app.profile_dir.clone());
-                            app.set_status(format!("Removed account {}", aid));
-                        },
-                    )),
-            );
-            for line in [
-                srv("IMAP", &a.imap),
-                srv("POP3", &a.pop3),
-                srv("SMTP", &a.smtp),
-            ] {
-                if !line.is_empty() {
-                    card = card.child(div().text_xs().text_color(p.muted).child(line));
-                }
-            }
-            body = body.child(card);
-        }
-
-        body = body
-            .child(div().h(px(1.0)).bg(p.border).my(px(2.0)))
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.fg)
-                    .child("Add account"),
-            )
-            .child(self.field_row("Your name:", FieldId::AcctName, "acct-name", cx))
-            .child(self.field_row("Email address:", FieldId::AcctEmail, "acct-email", cx))
-            .child(self.field_row("IMAP server:", FieldId::ImapHost, "acct-imap-host", cx))
-            .child(self.field_row("IMAP user:", FieldId::ImapUser, "acct-imap-user", cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child("IMAP security:"),
-                    )
-                    .child(self.security_picker(
-                        self.account_form.imap_sec,
-                        "imap",
-                        cx,
-                        |app, s| app.account_form.imap_sec = s,
-                    )),
-            )
-            .child(self.field_row("POP3 server:", FieldId::Pop3Host, "acct-pop3-host", cx))
-            .child(self.field_row("POP3 user:", FieldId::Pop3User, "acct-pop3-user", cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child("POP3 security:"),
-                    )
-                    .child(self.security_picker(
-                        self.account_form.pop3_sec,
-                        "pop3",
-                        cx,
-                        |app, s| app.account_form.pop3_sec = s,
-                    )),
-            )
-            .child(self.field_row("SMTP server:", FieldId::SmtpHost, "acct-smtp-host", cx))
-            .child(self.field_row("SMTP user:", FieldId::SmtpUser, "acct-smtp-user", cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(120.0))
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child("SMTP security:"),
-                    )
-                    .child(self.security_picker(
-                        self.account_form.smtp_sec,
-                        "smtp",
-                        cx,
-                        |app, s| app.account_form.smtp_sec = s,
-                    )),
-            )
-            .child(self.field_row("Password env var:", FieldId::PasswordEnv, "acct-pw-env", cx))
-            .child(self.field_row(
-                "OAuth client ID:",
-                FieldId::OauthClientId,
-                "acct-oauth-id",
-                cx,
-            ))
-            .child(self.field_row(
-                "OAuth secret env:",
-                FieldId::OauthSecretEnv,
-                "acct-oauth-secret",
-                cx,
-            ))
-            .child(self.field_row(
-                "Exclude folders:",
-                FieldId::ExcludeFolders,
-                "acct-exclude",
-                cx,
-            ));
-        body =
-            body.child(self.field_row("Signature:", FieldId::AcctSignature, "acct-signature", cx));
-        body = body.child(self.field_row(
-            "Password keychain account:",
-            FieldId::AcctPasswordKeychain,
-            "acct-pw-keychain",
-            cx,
-        ));
-        body = body.child(self.field_row(
-            "Password (Keychain):",
-            FieldId::AcctPassword,
-            "acct-password",
-            cx,
-        ));
-        if !self.account_form.error.is_empty() {
-            body = body.child(
-                div()
-                    .rounded_md()
-                    .bg(p.danger_bg)
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_sm()
-                    .text_color(p.danger)
-                    .child(self.account_form.error.clone()),
-            );
-        }
-        body = body
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(self.button("acct-add", "Add / Save account", BtnStyle::Primary, true, cx, |app, _cx| app.add_account_from_form()))
-                    .child(self.button("acct-oauth", &format!("Sign in with {} (OAuth)…", form_oauth_provider(&self.account_form).label()), BtnStyle::Normal, self.pending.is_none(), cx, |app, cx| app.start_oauth_signin(cx)))
-                    .child(self.button("acct-gmail", "Add Gmail (one click)", BtnStyle::Primary, self.pending.is_none(), cx, |app, cx| app.start_oauth_oneclick(OAuthProvider::Google, cx)))
-                    .child(self.button("acct-microsoft", "Add Microsoft 365 / Outlook (one click)", BtnStyle::Primary, self.pending.is_none(), cx, |app, cx| app.start_oauth_oneclick(OAuthProvider::Microsoft, cx))),
-            )
-            .child(div().text_xs().text_color(p.muted).child("The password itself is read from the named environment variable at sync/send time and is never written to disk."))
-            .child(div().text_xs().text_color(p.muted).child("Gmail sign-in needs your own Google OAuth client: set GOOGLE_OAUTH_CLIENT_ID + GOOGLE_OAUTH_SECRET in the env or <profile>/.env (see .env.example), or fill the OAuth fields above. Microsoft sign-in (Microsoft 365, Outlook.com, Hotmail) uses the client ID built into this build, or MICROSOFT_OAUTH_CLIENT_ID; mail only, calendars are not synced. Tokens in <profile>/oauth.json (0600)."));
-        self.overlay_shell(
-            "Settings",
-            SETTINGS_W,
-            SETTINGS_H,
-            cx,
-            body.into_any_element(),
-        )
-    }
-
     fn addressbook_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let mut body = div().flex().flex_col().gap_3().p_5();
@@ -6768,6 +6500,7 @@ impl RustbirdApp {
                     app.blur_fields();
                     app.show_settings = ix == 0;
                     app.show_accounts = ix == 1;
+                    app.set_accounts_page(accounts_view::AccountsPage::List);
                     cx.notify();
                 });
             })
@@ -7204,6 +6937,8 @@ impl Render for RustbirdApp {
             root = root.child(self.confirm_delete_folder_overlay(cx));
         } else if self.show_new_folder {
             root = root.child(self.new_folder_overlay(cx));
+        } else if self.confirm_remove_account.is_some() {
+            root = root.child(self.confirm_remove_account_overlay(cx));
         } else if self.show_accounts {
             root = root.child(self.accounts_overlay(cx));
         } else if self.show_addrbook {
@@ -7721,36 +7456,8 @@ mod tests {
     }
 
     #[test]
-    fn wrap_line_cases() {
-        // Short lines untouched.
-        assert_eq!(
-            wrap_line("hello world", 48.0),
-            vec!["hello world".to_string()]
-        );
-        // Soft wrap at whitespace, no chunk exceeds the budget.
-        let lines = wrap_line("one two three four five six seven eight nine ten", 10.0);
-        assert!(lines.len() > 1);
-        for l in &lines {
-            assert!(
-                l.chars().map(char_em).sum::<f32>() <= 10.0,
-                "chunk over budget: {l:?}"
-            );
-            assert!(
-                !l.starts_with(' ') && !l.ends_with(' '),
-                "chunk has edge space: {l:?}"
-            );
-        }
-        // Overlong unbreakable token hard-breaks.
-        let token = "X".repeat(100);
-        let lines = wrap_line(&token, 20.0);
-        assert!(lines.len() >= 4, "lines: {}", lines.len());
-        assert_eq!(lines.join(""), token);
-        // Tab expands; leading quote indent survives the first chunk.
-        assert_eq!(wrap_line("a\tb", 48.0), vec!["a    b".to_string()]);
-        let quoted = wrap_line("> some quite long quoted text that goes on and on", 12.0);
-        assert!(quoted[0].starts_with("> "), "quoted: {quoted:?}");
-        // Empty stays empty (caller renders a blank line).
-        assert_eq!(wrap_line("", 10.0), vec![String::new()]);
+    fn escape_html_cases() {
+        assert_eq!(escape_html("A <b> & \"c\""), "A &lt;b&gt; &amp; \"c\"");
     }
 
     #[test]

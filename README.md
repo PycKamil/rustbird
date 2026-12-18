@@ -67,12 +67,12 @@ Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
 ## Coverage
 
 <!-- coverage:start -->
-**40 of 50 items done (80%).** 39 match Thunderbird's behaviour, 1 works with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
+**41 of 51 items done (80%).** 40 match Thunderbird's behaviour, 1 works with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
 pie showData
-    "Matches Thunderbird" : 39
+    "Matches Thunderbird" : 40
     "Works, with open gaps" : 1
     "Left out / not yet ported" : 10
 ```
@@ -86,10 +86,10 @@ pie showData
 | Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 11 | 0 | 0 | `████████████████████` 100% |
 | Compose & search: editor, drafts/outbox, threading, filters, tags | 6 | 1 | 1 | `██████████████████░░` 88% |
 | Address book & calendar: local contacts, .ics, recurrence | 7 | 0 | 2 | `████████████████░░░░` 78% |
-| Interfaces: GPUI GUI, CLI, TUI, HTML mail | 4 | 0 | 2 | `█████████████░░░░░░░` 67% |
+| Interfaces: GPUI GUI, threads, CLI, TUI, HTML mail | 5 | 0 | 2 | `██████████████░░░░░░` 71% |
 | Security & platform: passwords, encryption, add-ons | 2 | 0 | 4 | `███████░░░░░░░░░░░░░` 33% |
 | Rustbird-only: MCP server for agents | 1 | 0 | 0 | `████████████████████` 100% |
-| **All** | **39** | **1** | **10** | `████████████████░░░░` 80% |
+| **All** | **40** | **1** | **10** | `████████████████░░░░` 80% |
 
 "Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. One partial item remains: message filters (CLI, GUI editor, applied at sync) support a subset of Thunderbird's conditions and actions — no copy/forward/reply/priority actions or date/status conditions yet (see [docs/PARITY.md](docs/PARITY.md)).
 

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 pub mod filters;
 pub mod spam;
 pub mod tags;
+pub mod threads;
 pub use spam::{junk_filter_enabled, sender_whitelisted, SpamFilter};
 pub use tags::{TagDef, TagSet};
 
@@ -343,6 +344,10 @@ impl Message {
             date: self.date,
             has_attachments: !self.attachments.is_empty(),
             tags: self.tags.clone(),
+            references: threads::thread_references(
+                self.header("References"),
+                self.header("In-Reply-To"),
+            ),
         }
     }
 }
@@ -369,6 +374,10 @@ pub struct MessageMeta {
     /// Tag keywords (see [`tags`]); filled in by the store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Ancestor message-ids (no angle brackets), oldest first, parent
+    /// last: `References:` plus `In-Reply-To:`. Used for threading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 impl MessageMeta {
