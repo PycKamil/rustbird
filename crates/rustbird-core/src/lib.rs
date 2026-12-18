@@ -16,8 +16,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod filters;
 pub mod spam;
+pub mod tags;
+pub mod threads;
 pub use spam::{junk_filter_enabled, sender_whitelisted, SpamFilter};
+pub use tags::{TagDef, TagSet};
 
 // ---------------------------------------------------------------- dates
 
@@ -322,6 +326,9 @@ pub struct Message {
     /// Original unfolded headers, original key casing preserved.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// Tag keywords (see [`tags`]); filled in by the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl Message {
@@ -350,6 +357,11 @@ impl Message {
             subject: self.subject.clone(),
             date: self.date,
             has_attachments: !self.attachments.is_empty(),
+            tags: self.tags.clone(),
+            references: threads::thread_references(
+                self.header("References"),
+                self.header("In-Reply-To"),
+            ),
         }
     }
 }
@@ -373,6 +385,13 @@ pub struct MessageMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<i64>,
     pub has_attachments: bool,
+    /// Tag keywords (see [`tags`]); filled in by the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Ancestor message-ids (no angle brackets), oldest first, parent
+    /// last: `References:` plus `In-Reply-To:`. Used for threading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 impl MessageMeta {
@@ -381,6 +400,9 @@ impl MessageMeta {
     }
     pub fn effective_date(&self) -> i64 {
         self.date.or(self.internal_date).unwrap_or(0)
+    }
+    pub fn has_tag(&self, key: &str) -> bool {
+        self.tags.iter().any(|t| t.eq_ignore_ascii_case(key))
     }
     /// One-line sender label for listings: display name if present.
     pub fn sender_label(&self) -> &str {
@@ -515,7 +537,8 @@ pub struct ServerConfig {
     pub password_env: Option<String>,
     /// Keychain item account name (service `rustbird`) holding the
     /// password in the OS login manager (macOS Keychain via the
-    /// `security` tool). Resolution order: env var, then keychain.
+    /// `security` tool, Secret Service on Linux, Credential Manager on
+    /// Windows). Resolution order: env var, then keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_keychain: Option<String>,
     /// When set, authenticate with XOAUTH2 bearer tokens instead of the
@@ -539,7 +562,6 @@ impl ServerConfig {
 }
 
 /// Keychain service name for all Rustbird login items.
-#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "rustbird";
 
 #[cfg(target_os = "macos")]
@@ -547,11 +569,19 @@ fn security_bin() -> String {
     std::env::var("RUSTBIRD_SECURITY_BIN").unwrap_or_else(|_| "/usr/bin/security".to_string())
 }
 
-/// Read a password from the macOS login keychain
-/// (`security find-generic-password -a <account> -s rustbird -w`).
-/// `None` on non-macOS platforms, missing items, or any failure.
+/// Read a password from the OS login manager: the macOS login keychain
+/// (`security find-generic-password -a <account> -s rustbird -w`), the
+/// Secret Service on Linux, Credential Manager on Windows.
+/// `None` on other platforms, missing items, or any failure.
 fn keychain_get(account: &str) -> Option<String> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        keyring::Entry::new(KEYCHAIN_SERVICE, account)
+            .and_then(|e| e.get_password())
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = account;
         None
@@ -582,15 +612,21 @@ fn keychain_get(account: &str) -> Option<String> {
     }
 }
 
-/// Store (or update) a password in the macOS login keychain.
-/// Errors on non-macOS platforms.
+/// Store (or update) a password in the OS login manager (see
+/// [`keychain_get`]). Errors on platforms without one.
 pub fn keychain_set(account: &str, password: &str) -> std::io::Result<()> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        keyring::Entry::new(KEYCHAIN_SERVICE, account)
+            .and_then(|e| e.set_password(password))
+            .map_err(|e| std::io::Error::other(format!("keyring store failed: {}", e)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (account, password);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "keychain storage is macOS-only for now",
+            "no OS password store on this platform",
         ))
     }
     #[cfg(target_os = "macos")]
@@ -765,6 +801,105 @@ pub fn strip_account_prefix<'a>(local: &'a str, prefix: &str) -> &'a str {
     local.strip_prefix(&p).unwrap_or(local)
 }
 
+/// Local folder name for each remote IMAP folder of one account, from
+/// the server's LIST (`(name, attributes)`). Like Thunderbird, the
+/// account's special folders are the local special folders: a remote
+/// folder with a special-use attribute (RFC 6154 `\Sent`, `\Drafts`,
+/// `\Trash`, `\Junk`, `\Archive`; Gmail sends them) maps to local
+/// Sent/Drafts/Trash/Junk/Archive, so `[Gmail]/Sent Mail` is the local
+/// Sent folder rather than a second one. Servers without special-use
+/// attributes fall back to well-known names (`Sent Items`, `Spam`, …),
+/// but only for top-level folders or direct children of INBOX or
+/// `[Gmail]`/`[Google Mail]`, and only for roles no attribute claimed.
+/// Each role maps at most one remote folder; everything else keeps
+/// [`local_folder_for_remote`].
+pub fn map_remote_folders(remote: &[(String, String)]) -> Vec<(String, String)> {
+    let role_of_attr = |attrs: &str| -> Option<SpecialFolder> {
+        let a = attrs.to_ascii_lowercase();
+        let has = |t: &str| a.split_whitespace().any(|w| w == t);
+        if has("\\sent") {
+            Some(SpecialFolder::Sent)
+        } else if has("\\drafts") {
+            Some(SpecialFolder::Drafts)
+        } else if has("\\trash") {
+            Some(SpecialFolder::Trash)
+        } else if has("\\junk") {
+            Some(SpecialFolder::Junk)
+        } else if has("\\archive") {
+            Some(SpecialFolder::Archive)
+        } else {
+            None
+        }
+    };
+    let role_by_name = |name: &str| -> Option<SpecialFolder> {
+        let segs: Vec<&str> = name.split('/').collect();
+        let parent_ok = match segs.as_slice() {
+            [_] => true,
+            [p, _] => {
+                let p = p.to_ascii_lowercase();
+                p == "inbox" || p == "[gmail]" || p == "[google mail]"
+            }
+            _ => false,
+        };
+        match special_folder(name)? {
+            SpecialFolder::Inbox | SpecialFolder::Outbox => None,
+            r if parent_ok => Some(r),
+            _ => None,
+        }
+    };
+    let local_of = |r: SpecialFolder| match r {
+        SpecialFolder::Sent => FOLDER_SENT,
+        SpecialFolder::Drafts => FOLDER_DRAFTS,
+        SpecialFolder::Trash => FOLDER_TRASH,
+        SpecialFolder::Junk => FOLDER_JUNK,
+        SpecialFolder::Archive => FOLDER_ARCHIVE,
+        SpecialFolder::Inbox => FOLDER_INBOX,
+        SpecialFolder::Outbox => FOLDER_OUTBOX,
+    };
+    let mut claimed: Vec<SpecialFolder> = Vec::new();
+    let mut by_attr: Vec<Option<SpecialFolder>> = Vec::with_capacity(remote.len());
+    for (_, attrs) in remote {
+        let r = role_of_attr(attrs).filter(|r| !claimed.contains(r));
+        if let Some(r) = r {
+            claimed.push(r);
+        }
+        by_attr.push(r);
+    }
+    let roles: Vec<Option<SpecialFolder>> = remote
+        .iter()
+        .zip(by_attr)
+        .map(|((name, _), attr_role)| {
+            attr_role.or_else(|| {
+                let r = role_by_name(name).filter(|r| !claimed.contains(r))?;
+                claimed.push(r);
+                Some(r)
+            })
+        })
+        .collect();
+    let special_locals: Vec<&str> = claimed.iter().map(|r| local_of(*r)).collect();
+    remote
+        .iter()
+        .zip(roles)
+        .map(|((name, _), role)| {
+            let local = match role {
+                Some(r) => local_of(r).to_string(),
+                None => {
+                    let l = local_folder_for_remote(name);
+                    // A plain folder whose name equals a special folder
+                    // another remote folder already fills (a Gmail label
+                    // called "Sent") gets its own local folder.
+                    if special_locals.iter().any(|s| s.eq_ignore_ascii_case(&l)) {
+                        format!("{} (folder)", l)
+                    } else {
+                        l
+                    }
+                }
+            };
+            (name.clone(), local)
+        })
+        .collect()
+}
+
 /// Profile directory resolution: explicit > $RUSTBIRD_HOME > ~/.rustbird.
 pub fn resolve_profile_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
@@ -774,6 +909,12 @@ pub fn resolve_profile_dir(explicit: Option<&Path>) -> PathBuf {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
+    }
+    // Windows rarely sets HOME: use %APPDATA%\Rustbird (roaming
+    // profile data, like Thunderbird's %APPDATA%\Thunderbird).
+    #[cfg(windows)]
+    if let Some(a) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
+        return PathBuf::from(a).join("Rustbird");
     }
     match std::env::var_os("HOME") {
         Some(h) => PathBuf::from(h).join(".rustbird"),
@@ -939,6 +1080,9 @@ pub enum SearchTerm {
     FromRegex(String),
     ToRegex(String),
     SubjectRegex(String),
+    /// `tag:NAME` — a tag keyword (or, before [`SearchQuery::resolve_tags`],
+    /// a display name).
+    Tag(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1072,6 +1216,8 @@ impl SearchQuery {
                 terms.push(SearchTerm::Flagged);
             } else if lower == "is:deleted" {
                 terms.push(SearchTerm::Deleted);
+            } else if lower.starts_with("tag:") && t.len() > 4 {
+                terms.push(SearchTerm::Tag(t[4..].to_string()));
             } else if let Some(re) = parse_regex_value(&t) {
                 terms.push(SearchTerm::Regex(re));
             } else {
@@ -1083,6 +1229,16 @@ impl SearchQuery {
 
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
+    }
+
+    /// Map `tag:` display names (`tag:"to do"`) to their keywords.
+    pub fn resolve_tags(mut self, defs: &TagSet) -> SearchQuery {
+        for t in &mut self.terms {
+            if let SearchTerm::Tag(v) = t {
+                *v = defs.resolve(v);
+            }
+        }
+        self
     }
 
     /// True when deciding a match requires the body or real attachment
@@ -1114,6 +1270,7 @@ impl SearchQuery {
             SearchTerm::Read => !m.flags.is_unread(),
             SearchTerm::Flagged => m.flags.contains(Flags::FLAGGED),
             SearchTerm::Deleted => m.flags.contains(Flags::DELETED),
+            SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
 
@@ -1146,6 +1303,7 @@ impl SearchQuery {
             SearchTerm::Read => !m.flags.is_unread(),
             SearchTerm::Flagged => m.flags.contains(Flags::FLAGGED),
             SearchTerm::Deleted => m.flags.contains(Flags::DELETED),
+            SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
 
@@ -1173,6 +1331,7 @@ impl SearchQuery {
             SearchTerm::Read => !m.flags.is_unread(),
             SearchTerm::Flagged => m.flags.contains(Flags::FLAGGED),
             SearchTerm::Deleted => m.flags.contains(Flags::DELETED),
+            SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
 }
@@ -1566,6 +1725,28 @@ mod tests {
     }
 
     #[test]
+    fn search_tag_terms() {
+        let q = SearchQuery::parse("Tag:\"To Do\" tag:Work x").resolve_tags(&TagSet::default());
+        assert_eq!(
+            q.terms,
+            vec![
+                SearchTerm::Tag("$label4".into()),
+                SearchTerm::Tag("$label2".into()),
+                SearchTerm::Text("x".into()),
+            ]
+        );
+        let m = MessageMeta {
+            subject: "x".into(),
+            tags: vec!["$LABEL4".into(), "$label2".into()],
+            ..Default::default()
+        };
+        assert!(q.matches_meta(&m));
+        assert!(!SearchQuery::parse("tag:later").resolve_tags(&TagSet::default()).matches_meta(&m));
+        // A bare `tag:` is plain text, not an empty tag term.
+        assert_eq!(SearchQuery::parse("tag:").terms, vec![SearchTerm::Text("tag:".into())]);
+    }
+
+    #[test]
     fn search_terms() {
         // Non-ASCII words must never panic when the parser peeks for a
         // `regex:` prefix: byte 6 may fall inside a multi-byte character.
@@ -1618,6 +1799,8 @@ mod tests {
             subject: "Invoice 2026-0042".into(),
             date: None,
             has_attachments: false,
+            tags: Vec::new(),
+            references: Vec::new(),
         };
         let q = SearchQuery::parse("subject:\"/invoice \\d{4}-\\d{4}/\"");
         assert!(q.matches_message(&m));
@@ -1815,6 +1998,65 @@ mod tests {
         );
         assert_eq!(local_folder_for_remote("a.b/c.d"), "a_b/c_d");
         assert_eq!(local_folder_for_remote("INBOX/Sub"), "INBOX/Sub");
+    }
+
+    #[test]
+    fn special_use_folders_map_to_local_specials() {
+        let l = |v: &[(&str, &str)]| {
+            let remote: Vec<(String, String)> = v
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            map_remote_folders(&remote)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>()
+        };
+        // Gmail: special-use attributes win; labels stay nested.
+        assert_eq!(
+            l(&[
+                ("INBOX", "\\HasNoChildren"),
+                ("[Gmail]/Sent Mail", "\\HasNoChildren \\Sent"),
+                ("[Gmail]/Drafts", "\\Drafts \\HasNoChildren"),
+                ("[Gmail]/Bin", "\\HasNoChildren \\Trash"),
+                ("[Gmail]/Spam", "\\HasNoChildren \\Junk"),
+                ("[Gmail]/Important", "\\HasNoChildren \\Important"),
+                ("[Gmail]/Starred", "\\Flagged \\HasNoChildren"),
+                ("Sent", "\\HasNoChildren"),
+                ("JIRA", "\\HasNoChildren"),
+            ]),
+            vec![
+                "Inbox",
+                "Sent",
+                "Drafts",
+                "Trash",
+                "Junk",
+                "[Gmail]/Important",
+                "[Gmail]/Starred",
+                "Sent (folder)",
+                "JIRA",
+            ]
+        );
+        // No special-use attributes: well-known names, top level or
+        // under INBOX only; nested look-alikes stay where they are.
+        assert_eq!(
+            l(&[
+                ("INBOX", ""),
+                ("INBOX/Sent Items", ""),
+                ("Deleted Items", ""),
+                ("Projects/Sent", ""),
+                ("Spam", ""),
+                ("Junk", ""),
+            ]),
+            vec![
+                "Inbox",
+                "Sent",
+                "Trash",
+                "Projects/Sent",
+                "Junk",
+                "Junk (folder)"
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]

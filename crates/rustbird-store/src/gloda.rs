@@ -416,17 +416,19 @@ impl Gloda {
         &self,
         folder: &str,
         q: &SearchQuery,
+        tags: &HashMap<String, Vec<String>>,
         cap: usize,
         cancel: Option<&AtomicBool>,
     ) -> Option<StoreResult<(Vec<MessageMeta>, bool)>> {
         let fts = Self::fts_expression(q)?;
-        Some(self.search_folder_inner(folder, q, fts.as_deref(), cap, cancel))
+        Some(self.search_folder_inner(folder, q, tags, fts.as_deref(), cap, cancel))
     }
 
     fn search_folder_inner(
         &self,
         folder: &str,
         q: &SearchQuery,
+        tags: &HashMap<String, Vec<String>>,
         fts: Option<&str>,
         cap: usize,
         cancel: Option<&AtomicBool>,
@@ -512,6 +514,7 @@ impl Gloda {
             let subject: String = row.get(10)?;
             let body: String = row.get(11)?;
             let has_attachments: i64 = row.get(12)?;
+            let msg_tags = tags.get(&key).cloned().unwrap_or_default();
             let mut view = Message {
                 id: key.clone(),
                 folder: msg_folder.clone(),
@@ -525,6 +528,7 @@ impl Gloda {
                 subject,
                 date,
                 text_body: body,
+                tags: msg_tags,
                 ..Default::default()
             };
             if has_attachments != 0 {
@@ -543,6 +547,7 @@ impl Gloda {
             let mut meta = view.meta();
             meta.folder = std::sync::Arc::from(folder);
             meta.id = key;
+            meta.tags = view.tags.clone();
             if meta.internal_date.is_none() {
                 meta.internal_date = internal_date;
             }

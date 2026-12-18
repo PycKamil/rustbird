@@ -54,7 +54,10 @@ pub struct Invitation {
 fn mailto(v: &str) -> String {
     let v = v.trim();
     // Checked slice: byte 7 may split a multi-byte char in a hostile value.
-    if v.len() > 7 && v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) {
+    if v.len() > 7
+        && v.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
+    {
         v[7..].to_string()
     } else {
         v.to_string()
@@ -146,7 +149,11 @@ pub fn parse_invitation(ics: &str) -> Result<Invitation, String> {
     }
     inv.method = method.unwrap_or_else(|| "PUBLISH".into());
     if inv.end == 0 {
-        inv.end = if inv.all_day { inv.start + 86400 } else { inv.start };
+        inv.end = if inv.all_day {
+            inv.start + 86400
+        } else {
+            inv.start
+        };
     }
     Ok(inv)
 }

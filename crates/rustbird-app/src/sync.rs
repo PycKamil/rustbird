@@ -16,6 +16,7 @@
 //! and re-download messages).
 
 use crate::{AppError, AppResult};
+use rustbird_core::filters::FilterRule;
 use rustbird_core::*;
 use rustbird_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
 use rustbird_store::{Store, UidMap};
@@ -85,6 +86,8 @@ pub enum SyncEvent {
         protocol: MailProtocol,
         new: usize,
         junk: usize,
+        /// New messages a filter rule matched (moved, flagged, …).
+        filtered: usize,
     },
     Calendar {
         account: String,
@@ -100,10 +103,14 @@ impl std::fmt::Display for SyncEvent {
                 protocol,
                 new,
                 junk,
+                filtered,
             } => {
                 write!(f, "{} sync {}: {} new messages", protocol, account, new)?;
-                if *junk > 0 {
-                    write!(f, " ({} to Junk)", junk)?;
+                match (*filtered, *junk) {
+                    (0, 0) => {}
+                    (0, j) => write!(f, " ({} to Junk)", j)?,
+                    (n, 0) => write!(f, " ({} filtered)", n)?,
+                    (n, j) => write!(f, " ({} filtered, {} to Junk)", n, j)?,
                 }
                 Ok(())
             }
@@ -123,6 +130,7 @@ impl std::fmt::Display for SyncEvent {
 pub struct SyncTotals {
     pub new: usize,
     pub junk: usize,
+    pub filtered: usize,
 }
 
 /// Exclusive per-account sync lock; released on drop (or process exit).
@@ -159,24 +167,27 @@ pub fn sync_accounts(
     let junk_filter = SpamFilter::load(profile_dir);
     let whitelist = AddressBook::load(profile_dir);
     let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
+    let rules = rustbird_core::filters::load_filters(profile_dir);
     let mut totals = SyncTotals::default();
     let mut errors: Vec<String> = Vec::new();
     for acc in accounts {
         let run = (|| -> AppResult<()> {
         let _lock = lock_account(profile_dir, &acc.id)?;
-        let mut mail = |protocol: MailProtocol, (new, junked): (usize, usize)| {
-            totals.new += new;
-            totals.junk += junked;
+        let mut mail = |protocol: MailProtocol, c: NewMail| {
+            totals.new += c.new;
+            totals.junk += c.junk;
+            totals.filtered += c.filtered;
             on_event(&SyncEvent::Mail {
                 account: acc.id.clone(),
                 protocol,
-                new,
-                junk: junked,
+                new: c.new,
+                junk: c.junk,
+                filtered: c.filtered,
             });
         };
         if opts.mail && !opts.explicit_pop3 {
             if let Some(cfg) = &acc.imap {
-                let r = sync_imap(store, profile_dir, acc, cfg, junk)
+                let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
                     .map_err(|e| context("IMAP", &acc.id, e))?;
                 mail(MailProtocol::Imap, r);
             }
@@ -186,8 +197,16 @@ pub fn sync_accounts(
         // syncing both duplicates Inbox. See Account::should_sync_pop3.
         if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
             if let Some(cfg) = &acc.pop3 {
-                let r = sync_pop3(store, profile_dir, acc, cfg, junk, opts.delete_from_server)
-                    .map_err(|e| context("POP3", &acc.id, e))?;
+                let r = sync_pop3(
+                    store,
+                    profile_dir,
+                    acc,
+                    cfg,
+                    junk,
+                    &rules,
+                    opts.delete_from_server,
+                )
+                .map_err(|e| context("POP3", &acc.id, e))?;
                 mail(MailProtocol::Pop3, r);
             }
         }
@@ -307,14 +326,93 @@ fn credential_hint(acc: &Account, msg: &str) -> String {
 
 type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;
 
-/// Returns (new messages, of which classified as junk).
+/// Per-protocol counts of newly downloaded mail.
+#[derive(Clone, Copy, Debug, Default)]
+struct NewMail {
+    new: usize,
+    junk: usize,
+    filtered: usize,
+}
+
+/// New-mail pipeline for one just-stored message (Thunderbird order:
+/// message filters first, then junk classification of whatever is
+/// still in the Inbox). Only Inbox mail is filtered or classified.
+fn process_new_message(
+    store: &Store,
+    account: &str,
+    junk: Junk,
+    rules: &[FilterRule],
+    folder: &str,
+    key: &str,
+    counts: &mut NewMail,
+) {
+    counts.new += 1;
+    if special_folder(folder) != Some(SpecialFolder::Inbox) {
+        return;
+    }
+    if let Ok((plan, dest)) = store.apply_filters(rules, Some(account), folder, key, false) {
+        if !plan.is_empty() {
+            counts.filtered += 1;
+        }
+        if !dest.eq_ignore_ascii_case(folder) {
+            return;
+        }
+    }
+    if let Some((filter, whitelist)) = junk {
+        if store
+            .classify_new_message(filter, whitelist, folder, key)
+            .unwrap_or(false)
+        {
+            counts.junk += 1;
+        }
+    }
+}
+
+/// Drop UID-map entries under `prefix` (`<remote>#<uidvalidity>#`)
+/// whose UID is not in `present`, removing the local copy unless
+/// another entry still maps to it. Local only: nothing is journaled.
+/// Returns the number of entries dropped.
+fn remove_vanished(
+    store: &Store,
+    remote: &str,
+    prefix: &str,
+    present: &[u32],
+    uidmap: &mut UidMap,
+    state: &mut rustbird_store::condstore::CondstoreState,
+    local_locations: &mut HashMap<String, (String, Flags)>,
+) -> usize {
+    let present: HashSet<u32> = present.iter().copied().collect();
+    let gone: Vec<(String, u32)> = uidmap
+        .entries
+        .keys()
+        .filter_map(|k| {
+            let uid = k.strip_prefix(prefix)?.parse::<u32>().ok()?;
+            (!present.contains(&uid)).then(|| (k.clone(), uid))
+        })
+        .collect();
+    for (entry, uid) in &gone {
+        state.forget(remote, *uid);
+        let Some(key) = uidmap.entries.remove(entry) else {
+            continue;
+        };
+        if uidmap.entries.values().any(|v| *v == key) {
+            continue;
+        }
+        if let Some((folder, _)) = local_locations.remove(&key) {
+            let _ = store.expunge_message_local(&folder, &key);
+        }
+    }
+    gone.len()
+}
+
 fn sync_imap(
     store: &Store,
     profile_dir: &Path,
     acc: &Account,
     cfg: &ServerConfig,
     junk: Junk,
-) -> AppResult<(usize, usize)> {
+    rules: &[FilterRule],
+) -> AppResult<NewMail> {
     require_password(cfg, "IMAP", &acc.id)?;
     let mut client = connect_imap(cfg)?;
     authenticate_imap(&mut client, cfg, profile_dir)?;
@@ -356,8 +454,10 @@ fn sync_imap(
             }
         }
     }
-    let mut total = 0usize;
-    let mut total_junk = 0usize;
+    let mut counts = NewMail::default();
+    // Remote → local folder names (special-use folders become the
+    // local Sent/Drafts/Trash/Junk/Archive; see map_remote_folders).
+    let local_names: HashMap<String, String> = map_remote_folders(&remote).into_iter().collect();
     for (rf, flags) in &remote {
         if folder_excluded(rf, &acc.sync_exclude_folders) {
             continue;
@@ -365,7 +465,11 @@ fn sync_imap(
         if flags.to_ascii_lowercase().contains("\\noselect") {
             continue;
         }
-        let local = account_folder_for_remote(acc, rf);
+        let relative = local_names
+            .get(rf)
+            .cloned()
+            .unwrap_or_else(|| local_folder_for_remote(rf));
+        let local = format!("{}/{}", acct_prefix, relative);
         if !store.folder_exists(&local) {
             store.create_folder(&local)?;
         }
@@ -421,6 +525,17 @@ fn sync_imap(
                 info.uidvalidity.unwrap_or(0),
                 &uids,
             );
+            // Tags travel as IMAP keywords, diffed the same way.
+            let _ = rustbird_store::condstore::push_folder_keywords(
+                store,
+                &mut client,
+                rf,
+                &local,
+                &uidmap,
+                &mut cond_state,
+                &info,
+                &uids,
+            );
         }
         let _ = rustbird_store::condstore::sync_folder(
             store,
@@ -432,6 +547,23 @@ fn sync_imap(
             &uids,
             &caps,
         );
+        // Server-side removals: UIDs this folder is known to hold
+        // locally that the server no longer lists (deleted or moved by
+        // another client, or a stale mapping) lose their local copy.
+        // CONDSTORE only covers UIDs it has modseqs for, and servers
+        // without CONDSTORE had no removal detection at all. Skipped
+        // when the server lists no UIDs for a non-empty folder.
+        if !(uids.is_empty() && info.exists > 0) {
+            remove_vanished(
+                store,
+                rf,
+                &prefix,
+                &uids,
+                &mut uidmap,
+                &mut cond_state,
+                &mut local_locations,
+            );
+        }
         let mut probe = prefix.clone();
         let mut missing: Vec<u32> = Vec::new();
         for u in uids {
@@ -465,19 +597,20 @@ fn sync_imap(
                     let key = store
                         .add_message_reader(&local, reader, meta.flags)
                         .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
-                    if let Some((filter, whitelist)) = junk {
-                        if store
-                            .classify_new_message(filter, whitelist, &local, &key)
-                            .unwrap_or(false)
-                        {
-                            total_junk += 1;
-                        }
+                    // Server keywords become tags before filters run, so
+                    // filter conditions and actions see them.
+                    let kws = rustbird_core::tags::tag_keywords(
+                        meta.keywords.iter().map(|k| k.as_str()),
+                    );
+                    if !kws.is_empty() {
+                        let _ = store.set_tags(&key, &kws);
                     }
+                    process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
                     // The flags just downloaded are the baseline a
                     // later local toggle is diffed against.
                     cond_state.record_flags(&rf_key, uv, uid, meta.flags);
+                    cond_state.record_keywords(&rf_key, uv, uid, &kws);
                     uidmap.entries.insert(format!("{}{}", prefix, uid), key);
-                    total += 1;
                     Ok(())
                 },
             )?;
@@ -489,18 +622,18 @@ fn sync_imap(
     }
     uidmap.save(&map_path)?;
     let _ = client.logout();
-    Ok((total, total_junk))
+    Ok(counts)
 }
 
-/// Returns (new messages, of which classified as junk).
 fn sync_pop3(
     store: &Store,
     profile_dir: &Path,
     acc: &Account,
     cfg: &ServerConfig,
     junk: Junk,
+    rules: &[FilterRule],
     delete_from_server: bool,
-) -> AppResult<(usize, usize)> {
+) -> AppResult<NewMail> {
     require_password(cfg, "POP3", &acc.id)?;
     let inbox = account_special_folder(acc, FOLDER_INBOX);
     if !store.folder_exists(&inbox) {
@@ -513,31 +646,22 @@ fn sync_pop3(
     let mut client = connect_pop3(cfg)?;
     authenticate_pop3(&mut client, cfg, profile_dir)?;
     let uidls = client.uidl()?;
-    let mut total = 0usize;
-    let mut total_junk = 0usize;
+    let mut counts = NewMail::default();
     for (num, uidl) in &uidls {
         if uidmap.entries.contains_key(uidl) {
             continue;
         }
         let raw = client.retr(*num)?;
         let key = store.add_message(&inbox, &raw, Flags::default())?;
-        if let Some((filter, whitelist)) = junk {
-            if store
-                .classify_new_message(filter, whitelist, &inbox, &key)
-                .unwrap_or(false)
-            {
-                total_junk += 1;
-            }
-        }
+        process_new_message(store, &acc.id, junk, rules, &inbox, &key, &mut counts);
         uidmap.entries.insert(uidl.clone(), key);
-        total += 1;
         if delete_from_server {
             let _ = client.dele(*num);
         }
     }
     uidmap.save(&map_path)?;
     let _ = client.quit();
-    Ok((total, total_junk))
+    Ok(counts)
 }
 
 /// Background IMAP IDLE watcher (INBOX only): blocks in IDLE per
@@ -595,6 +719,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vanished_uids_drop_mapping_and_local_copy() {
+        let root = std::env::temp_dir().join(format!("rustbird-app-vanish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root);
+        store.init().unwrap();
+        let raw = |s: &str| format!("From: a@x\r\nSubject: {}\r\n\r\nbody\r\n", s).into_bytes();
+        let kept = store
+            .add_message("Trash", &raw("kept"), Flags::default())
+            .unwrap();
+        let stale = store
+            .add_message("Trash", &raw("stale"), Flags::default())
+            .unwrap();
+        let shared = store
+            .add_message("Trash", &raw("shared"), Flags::default())
+            .unwrap();
+        let mut uidmap = UidMap::default();
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#10".into(), kept.clone());
+        // A wrong (source) UID recorded by the old COPYUID parsing.
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#830".into(), stale.clone());
+        // Gone here, but the same local message is still mapped elsewhere.
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#831".into(), shared.clone());
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#11".into(), shared.clone());
+        uidmap.entries.insert("INBOX#1#830".into(), "other".into());
+        let mut locations: HashMap<String, (String, Flags)> = HashMap::new();
+        for k in [&kept, &stale, &shared] {
+            locations.insert(k.clone(), ("Trash".into(), Flags::default()));
+        }
+        let mut state = rustbird_store::condstore::CondstoreState::default();
+        let n = remove_vanished(
+            &store,
+            "[Gmail]/Trash",
+            "[Gmail]/Trash#2#",
+            &[10, 11],
+            &mut uidmap,
+            &mut state,
+            &mut locations,
+        );
+        assert_eq!(n, 2);
+        assert!(!uidmap.entries.contains_key("[Gmail]/Trash#2#830"));
+        assert!(
+            uidmap.entries.contains_key("INBOX#1#830"),
+            "other folders untouched"
+        );
+        let left: Vec<String> = store
+            .list_messages("Trash")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(left.contains(&kept) && left.contains(&shared) && !left.contains(&stale));
+        assert!(
+            store.journal_ops().is_empty(),
+            "local-only: nothing journaled"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn account_lock_is_exclusive_and_released_on_drop() {
         let dir = std::env::temp_dir().join(format!("rustbird-app-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -617,8 +807,20 @@ mod tests {
             protocol: MailProtocol::Imap,
             new: 3,
             junk: 1,
+            filtered: 0,
         };
         assert_eq!(e.to_string(), "IMAP sync a: 3 new messages (1 to Junk)");
+        let e = SyncEvent::Mail {
+            account: "a".into(),
+            protocol: MailProtocol::Pop3,
+            new: 3,
+            junk: 1,
+            filtered: 2,
+        };
+        assert_eq!(
+            e.to_string(),
+            "POP3 sync a: 3 new messages (2 filtered, 1 to Junk)"
+        );
         let e = SyncEvent::Calendar {
             account: "a".into(),
             result: Ok(2),

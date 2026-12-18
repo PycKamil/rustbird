@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rustbird
+GenericName=Mail Client
+Comment=Read and write mail, manage calendars
+Exec=rustbird-gui
+Icon=org.rustbird.Rustbird
+Terminal=false
+Categories=Network;Email;Office;
+Keywords=mail;email;imap;smtp;calendar;
+StartupWMClass=org.rustbird.Rustbird

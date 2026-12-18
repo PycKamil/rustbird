@@ -24,8 +24,9 @@ rfd = "0.15"
 serde_json.workspace = true
 serde.workspace = true
 
-[build-dependencies]
-embed-resource = "3.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [features]
 # In-process UI driver for screenshots/automation (debug builds only):

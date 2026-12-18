@@ -59,13 +59,6 @@ pub(crate) fn cal_color(idx: usize) -> Hsla {
     rgb(CAL_COLORS[idx % CAL_COLORS.len()]).into()
 }
 
-/// True when an occurrence's reminder trigger (`minutes` before start)
-/// falls within the five-minute firing window ending at `now`.
-fn reminder_trigger_due(occ: i64, minutes: i64, now: i64) -> bool {
-    let trigger = occ - minutes * 60;
-    trigger <= now && now - trigger <= 300
-}
-
 /// Monday of the ISO week containing `day` (days since epoch).
 pub(crate) fn monday_of(day: i64) -> i64 {
     day - ((weekday_from_days(day) as i64 + 6) % 7)
@@ -365,10 +358,6 @@ impl RustbirdApp {
             orig_calendar: Some(cal_id.to_string()),
             orig_rrule: ev.rrule.clone(),
             tzid,
-            reminder: ev
-                .reminder_minutes
-                .map(|m| m.to_string())
-                .unwrap_or_default(),
         };
         self.show_event_editor = true;
         self.blur_fields();
@@ -428,17 +417,6 @@ impl RustbirdApp {
         } else {
             Some(format!("FREQ={}", f.freq))
         };
-        let reminder_minutes = if f.reminder.trim().is_empty() {
-            None
-        } else {
-            match f.reminder.trim().parse::<i64>() {
-                Ok(m) => Some(m),
-                Err(_) => {
-                    self.cal_form.error = "Reminder must be a number of minutes.".into();
-                    return;
-                }
-            }
-        };
         let uid = f.editing_uid.clone().unwrap_or_else(|| {
             format!(
                 "rustbird-{}-{}",
@@ -456,7 +434,7 @@ impl RustbirdApp {
             all_day: f.all_day,
             rrule,
             tzid: f.tzid.clone(),
-            reminder_minutes,
+            reminder_minutes: None,
         };
         let target = if self.calendars.iter().any(|c| c.id == f.calendar_id) {
             f.calendar_id.clone()
@@ -509,121 +487,6 @@ impl RustbirdApp {
         self.show_event_editor = false;
         self.blur_fields();
         self.set_status("Event deleted");
-    }
-
-    pub(crate) fn cal_add_task(&mut self) {
-        let title = self.task_title.trim().to_string();
-        if title.is_empty() {
-            return;
-        }
-        let due_day = if self.task_due.trim().is_empty() {
-            self.cal_selected_day
-        } else {
-            match parse_ymd(self.task_due.trim()) {
-                Some(d) => d,
-                None => {
-                    self.set_status("Task due date must be YYYY-MM-DD.");
-                    return;
-                }
-            }
-        };
-        let target = self.selected_calendar.clone();
-        if self.cal_is_mirrored(&target) {
-            self.set_status("Calendar is read-only (synced from CalDAV); task not added.");
-            return;
-        }
-        let uid = format!(
-            "rustbird-task-{}-{}",
-            due_day * 86400,
-            rustbird_calendar::slugify(&title)
-        );
-        let task = CalendarTask {
-            uid: uid.clone(),
-            summary: title.clone(),
-            description: String::new(),
-            due: Some(due_day * 86400),
-            all_day: true,
-            completed: false,
-            priority: None,
-        };
-        if let Some(cal) = self.calendars.iter_mut().find(|c| c.id == target) {
-            match cal.tasks.iter_mut().find(|t| t.uid == uid) {
-                Some(existing) => *existing = task,
-                None => cal.tasks.push(task),
-            }
-        }
-        self.save_calendar(&target);
-        self.task_title.clear();
-        self.set_status(format!("Task added: {}", title));
-    }
-
-    fn cal_toggle_task(&mut self, cal_id: &str, uid: &str) {
-        if self.cal_is_mirrored(cal_id) {
-            self.set_status("Calendar is read-only (synced from CalDAV); task not changed.");
-            return;
-        }
-        let mut done = false;
-        if let Some(cal) = self.calendars.iter_mut().find(|c| c.id == cal_id) {
-            if let Some(t) = cal.tasks.iter_mut().find(|t| t.uid == uid) {
-                t.completed = !t.completed;
-                done = t.completed;
-            }
-        }
-        self.save_calendar(cal_id);
-        self.set_status(if done { "Task completed" } else { "Task reopened" });
-    }
-
-    fn cal_delete_task(&mut self, cal_id: &str, uid: &str) {
-        if self.cal_is_mirrored(cal_id) {
-            self.set_status("Calendar is read-only (synced from CalDAV); task not deleted.");
-            return;
-        }
-        if let Some(cal) = self.calendars.iter_mut().find(|c| c.id == cal_id) {
-            cal.tasks.retain(|t| t.uid != uid);
-        }
-        self.save_calendar(cal_id);
-        self.set_status("Task deleted");
-    }
-
-    /// Fire desktop notifications for VALARM reminders that became due in
-    /// the last five minutes (each occurrence once).
-    pub(crate) fn cal_check_reminders(&mut self, now: i64) {
-        let mut due: Vec<(String, String, String)> = Vec::new();
-        for cal in &self.calendars {
-            if !self.cal_visible(&cal.id) {
-                continue;
-            }
-            for ev in &cal.events {
-                let Some(mins) = ev.reminder_minutes else {
-                    continue;
-                };
-                let lead = mins * 60;
-                let from = now - 3600;
-                let to = now + 86400 + lead.max(0);
-                for occ in ev.occurrences_between(from, to) {
-                    if reminder_trigger_due(occ, mins, now) {
-                        let key = format!("{}:{}:{}", cal.id, ev.uid, occ);
-                        if !self.reminded.contains(&key) {
-                            let when = date_friendly(Some(occ));
-                            let body = if when.is_empty() {
-                                ev.summary.clone()
-                            } else {
-                                format!("{} — {}", ev.summary, when)
-                            };
-                            due.push((key, "Rustbird — Reminder".to_string(), body));
-                        }
-                    }
-                }
-            }
-        }
-        if self.reminded.len() > 500 {
-            self.reminded.clear();
-        }
-        for (key, title, body) in due {
-            self.reminded.insert(key);
-            post_new_mail_notification(&title, &body);
-            self.set_status(format!("Reminder: {}", body));
-        }
     }
 
     pub(crate) fn cal_create_calendar(&mut self) {
@@ -839,22 +702,6 @@ impl RustbirdApp {
                     set.insert(d);
                 }
             }
-            for cal in &self.calendars {
-                if !self.cal_visible(&cal.id) {
-                    continue;
-                }
-                for t in &cal.tasks {
-                    if t.completed {
-                        continue;
-                    }
-                    if let Some(due) = t.due {
-                        let d = due.div_euclid(86400);
-                        if d >= grid_start && d < grid_start + 42 {
-                            set.insert(d);
-                        }
-                    }
-                }
-            }
             set
         };
         let mut mini = div().flex().flex_col().gap(px(2.0));
@@ -1033,112 +880,6 @@ impl RustbirdApp {
             );
         }
 
-        // ---- tasks (VTODO) across visible calendars
-        let mut all_tasks: Vec<(String, CalendarTask, Hsla)> = Vec::new();
-        for (idx, cal) in self.calendars.iter().enumerate() {
-            if !self.cal_visible(&cal.id) {
-                continue;
-            }
-            for t in &cal.tasks {
-                all_tasks.push((cal.id.clone(), t.clone(), cal_color(idx)));
-            }
-        }
-        all_tasks.sort_by_key(|(_, t, _)| {
-            (t.completed, t.due.unwrap_or(i64::MAX), t.summary.clone())
-        });
-        let mut task_rows = div().flex().flex_col().gap(px(2.0));
-        for (cal_id, t, color) in all_tasks {
-            let cid = cal_id.clone();
-            let uid = t.uid.clone();
-            let did = cal_id.clone();
-            let duid = t.uid.clone();
-            let due_label = t
-                .due
-                .map(|d| format_ymd(d.div_euclid(86400)))
-                .unwrap_or_default();
-            let group = SharedString::from(format!("taskrow-{}-{}", cal_id, t.uid));
-            let check = div()
-                .id(SharedString::from(format!("task-check-{}-{}", cal_id, t.uid)))
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_none()
-                .rounded(px(4.0))
-                .border_2()
-                .border_color(color)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .when(t.completed, |d| {
-                    d.bg(color).child(
-                        Icon::new(KitIcon::Check)
-                            .size(px(12.0))
-                            .text_color(gpui::white()),
-                    )
-                })
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.cal_toggle_task(&cid, &uid);
-                    cx.notify();
-                }));
-            task_rows = task_rows.child(
-                div()
-                    .id(SharedString::from(format!("task-row-{}-{}", cal_id, t.uid)))
-                    .group(group.clone())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded_md()
-                    .hover(|s| s.bg(p.hover))
-                    .child(check)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(if t.completed { p.muted } else { p.fg })
-                                    .child(t.summary.clone()),
-                            )
-                            .when(!due_label.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.faint)
-                                        .child(due_label.clone()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .opacity(0.0)
-                            .group_hover(group, |s| s.opacity(1.0))
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "task-del-{}-{}",
-                                    cal_id, t.uid
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(KitIcon::X))
-                                .tooltip("Delete task")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.cal_delete_task(&did, &duid);
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
-            );
-        }
-
         div()
             .flex()
             .flex_col()
@@ -1258,58 +999,6 @@ impl RustbirdApp {
                                         cx,
                                         |app, _cx| app.cal_create_calendar(),
                                     )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .pb(px(2.0))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.muted)
-                                    .child("TASKS"),
-                            )
-                            .child(task_rows)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .pt(px(6.0))
-                                    .child(self.text_input(
-                                        FieldId::TaskTitle,
-                                        "task-title",
-                                        false,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div().flex_1().min_w_0().child(self.text_input(
-                                                    FieldId::TaskDue,
-                                                    "task-due",
-                                                    false,
-                                                    cx,
-                                                )),
-                                            )
-                                            .child(self.icon_button(
-                                                "task-add",
-                                                KitIcon::Plus,
-                                                "Add task",
-                                                !self.task_title.trim().is_empty(),
-                                                cx,
-                                                |app, _cx| app.cal_add_task(),
-                                            )),
-                                    ),
                             ),
                     ),
             )
@@ -1996,10 +1685,6 @@ impl RustbirdApp {
             ))
             .child(labeled("Repeat", freq_row.into_any_element()))
             .child(labeled(
-                "Reminder",
-                self.text_input(FieldId::CalReminder, "ed-reminder", false, cx),
-            ))
-            .child(labeled(
                 "Location",
                 self.text_input(FieldId::CalLocation, "ed-loc", false, cx),
             ))
@@ -2084,20 +1769,6 @@ impl RustbirdApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reminder_window() {
-        let occ = 1_000_000i64;
-        // 15 minutes before: fires at occ - 900.
-        assert!(reminder_trigger_due(occ, 15, occ - 900));
-        assert!(reminder_trigger_due(occ, 15, occ - 900 + 299));
-        assert!(!reminder_trigger_due(occ, 15, occ - 900 - 1));
-        assert!(!reminder_trigger_due(occ, 15, occ - 900 + 301));
-        // At start (0 minutes) and after-start (negative minutes).
-        assert!(reminder_trigger_due(occ, 0, occ));
-        assert!(reminder_trigger_due(occ, -10, occ + 600));
-        assert!(!reminder_trigger_due(occ, -10, occ + 599));
-    }
 
     #[test]
     fn lanes_for_overlaps() {

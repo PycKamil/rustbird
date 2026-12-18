@@ -70,17 +70,17 @@ Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
 Parity is tracked on two separate axes, each with its own app over the same
 profile and store: **functional parity** (`rustbird-gui`) and **design parity**
 (`rustbird-design`). An item is one row of the matching ledger in
-[docs/PARITY.md](docs/PARITY.md).
+[docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature.
 
 ### Functional parity — `rustbird-gui`
 
-**42 of 49 items done (86%).** 42 match Thunderbird's behaviour, 0 work with open gaps, and 7 are left out. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
+**45 of 52 items done (87%).** 44 match Thunderbird's behaviour, 1 works with open gaps, and 7 are left out. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
 pie showData
-    "Matches Thunderbird" : 42
-    "Works, with open gaps" : 0
+    "Matches Thunderbird" : 44
+    "Works, with open gaps" : 1
     "Left out / not yet ported" : 7
 ```
 
@@ -91,14 +91,14 @@ pie showData
 | Mail accounts & store: Maildir, mbox, folders, search index | 6 | 0 | 0 | `████████████████████` 100% |
 | MIME: parse/build, RFC 2047, HTML→text | 4 | 0 | 0 | `████████████████████` 100% |
 | Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 11 | 0 | 0 | `████████████████████` 100% |
-| Compose & search: editor, drafts/outbox, threading | 6 | 0 | 0 | `████████████████████` 100% |
+| Compose & search: editor, drafts/outbox, threading, filters, tags, search | 7 | 1 | 0 | `████████████████████` 100% |
 | Address book & calendar: local contacts, .ics, recurrence | 8 | 0 | 1 | `██████████████████░░` 89% |
-| Interfaces: GPUI GUI, CLI, TUI, HTML mail, PDF signing | 5 | 0 | 2 | `██████████████░░░░░░` 71% |
+| Interfaces: GPUI GUI, threads, CLI, TUI, HTML mail, PDF signing | 6 | 0 | 2 | `███████████████░░░░░` 75% |
 | Security & platform: passwords, encryption, add-ons | 2 | 0 | 4 | `███████░░░░░░░░░░░░░` 33% |
 | Rustbird-only: MCP server for agents | 1 | 0 | 0 | `████████████████████` 100% |
-| **All** | **42** | **0** | **7** | `█████████████████░░░` 86% |
+| **All** | **44** | **1** | **7** | `█████████████████░░░` 87% |
 
-"Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. No partial items remain — every ledger row either matches Thunderbird or is listed as left out below.
+"Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. One partial item remains: message filters (CLI, GUI editor, applied at sync) support a subset of Thunderbird's conditions and actions — no copy/forward/reply/priority actions or date/status conditions yet (see [docs/PARITY.md](docs/PARITY.md)).
 
 </details>
 
@@ -158,6 +158,15 @@ For a bundled macOS app (Dock/Finder icon from
 ./scripts/build-app.sh   # -> target/release/Rustbird.app
 open target/release/Rustbird.app
 ```
+
+Signed and notarized macOS release builds come from
+`scripts/release.sh`; Linux and Windows builds from the GitHub Actions
+release workflow. See [docs/RELEASING.md](docs/RELEASING.md).
+
+Building on Linux needs the GPUI and keyring system libraries, e.g. on
+Debian/Ubuntu: `pkg-config clang libxkbcommon-x11-dev libwayland-dev
+libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev
+libdbus-1-dev` (the full list is in `.github/workflows/release.yml`).
 
 Regenerate the icon assets from the source artwork with
 `packaging/macos/generate-icons.py`.
@@ -265,7 +274,8 @@ rustbird tui                             # three-pane terminal UI
 | Profile | `init` |
 | Accounts | `account add`, `account list` |
 | Folders | `folder list\|create\|delete` |
-| Mail | `mail list\|read\|search\|flags\|delete\|move\|junk\|not-junk`, `compose`, `import-mbox`, `export-mbox` |
+| Mail | `mail list\|read\|search\|flags\|tag\|untag\|delete\|move\|junk\|not-junk`, `compose`, `import-mbox`, `export-mbox` |
+| Tags | `tag list\|add\|rename\|color\|delete` (Thunderbird-compatible; synced as IMAP keywords) |
 | Network | `sync [--imap\|--pop3] [--delete-from-server] [--calendar]` |
 | Address book | `addressbook list\|search\|add\|import\|export` (vCard) |
 | UI | `tui` |
@@ -278,10 +288,11 @@ full `<account-prefix>/<folder>` name when several accounts have one.
 
 Search syntax (whitespace = AND): bare words match subject/from/to/body;
 `from:`, `to:`, `subject:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`,
-`has:attachment`, `is:unread|read|flagged|deleted`; `"quoted phrases"` work;
+`has:attachment`, `is:unread|read|flagged|deleted`, `tag:NAME` (`tag:"to do"`); `"quoted phrases"` work;
 `/regex/` or `regex:pattern` terms match case-insensitively (also after
 `from:`/`to:`/`subject:`). In the GUI, searches can be saved as virtual
-folders (`searches.json`).
+folders (`searches.json`), and message filters/tags are available in the GUI,
+CLI and sync pipeline; Thunderbird `msgFilterRules.dat` imports are supported.
 
 ## Profile layout
 
@@ -292,12 +303,14 @@ $RUSTBIRD_HOME/
   templates.json     compose templates (CLI `template` commands)
   searches.json      saved searches / virtual folders (GUI)
   spam.json          junk-filter training counts (tokens)
+  tags.json          tag definitions: name, color, IMAP keyword (default: Thunderbird's five)
   gloda.sqlite3      full-text search index (reconciled in background; fast all-account search)
   Calendars/<id>.ics   local calendars (iCalendar, one file per calendar)
   sync/<acct>-imap.json, <acct>-pop3.json, <acct>-condstore.json   server UID/UIDL/modseq maps
   Mail/
     .rustbird-key        per-profile at-rest encryption key (auto-generated)
-    Inbox.parquet        local Inbox; .Sent.parquet/.Drafts.parquet/... for specials
+    message-tags.json    tag keywords per message key (follow moves)
+    Inbox.parquet        local Inbox; .Sent.parquet/.Drafts.parquet/... for specials (or .sqlite/.mbox/.cas/.maildir by chosen format)
     .A.B.C.parquet       nested local folder A/B/C
     .<prefix>.Inbox.parquet   per-account folder namespace, e.g. acc-me/Inbox
 ```
@@ -314,9 +327,11 @@ mbox folders.
 
 - Passwords are **never written to the profile**: accounts reference
   them by environment-variable name (`--password-env VAR`, checked
-  first) or by macOS Keychain item name (`--password-keychain ACCT`
+  first) or by OS keychain item name (`--password-keychain ACCT`
   in the CLI, keychain fields in GUI Account Settings; service
-  `rustbird`, via the `security` tool). Non-macOS: env-var only.
+  `rustbird`): the macOS Keychain via the `security` tool, the Secret
+  Service (GNOME Keyring / KWallet) on Linux, Credential Manager on
+  Windows.
 - Implicit TLS (ports 993/995/465) via `native-tls`; STARTTLS
   (`starttls` security) upgrades the plain connection after the
   greeting via `rustls` (IMAP CAPABILITY / POP3 STLS / SMTP EHLO
@@ -377,6 +392,34 @@ mbox folders.
   client secret is needed for Microsoft. Gmail IMAP likewise requires a
   Google App Password or Google OAuth; normal account passwords are rejected
   by Google.
+
+- **OAuth2 (Microsoft 365 / Outlook.com / Hotmail):** Microsoft has turned
+  off password login for these accounts; sign in with Microsoft instead.
+  In the GUI press **Add Microsoft 365 / Outlook (one click)** in Account
+  Settings, or:
+
+  ```sh
+  rustbird account outlook      # browser sign-in, account auto-created
+  rustbird sync --imap
+  ```
+
+  The account uses `outlook.office365.com` (IMAP 993 / POP3 995) and
+  `smtp.office365.com:587` (STARTTLS) with XOAUTH2. Mail only: Microsoft
+  365 has no CalDAV, so calendars are not synced for these accounts.
+
+  The Microsoft client is a *public* client (no secret). Release builds
+  bake its ID in via `RUSTBIRD_MICROSOFT_CLIENT_ID=<id> cargo build …`;
+  otherwise set `MICROSOFT_OAUTH_CLIENT_ID` (env or `<profile>/.env`). To
+  register one: Microsoft Entra admin center → App registrations → New
+  registration; supported account types "Accounts in any organizational
+  directory and personal Microsoft accounts"; platform **Mobile and desktop
+  applications** with redirect URI `http://localhost`; enable "Allow
+  public client flows"; API permissions (Office 365 Exchange Online, or
+  search "outlook.office.com"): `IMAP.AccessAsUser.All`,
+  `POP.AccessAsUser.All`, `SMTP.Send`, plus `offline_access`, `openid`,
+  `email`. Work/school tenants may require admin consent unless the app's
+  publisher is verified, and tenant admins can disable IMAP/POP/SMTP AUTH
+  per mailbox.
 
 
 ## MCP server (agents)

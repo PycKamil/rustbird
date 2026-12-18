@@ -48,6 +48,11 @@ pub(crate) struct FolderModseqs {
     /// local change, not a not-yet-pulled server change.
     #[serde(default)]
     pub flags: HashMap<u32, u32>,
+    /// Tag keywords per UID as of the last sync (same role as
+    /// `flags`, for [`push_folder_keywords`] and the pull merge). A
+    /// UID without an entry has no baseline yet.
+    #[serde(default)]
+    pub keywords: HashMap<u32, Vec<String>>,
 }
 
 /// Flags replicated both ways. \Deleted/\Draft stay local-only
@@ -75,8 +80,20 @@ impl CondstoreState {
             entry.highest_modseq = 0;
             entry.modseqs.clear();
             entry.flags.clear();
+            entry.keywords.clear();
         }
         entry.flags.insert(uid, syncable_flags(flags).0);
+    }
+
+    /// Record the tag keywords a just-downloaded message carried on
+    /// the server as its keyword baseline. Call after
+    /// [`CondstoreState::record_flags`] for the same UID.
+    pub fn record_keywords(&mut self, remote: &str, uidvalidity: u32, uid: u32, kws: &[String]) {
+        let entry = self.folders.entry(remote.to_string()).or_default();
+        if entry.uidvalidity != uidvalidity {
+            return;
+        }
+        entry.keywords.insert(uid, tags::normalize_tags(kws));
     }
 
     /// Drop all tracked state for one UID (after a server-side
@@ -85,6 +102,7 @@ impl CondstoreState {
         if let Some(e) = self.folders.get_mut(remote) {
             e.flags.remove(&uid);
             e.modseqs.remove(&uid);
+            e.keywords.remove(&uid);
         }
     }
 
@@ -207,8 +225,158 @@ pub fn push_folder_flags(
         entry.uidvalidity = uidvalidity;
         entry.highest_modseq = 0;
         entry.modseqs.clear();
+        entry.keywords.clear();
     }
     entry.flags = baseline;
+    Ok(pushed)
+}
+
+fn ci_contains(list: &[String], k: &str) -> bool {
+    list.iter().any(|t| t.eq_ignore_ascii_case(k))
+}
+
+/// Three-way tag merge for a server-side keyword change: keywords
+/// the server dropped since `base` leave `local`, keywords it added
+/// join; local-only changes are kept. With an empty `base` (no
+/// baseline yet) this is the union, so a first sync never removes a
+/// tag.
+pub fn merge_server_keywords(local: &[String], base: &[String], server: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = local
+        .iter()
+        .filter(|t| !(ci_contains(base, t) && !ci_contains(server, t)))
+        .cloned()
+        .collect();
+    for k in server {
+        if !ci_contains(base, k) && !ci_contains(&out, k) {
+            out.push(k.clone());
+        }
+    }
+    tags::normalize_tags(&out)
+}
+
+/// Apply one server FETCH's keywords to the local message `key` and
+/// return the new baseline for its UID.
+fn pull_keywords(store: &Store, key: &str, base: Option<&Vec<String>>, raw: &[String]) -> Vec<String> {
+    let server = tags::normalize_tags(&tags::tag_keywords(raw.iter().map(|s| s.as_str())));
+    let local = store.tags_of(key);
+    let merged = merge_server_keywords(&local, base.map(|b| b.as_slice()).unwrap_or(&[]), &server);
+    if merged != local {
+        let _ = store.set_tags(key, &merged);
+    }
+    server
+}
+
+/// Push local tag changes for one folder as IMAP keywords (folder
+/// SELECTed read-write by the caller; run after
+/// [`push_folder_flags`]). Mirrors the flag push: local tags vs the
+/// keyword baseline, sent as grouped `+FLAGS.SILENT`/`-FLAGS.SILENT`
+/// keyword diffs. Keywords the server will not keep (absent from
+/// PERMANENTFLAGS without `\*`) are not sent and stay local-only.
+/// UIDs with no baseline are bootstrapped from the server's current
+/// keywords, merged into the local tags (union: never removes).
+/// Returns UIDs pushed.
+#[allow(clippy::too_many_arguments)]
+pub fn push_folder_keywords(
+    store: &Store,
+    client: &mut ImapClient,
+    remote: &str,
+    local: &str,
+    uidmap: &UidMap,
+    state: &mut CondstoreState,
+    info: &rustbird_proto::SelectInfo,
+    current_uids: &[u32],
+) -> StoreResult<usize> {
+    let uidvalidity = info.uidvalidity.unwrap_or(0);
+    let local_keys = store.flags_by_key(local)?;
+    let prefix = format!("{}#{}#", remote, uidvalidity);
+    let mut baseline: HashMap<u32, Vec<String>> = match state.folders.get(remote) {
+        Some(e) if e.uidvalidity == uidvalidity => e.keywords.clone(),
+        _ => HashMap::new(),
+    };
+    let mut known: Vec<(u32, String)> = Vec::new();
+    for &uid in current_uids {
+        let Some(key) = uidmap.entries.get(&format!("{}{}", prefix, uid)) else {
+            continue;
+        };
+        if local_keys.contains_key(key) {
+            known.push((uid, key.clone()));
+        }
+    }
+    let missing: Vec<u32> = known
+        .iter()
+        .filter(|(uid, _)| !baseline.contains_key(uid))
+        .map(|(uid, _)| *uid)
+        .collect();
+    if !missing.is_empty() {
+        let key_of: HashMap<u32, &String> = known.iter().map(|(u, k)| (*u, k)).collect();
+        for chunk in missing.chunks(500) {
+            let fetched = client.fetch_uids(chunk, "(UID FLAGS)").map_err(proto_err)?;
+            for m in fetched {
+                let Some(uid) = m.uid else { continue };
+                if let Some(key) = key_of.get(&uid) {
+                    let server = pull_keywords(store, key, None, &m.keywords);
+                    baseline.insert(uid, server);
+                }
+            }
+        }
+    }
+    let tag_map = store.tag_map();
+    // Group by identical (adds, removes) keyword diff.
+    let mut groups: HashMap<(Vec<String>, Vec<String>), Vec<u32>> = HashMap::new();
+    for (uid, key) in &known {
+        let Some(base) = baseline.get(uid) else { continue };
+        let local_tags = tag_map.get(key).cloned().unwrap_or_default();
+        let adds: Vec<String> = local_tags
+            .iter()
+            .filter(|t| !ci_contains(base, t) && info.allows_keyword(t))
+            .cloned()
+            .collect();
+        let removes: Vec<String> = base
+            .iter()
+            .filter(|t| !ci_contains(&local_tags, t))
+            .cloned()
+            .collect();
+        if !adds.is_empty() || !removes.is_empty() {
+            groups.entry((adds, removes)).or_default().push(*uid);
+        }
+    }
+    let mut pushed = 0usize;
+    for ((adds, removes), uids) in &groups {
+        for chunk in uids.chunks(500) {
+            let add_ok = adds.is_empty()
+                || client
+                    .uid_store_keywords(chunk, StoreMode::Add, adds)
+                    .is_ok();
+            let remove_ok = removes.is_empty()
+                || client
+                    .uid_store_keywords(chunk, StoreMode::Remove, removes)
+                    .is_ok();
+            if add_ok && remove_ok {
+                for uid in chunk {
+                    let mut b: Vec<String> = baseline[uid]
+                        .iter()
+                        .filter(|t| !ci_contains(removes, t))
+                        .cloned()
+                        .collect();
+                    b.extend(adds.iter().cloned());
+                    baseline.insert(*uid, tags::normalize_tags(&b));
+                    pushed += 1;
+                }
+            }
+        }
+    }
+    let current: HashSet<u32> = current_uids.iter().copied().collect();
+    baseline.retain(|uid, _| current.contains(uid));
+    let entry = state.folders.entry(remote.to_string()).or_default();
+    if entry.uidvalidity != uidvalidity {
+        // Same reset as the flag push: nothing from the old
+        // UIDVALIDITY may survive.
+        entry.uidvalidity = uidvalidity;
+        entry.highest_modseq = 0;
+        entry.modseqs.clear();
+        entry.flags.clear();
+    }
+    entry.keywords = baseline;
     Ok(pushed)
 }
 
@@ -602,9 +770,11 @@ pub fn sync_folder(
                         let mut vanished = 0usize;
                         let mut modseqs = prev.modseqs.clone();
                         let mut synced_flags = prev.flags.clone();
+                        let mut synced_kw = prev.keywords.clone();
                         for uid in &delta.vanished {
                             modseqs.remove(uid);
                             synced_flags.remove(uid);
+                            synced_kw.remove(uid);
                             if let Some(key) = uidmap.entries.remove(&format!("{}{}", prefix, uid))
                             {
                                 let _ = store.expunge_message_local(local, &key);
@@ -619,6 +789,9 @@ pub fn sync_folder(
                                     uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned()
                                 {
                                     let _ = store.set_flags(local, &key, fm.flags);
+                                    let kw =
+                                        pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
+                                    synced_kw.insert(uid, kw);
                                     changed += 1;
                                 }
                             }
@@ -630,6 +803,7 @@ pub fn sync_folder(
                                 highest_modseq: info.highest_modseq.unwrap_or(prev.highest_modseq),
                                 modseqs,
                                 flags: synced_flags,
+                                keywords: synced_kw,
                             },
                         );
                         return Ok((changed, vanished));
@@ -661,6 +835,11 @@ pub fn sync_folder(
     } else {
         HashMap::new()
     };
+    let mut synced_kw: HashMap<u32, Vec<String>> = if same_validity {
+        prev.as_ref().unwrap().keywords.clone()
+    } else {
+        HashMap::new()
+    };
     let known: Vec<u32> = current_uids
         .iter()
         .copied()
@@ -668,11 +847,19 @@ pub fn sync_folder(
         .collect();
     let mut changed = 0usize;
     for chunk in known.chunks(500) {
-        for (uid, flags, ms) in client.fetch_modseqs(chunk).map_err(proto_err)? {
+        let fetched = client
+            .fetch_uids(chunk, "(UID FLAGS MODSEQ)")
+            .map_err(proto_err)?;
+        for fm in fetched {
+            let (Some(uid), Some(ms)) = (fm.uid, fm.modseq) else {
+                continue;
+            };
             if modseqs.get(&uid) != Some(&ms) {
-                synced_flags.insert(uid, syncable_flags(flags).0);
+                synced_flags.insert(uid, syncable_flags(fm.flags).0);
                 if let Some(key) = uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned() {
-                    let _ = store.set_flags(local, &key, flags);
+                    let _ = store.set_flags(local, &key, fm.flags);
+                    let kw = pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
+                    synced_kw.insert(uid, kw);
                     changed += 1;
                 }
             }
@@ -690,6 +877,7 @@ pub fn sync_folder(
         for uid in gone {
             modseqs.remove(&uid);
             synced_flags.remove(&uid);
+            synced_kw.remove(&uid);
             if let Some(key) = uidmap.entries.remove(&format!("{}{}", prefix, uid)) {
                 let _ = store.expunge_message_local(local, &key);
                 vanished += 1;
@@ -706,6 +894,7 @@ pub fn sync_folder(
             highest_modseq: highest,
             modseqs,
             flags: synced_flags,
+            keywords: synced_kw,
         },
     );
     Ok((changed, vanished))
@@ -728,6 +917,7 @@ mod tests {
                 highest_modseq: 99,
                 modseqs: [(101, 700), (102, 701)].into_iter().collect(),
                 flags: [(101, Flags::SEEN.0), (102, 0)].into_iter().collect(),
+                keywords: [(101, vec!["$label1".to_string()])].into_iter().collect(),
             },
         );
         s.save(&path).unwrap();
@@ -759,6 +949,17 @@ mod tests {
         std::thread::JoinHandle<()>,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
+        push_mock_with("* 1 FETCH (UID 101 FLAGS ())")
+    }
+
+    /// Like [`push_mock`], answering FETCH with `fetch_line`.
+    fn push_mock_with(
+        fetch_line: &'static str,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         let stored = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -778,7 +979,7 @@ mod tests {
                 let line = line.trim_end().to_string();
                 let tag = line.split_whitespace().next().unwrap_or("a1").to_string();
                 if line.contains(" FETCH ") {
-                    w.write_all(b"* 1 FETCH (UID 101 FLAGS ())\r\n").unwrap();
+                    w.write_all(format!("{fetch_line}\r\n").as_bytes()).unwrap();
                     w.write_all(format!("{tag} OK FETCH done\r\n").as_bytes())
                         .unwrap();
                 } else if line.contains(" STORE ") {
@@ -831,10 +1032,10 @@ mod tests {
                     w.write_all(format!("{tag} OK [READ-WRITE] done\r\n").as_bytes())
                         .unwrap();
                 } else if l.contains("UID COPY") {
-                    w.write_all(format!("{tag} OK [COPYUID 4242 55] COPY done\r\n").as_bytes())
+                    w.write_all(format!("{tag} OK [COPYUID 4242 7 55] COPY done\r\n").as_bytes())
                         .unwrap();
                 } else if l.contains("UID MOVE") {
-                    w.write_all(format!("{tag} OK [COPYUID 4242 56] MOVE done\r\n").as_bytes())
+                    w.write_all(format!("{tag} OK [COPYUID 4242 7 56] MOVE done\r\n").as_bytes())
                         .unwrap();
                 } else {
                     w.write_all(format!("{tag} OK done\r\n").as_bytes())
@@ -991,6 +1192,91 @@ mod tests {
                 "{lines:?}"
             );
         }
+        client.logout().unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_server_keywords_is_three_way() {
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Server added `work`, dropped `old`; local-only `mine` stays.
+        assert_eq!(
+            merge_server_keywords(&v(&["mine", "old"]), &v(&["old"]), &v(&["work"])),
+            v(&["mine", "work"])
+        );
+        // No baseline: union, nothing removed.
+        assert_eq!(
+            merge_server_keywords(&v(&["mine"]), &[], &v(&["$label1"])),
+            v(&["$label1", "mine"])
+        );
+        // Server unchanged since baseline: a local-only tag survives
+        // (e.g. a server that refused the keyword).
+        assert_eq!(
+            merge_server_keywords(&v(&["mine"]), &v(&[]), &v(&[])),
+            v(&["mine"])
+        );
+    }
+
+    #[test]
+    fn push_keywords_bootstraps_then_diffs() {
+        use std::net::TcpStream;
+        let root =
+            std::env::temp_dir().join(format!("rustbird-kwpush-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root);
+        store.init().unwrap();
+        let raw = b"From: a@example.com\r\nSubject: hi\r\n\r\nbody\r\n";
+        let key = store.add_message("Inbox", raw, Flags::SEEN).unwrap();
+        let mut uidmap = UidMap::default();
+        uidmap
+            .entries
+            .insert("INBOX#4242#101".to_string(), key.clone());
+        // Tagged locally before this sync knew the server's keywords.
+        store.set_tags(&key, &["todo"]).unwrap();
+
+        let (port, server, stored) =
+            push_mock_with("* 1 FETCH (UID 101 FLAGS (\\Seen $label1 $Forwarded))");
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut client = ImapClient::new(Box::new(stream)).unwrap();
+        let mut state = CondstoreState::default();
+        let mut info = rustbird_proto::SelectInfo {
+            uidvalidity: Some(4242),
+            ..Default::default()
+        };
+        let push = |client: &mut ImapClient,
+                    state: &mut CondstoreState,
+                    info: &rustbird_proto::SelectInfo| {
+            push_folder_keywords(&store, client, "INBOX", "Inbox", &uidmap, state, info, &[101])
+                .unwrap()
+        };
+        // Bootstrap: server $label1 merges in ($Forwarded is not a
+        // tag), local `todo` is pushed, nothing is removed.
+        assert_eq!(push(&mut client, &mut state, &info), 1);
+        assert_eq!(store.tags_of(&key), vec!["$label1", "todo"]);
+        assert_eq!(
+            state.folders["INBOX"].keywords[&101],
+            vec!["$label1", "todo"]
+        );
+        {
+            let lines = stored.lock().unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("UID STORE 101 +FLAGS.SILENT (todo)"), "{}", lines[0]);
+        }
+        // Unchanged: no STORE.
+        assert_eq!(push(&mut client, &mut state, &info), 0);
+        // Local removal reaches the server.
+        store.remove_tag(&key, "$label1").unwrap();
+        assert_eq!(push(&mut client, &mut state, &info), 1);
+        assert!(stored.lock().unwrap()[1].contains("UID STORE 101 -FLAGS.SILENT ($label1)"));
+        // A server without `\*` in PERMANENTFLAGS never gets new
+        // keywords: the tag stays local-only and unbaselined.
+        info.permanent_flags = Some(vec!["\\Seen".into(), "$label1".into()]);
+        store.add_tags(&key, &["project"]).unwrap();
+        assert_eq!(push(&mut client, &mut state, &info), 0);
+        assert_eq!(stored.lock().unwrap().len(), 2);
+        assert_eq!(state.folders["INBOX"].keywords[&101], vec!["todo"]);
+        assert_eq!(store.tags_of(&key), vec!["project", "todo"]);
         client.logout().unwrap();
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
