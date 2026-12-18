@@ -434,6 +434,7 @@ impl RustbirdApp {
             all_day: f.all_day,
             rrule,
             tzid: f.tzid.clone(),
+            reminder_minutes: None,
         };
         let target = if self.calendars.iter().any(|c| c.id == f.calendar_id) {
             f.calendar_id.clone()

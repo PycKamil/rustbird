@@ -8,6 +8,8 @@ members = [
     "crates/rustbird-cli",
     "crates/rustbird-calendar",
     "crates/rustbird-gui",
+    "crates/rustbird-design",
+    "crates/rustbird-media",
     "crates/rustbird-mcp",
     "crates/rustbird-app",
 ]

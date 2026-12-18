@@ -284,10 +284,10 @@ mod tests {
             "free free from https://Bad.Example.COM:8080/x?q=1 and www.example.org",
         );
         let toks = tokens_of(&m);
-        assert!(toks.contains(&"s:free".to_string()), "{toks:?}");
-        assert!(toks.contains(&"b:free".to_string()), "{toks:?}");
-        assert!(toks.contains(&"f:sender.example".to_string()), "{toks:?}");
-        assert!(toks.contains(&"u:bad.example.com".to_string()), "{toks:?}");
+        assert!(toks.iter().any(|i| i == "s:free"), "{toks:?}");
+        assert!(toks.iter().any(|i| i == "b:free"), "{toks:?}");
+        assert!(toks.iter().any(|i| i == "f:sender.example"), "{toks:?}");
+        assert!(toks.iter().any(|i| i == "u:bad.example.com"), "{toks:?}");
         assert_eq!(toks.iter().filter(|t| *t == "b:free").count(), 1);
     }
 

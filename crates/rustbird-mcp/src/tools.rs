@@ -270,7 +270,8 @@ pub(crate) fn call_tool(server: &McpServer, name: &str, args: &Value) -> ToolRes
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or("search_mail requires a string 'query' argument")?;
-            let q = SearchQuery::parse(query).resolve_tags(&rustbird_core::TagSet::load(&server.profile_dir));
+            let q = SearchQuery::parse(query)
+                .resolve_tags(&rustbird_core::TagSet::load(&server.profile_dir));
             let store = store_of(server);
             let limit = limit_arg(args, 50, 200);
             let offset = offset_arg(args);

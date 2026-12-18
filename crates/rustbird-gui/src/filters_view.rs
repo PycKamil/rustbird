@@ -395,7 +395,11 @@ impl FilterForm {
     }
 
     fn toggle_add_tag(&mut self, key: &str) {
-        if let Some(pos) = self.add_tags.iter().position(|t| t.eq_ignore_ascii_case(key)) {
+        if let Some(pos) = self
+            .add_tags
+            .iter()
+            .position(|t| t.eq_ignore_ascii_case(key))
+        {
             self.add_tags.remove(pos);
         } else {
             self.add_tags.push(key.to_string());

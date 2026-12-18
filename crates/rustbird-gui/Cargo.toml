@@ -17,13 +17,13 @@ rustbird-proto = { path = "../rustbird-proto" }
 rustbird-calendar = { path = "../rustbird-calendar" }
 rustbird-mcp = { path = "../rustbird-mcp" }
 rustbird-app = { path = "../rustbird-app" }
+rustbird-media = { path = "../rustbird-media" }
 gpui-kit = "1"
 gpui-base = "1.0.0"
 rfd = "0.15"
 serde_json.workspace = true
 serde.workspace = true
-# Remote images, fetched only when the user clicks "Load remote images".
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "gzip"] }
+
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

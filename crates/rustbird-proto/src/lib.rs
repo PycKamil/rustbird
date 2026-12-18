@@ -177,8 +177,7 @@ fn hs_write<S: Write>(w: &mut S, line: &str) -> ProtoResult<()> {
 }
 
 /// Buffered reader + cloned writer over the same socket for the
-/// plaintext STARTTLS dialogue, so the socket can be extracted for
-/// the TLS wrap afterwards (`BufReader` itself is not `Write`).
+/// STARTTLS upgrade and TLS wrap afterwards (`BufReader` itself is not `Write`).
 struct HsStream {
     reader: io::BufReader<TcpStream>,
     writer: TcpStream,
@@ -208,8 +207,8 @@ impl io::BufRead for HsStream {
     }
 }
 
-/// Plaintext STARTTLS dialogue for `kind`: consume the greeting, check
-/// the upgrade is advertised (IMAP CAPABILITY / SMTP EHLO; POP3 attempts
+/// STARTTLS upgrade for `kind`: consume the greeting, check that the
+/// upgrade is advertised (IMAP CAPABILITY / SMTP EHLO; POP3 attempts
 /// STLS directly), issue the upgrade command, read its OK. Returns the
 /// greeting lines. `io` is buffered by the caller.
 fn starttls_handshake<S: io::BufRead + Write>(
@@ -518,11 +517,74 @@ impl std::io::Read for LiteralReader<'_> {
     }
 }
 
+/// Extract the mailbox name from the part of a LIST line after the flags:
+/// ` "<delimiter>" <mailbox>`. Accepts a quoted or bare mailbox name.
+fn parse_list_mailbox(rest: &str) -> Option<String> {
+    let mut s = rest.trim_start();
+    // Skip the hierarchy delimiter: quoted string, NIL, or bare atom.
+    if s.starts_with('"') {
+        let mut esc = false;
+        let mut end = s.len();
+        for (i, c) in s.char_indices().skip(1) {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if c == '\\' {
+                esc = true;
+                continue;
+            }
+            if c == '"' {
+                end = i + 1;
+                break;
+            }
+        }
+        s = s[end..].trim_start();
+    } else {
+        s = s
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim_start())
+            .unwrap_or("");
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = s.strip_prefix('"') {
+        let mut name = String::new();
+        let mut esc = false;
+        for c in stripped.chars() {
+            if esc {
+                name.push(c);
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                break;
+            } else {
+                name.push(c);
+            }
+        }
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    } else {
+        let name = s.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+}
+
 fn quote_imap(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Extract all quoted strings from a line (for LIST parsing).
+#[allow(dead_code)]
 fn quoted_strings(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes: Vec<char> = s.chars().collect();
@@ -982,16 +1044,20 @@ impl ImapClient {
         resp.check()?;
         let mut out = Vec::new();
         for line in resp.untagged("LIST") {
-            let qs = quoted_strings(line);
-            // LIST response: last quoted string is the mailbox name
-            // (first is the hierarchy delimiter).
-            if let Some(name) = qs.last() {
-                let flags = line
-                    .split_once('(')
-                    .and_then(|(_, rest)| rest.split_once(')'))
-                    .map(|(f, _)| f.to_string())
-                    .unwrap_or_default();
-                out.push((name.clone(), flags));
+            // Line shape: * LIST (<flags>) "<delim>" <mailbox>
+            // The mailbox name may be quoted or a bare atom (mail.com
+            // sends bare names, e.g. `* LIST (\HasChildren) "/" INBOX`).
+            let flags = line
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(f, _)| f.to_string())
+                .unwrap_or_default();
+            let after_flags = match line.split_once(')') {
+                Some((_, rest)) => rest,
+                None => continue,
+            };
+            if let Some(name) = parse_list_mailbox(after_flags) {
+                out.push((name, flags));
             }
         }
         Ok(out)

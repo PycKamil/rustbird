@@ -228,6 +228,20 @@ fn cp1252(b: u8) -> char {
     }
 }
 
+/// Byte length of the encoded-word beginning at the start of `s` (`=?`),
+/// or None when its terminator `?=` is missing. The terminator can only
+/// follow the charset and encoding separators, so Q-encoded text that starts
+/// with `=` (e.g. `?Q?=E2...`) is not mistaken for the terminator.
+fn encoded_word_end(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("=?")?;
+    let charset_end = rest.find('?')?;
+    let after_charset = &rest[charset_end + 1..];
+    let encoding_end = after_charset.find('?')?;
+    let text_start = 2 + charset_end + 1 + encoding_end + 1;
+    let end = s[text_start..].find("?=")?;
+    Some(text_start + end + 2)
+}
+
 /// Decode all encoded-words in a header value. Whitespace between adjacent
 /// encoded-words is dropped (RFC 2047 §6.2).
 fn decode_header_value(s: &str) -> String {
@@ -246,11 +260,10 @@ fn decode_header_value(s: &str) -> String {
             }
             break;
         };
-        let Some(end_rel) = rest[start..].find("?=") else {
+        let Some(end) = encoded_word_end(&rest[start..]).map(|rel| start + rel) else {
             out.push_str(rest);
             break;
         };
-        let end = start + end_rel + 2;
         match decode_encoded_word(&rest[start..end]) {
             Some(decoded) => {
                 if prev_word {
@@ -1133,7 +1146,6 @@ fn simple_hash(data: &[u8]) -> u64 {
     h
 }
 
-/// HTML→text fallback for text-only views (see [`html::to_text`]).
 fn html_to_text(html: &str) -> String {
     html::to_text(html)
 }
@@ -1454,6 +1466,12 @@ mod tests {
         assert_eq!(decode_header_value("=?UTF-8?B?Q2Fmw6k=?="), "Café");
         // Adjacent words: inter-word whitespace dropped.
         assert_eq!(decode_header_value("=?UTF-8?Q?a?= =?UTF-8?Q?b?="), "ab");
+        // Q text beginning with an escape starts with `=`, directly after the
+        // `?Q?` separator; the terminator search must skip that `?=`.
+        assert_eq!(
+            decode_header_value("=?utf-8?Q?=E2=80=9CVingio=20namai?="),
+            "\u{201C}Vingio namai"
+        );
         assert_eq!(
             decode_header_value("plain =?UTF-8?Q?x?= tail"),
             "plain x tail"
