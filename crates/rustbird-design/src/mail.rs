@@ -281,6 +281,14 @@ impl DesignApp {
                 cx,
                 |app, _cx| app.show_move_menu = true,
             ))
+            .child(self.icon_button(
+                "tb-rotate-key",
+                KitIcon::LockKeyhole,
+                "Roll encryption key and re-encrypt all mail",
+                !busy,
+                cx,
+                |app, cx| app.rotate_encryption_key(cx),
+            ))
             .child(div().w(px(1.0)).h(px(24.0)).flex_none().bg(p.border).mx(px(3.0)))
             .child(self.icon_button(
                 "tb-quick-filter",

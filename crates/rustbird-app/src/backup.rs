@@ -52,6 +52,22 @@ pub fn parse_env_pairs(contents: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Load `<profile>/.env` into the process environment, overwriting stale
+/// values so edits to the profile's `.env` take effect on the next
+/// sync/send without restarting. Empty values and invalid names are skipped.
+pub fn load_profile_env(profile_dir: &Path) {
+    let Ok(text) = std::fs::read_to_string(profile_dir.join(".env")) else {
+        return;
+    };
+    for (k, v) in parse_env_pairs(&text) {
+        let valid_key =
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid_key && !v.is_empty() {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
 pub fn write_profile_env(profile_dir: &Path, updates: &[(String, String)]) -> std::io::Result<()> {
     let path = profile_dir.join(".env");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();

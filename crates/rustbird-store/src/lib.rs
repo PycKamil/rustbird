@@ -26,10 +26,10 @@ use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
 use rustbird_core::*;
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub mod condstore;
 pub mod gloda;
@@ -90,6 +90,8 @@ const PARQUET_DUCKDB_SCHEMA: &str = "message mail {
 }";
 
 const STORE_KEY_FILE: &str = ".rustbird-key";
+const ROTATION_MARKER_FILE: &str = ".rustbird-rotating";
+const ROTATION_BACKUP_TAG: &str = ".rotold-";
 const RAW_MAGIC: &[u8] = b"RBENC1\0";
 const RAW_MAGIC_AES128: &[u8] = b"RBENC2\0";
 
@@ -97,8 +99,7 @@ const RAW_MAGIC_AES128: &[u8] = b"RBENC2\0";
 /// format remain readable and are converted lazily on the next write.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum StorageFormat {
-    /// One compressed Apache Parquet file per folder (smallest on disk).
-    #[default]
+    /// One compressed Apache Parquet file per folder without extra columns.
     #[serde(alias = "parquet")]
     Parquet,
     /// A folder per mail folder with one .eml file per message (fastest
@@ -113,8 +114,17 @@ pub enum StorageFormat {
     Sqlite,
     /// Parquet with parsed header columns (subject/from/to/cc/message id)
     /// so DuckDB can run SQL analytics over mail without decoding raw rows.
+    #[default]
     #[serde(alias = "parquet-duckdb", alias = "duckdb", alias = "duckdb-parquet")]
     ParquetDuckDb,
+    /// Content-addressed, losslessly compressed blob file per folder:
+    /// identical messages share one compressed blob.
+    #[serde(
+        alias = "cas",
+        alias = "cas+recompression",
+        alias = "cas-lossless-recompression"
+    )]
+    Cas,
 }
 
 impl StorageFormat {
@@ -125,15 +135,17 @@ impl StorageFormat {
             StorageFormat::Mbox => 2,
             StorageFormat::Sqlite => 3,
             StorageFormat::ParquetDuckDb => 4,
+            StorageFormat::Cas => 5,
         }
     }
     fn from_code(code: u8) -> Self {
         match code {
+            0 => StorageFormat::Parquet,
             1 => StorageFormat::Folder,
             2 => StorageFormat::Mbox,
             3 => StorageFormat::Sqlite,
-            4 => StorageFormat::ParquetDuckDb,
-            _ => StorageFormat::Parquet,
+            5 => StorageFormat::Cas,
+            _ => StorageFormat::ParquetDuckDb,
         }
     }
 }
@@ -176,6 +188,93 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn generate_store_key() -> StoreResult<[u8; 32]> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut key = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| StoreError::Invalid("OS secure random generator unavailable".into()))?;
+    Ok(key)
+}
+
+fn write_store_key_file(root: &Path, key: &[u8; 32]) -> StoreResult<()> {
+    std::fs::create_dir_all(root)?;
+    let path = root.join(STORE_KEY_FILE);
+    let tmp = root.join(format!(".rustbird-key.tmp-{}", unique_name()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(hex_encode(key).as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(StoreError::Io(e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn remove_disk_path(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Finish or roll back an interrupted key rotation left by a crash. The
+/// marker records the key being rolled to: if the main key file already
+/// contains it the new folders are live and old backups are discarded;
+/// otherwise the backups are restored under the old key.
+fn recover_interrupted_rotation(root: &Path) {
+    let marker = root.join(ROTATION_MARKER_FILE);
+    let Ok(text) = std::fs::read_to_string(&marker) else {
+        return;
+    };
+    let Some(new_key) = hex_decode_32(&text) else {
+        let _ = std::fs::remove_file(&marker);
+        return;
+    };
+    let current = std::fs::read_to_string(root.join(STORE_KEY_FILE))
+        .ok()
+        .and_then(|t| hex_decode_32(&t));
+    let completed = current == Some(new_key);
+    if let Ok(rd) = std::fs::read_dir(root) {
+        let entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        for path in entries {
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(idx) = name.rfind(ROTATION_BACKUP_TAG) else {
+                continue;
+            };
+            let original = root.join(&name[..idx]);
+            if completed {
+                remove_disk_path(&path);
+            } else {
+                remove_disk_path(&original);
+                let _ = std::fs::rename(&path, &original);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&marker);
 }
 
 fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
@@ -839,16 +938,19 @@ fn format_read_mbox(
     let mut out = Vec::new();
     for r in split_mbox_ranges(&data) {
         let block = &data[r];
-        let Some(split) = block.windows(2).position(|w| w == b"\n\n") else {
-            continue;
-        };
-        let head = &block[..split];
-        let mut payload = &block[split + 2..];
         let mut key = String::new();
         let mut flags = Flags::default();
         let mut date = 0i64;
         let mut raw_len: Option<usize> = None;
-        for line in head.split(|&b| b == b'\n') {
+        let mut payload_start: Option<usize> = None;
+        let mut pos = 0usize;
+        while pos < block.len() {
+            let nl = block[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|rel| pos + rel)
+                .unwrap_or(block.len());
+            let line = &block[pos..nl];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let text = String::from_utf8_lossy(line);
             if let Some(v) = text.strip_prefix("X-Rustbird-Key: ") {
@@ -861,11 +963,39 @@ fn format_read_mbox(
                 date = v.trim().parse::<i64>().unwrap_or(0);
             } else if let Some(v) = text.strip_prefix("X-Rustbird-Length: ") {
                 raw_len = v.trim().parse::<usize>().ok();
+                let mut start = if nl < block.len() { nl + 1 } else { nl };
+                // Older Rustbird mbox files had a blank line after the
+                // metadata block.
+                if start < block.len() && block[start] == b'\n' {
+                    start += 1;
+                }
+                payload_start = Some(start);
+                break;
             }
+            if text.is_empty() {
+                // Legacy format: blank line ends the metadata block.
+                let split = if nl < block.len() { nl + 1 } else { nl };
+                if raw_len.is_some() {
+                    payload_start = Some(split);
+                }
+                break;
+            }
+            if nl >= block.len() {
+                break;
+            }
+            pos = nl + 1;
         }
         if key.is_empty() {
             continue;
         }
+        let mut payload = if let Some(start) = payload_start {
+            &block[start.min(block.len())..]
+        } else {
+            let Some(split) = block.windows(2).position(|w| w == b"\n\n") else {
+                continue;
+            };
+            &block[split + 2..]
+        };
         if payload.len() >= 2 && payload.ends_with(b"\n\n") {
             payload = &payload[..payload.len() - 2];
         }
@@ -903,10 +1033,14 @@ fn format_write_mbox(
         out.extend_from_slice(b"From - ");
         out.extend_from_slice(format_mbox_date(row.date).as_bytes());
         out.extend_from_slice(b"\n");
+        // Metadata headers sit in the message header block immediately before
+        // the (possibly binary) stored payload. With plaintext storage the
+        // resulting file is a standard Thunderbird-readable mbox; with
+        // encryption enabled the payload is authenticated ciphertext.
         out.extend_from_slice(format!("X-Rustbird-Key: {}\n", hex_encode(row.key.as_bytes())).as_bytes());
         out.extend_from_slice(format!("X-Rustbird-Flags: {}\n", row.flags.to_maildir()).as_bytes());
         out.extend_from_slice(format!("X-Rustbird-Date: {}\n", row.date).as_bytes());
-        out.extend_from_slice(format!("X-Rustbird-Length: {}\n\n", stored.len()).as_bytes());
+        out.extend_from_slice(format!("X-Rustbird-Length: {}\n", stored.len()).as_bytes());
         out.extend_from_slice(&escape_mbox_from(&stored));
         out.extend_from_slice(b"\n\n");
     }
@@ -925,6 +1059,183 @@ fn format_write_mbox(
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+// ------------------------------------------------------------------ CAS format
+// Content-addressed, losslessly compressed folder file:
+//   magic "RBCAS01\0"
+//   u32 message_count, u32 blob_count
+//   entries: key_len(u16) key flags(u32) date(i64) sha256(raw)(32)
+//   blobs:   sha256(raw)(32) stored_len(u64) stored_bytes
+// Blob bytes are zlib-compressed at best level, then optionally encrypted
+// with the store key. Identical raw messages share one blob.
+
+const CAS_MAGIC: &[u8; 8] = b"RBCAS01\0";
+
+fn sha256_32(data: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn cas_pack_blob(raw: &[u8], key: Option<(&[u8; 32], EncryptionMode)>) -> StoreResult<Vec<u8>> {
+    let mut encoder =
+        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(raw)?;
+    let compressed = encoder.finish()?;
+    match key {
+        Some((k, mode)) => encrypt_raw_mode(k, mode, &compressed),
+        None => Ok(compressed),
+    }
+}
+
+fn cas_unpack_blob(stored: &[u8], key: &[u8; 32]) -> StoreResult<Vec<u8>> {
+    let compressed = decrypt_raw(key, stored)?;
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|_| StoreError::Invalid("CAS compressed blob is damaged".into()))?;
+    Ok(out)
+}
+
+fn format_write_cas(
+    path: &Path,
+    rows: &[StoredMessage],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+) -> StoreResult<()> {
+    let mut entries: Vec<u8> = Vec::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut blobs: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    for row in rows {
+        let hash = sha256_32(&row.raw);
+        if seen.insert(hash) {
+            let stored = cas_pack_blob(&row.raw, key)?;
+            blobs.push((hash, stored));
+        }
+        let key_bytes = row.key.as_bytes();
+        if key_bytes.len() > u16::MAX as usize {
+            return Err(StoreError::Invalid("message key too long".into()));
+        }
+        entries.extend_from_slice(&(key_bytes.len() as u16).to_le_bytes());
+        entries.extend_from_slice(key_bytes);
+        entries.extend_from_slice(&row.flags.0.to_le_bytes());
+        entries.extend_from_slice(&row.date.to_le_bytes());
+        entries.extend_from_slice(&hash);
+    }
+    let base = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder.cas".into());
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", base, unique_name()));
+    let res: StoreResult<()> = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(CAS_MAGIC)?;
+        f.write_all(&(rows.len() as u32).to_le_bytes())?;
+        f.write_all(&(blobs.len() as u32).to_le_bytes())?;
+        f.write_all(&entries)?;
+        for (hash, stored) in &blobs {
+            f.write_all(hash)?;
+            f.write_all(&(stored.len() as u64).to_le_bytes())?;
+            f.write_all(stored)?;
+        }
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn cas_read_exact(f: &mut std::fs::File, buf: &mut [u8]) -> StoreResult<()> {
+    f.read_exact(buf)
+        .map_err(|_| StoreError::Invalid("CAS folder is truncated".into()))
+}
+
+fn format_read_cas(
+    path: &Path,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Vec<StoredMessage>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    cas_read_exact(&mut f, &mut magic)?;
+    if &magic != CAS_MAGIC {
+        return Err(StoreError::Invalid("not a CAS folder".into()));
+    }
+    let mut b4 = [0u8; 4];
+    cas_read_exact(&mut f, &mut b4)?;
+    let count = u32::from_le_bytes(b4) as usize;
+    cas_read_exact(&mut f, &mut b4)?;
+    let blob_count = u32::from_le_bytes(b4) as usize;
+    let mut entries: Vec<(String, Flags, i64, [u8; 32])> = Vec::with_capacity(count);
+    let mut referenced: HashSet<[u8; 32]> = HashSet::new();
+    for _ in 0..count {
+        let mut b2 = [0u8; 2];
+        cas_read_exact(&mut f, &mut b2)?;
+        let key_len = u16::from_le_bytes(b2) as usize;
+        let mut key_bytes = vec![0u8; key_len];
+        cas_read_exact(&mut f, &mut key_bytes)?;
+        cas_read_exact(&mut f, &mut b4)?;
+        let flags = Flags(u32::from_le_bytes(b4));
+        let mut b8 = [0u8; 8];
+        cas_read_exact(&mut f, &mut b8)?;
+        let date = i64::from_le_bytes(b8);
+        let mut hash = [0u8; 32];
+        cas_read_exact(&mut f, &mut hash)?;
+        if with_raw {
+            referenced.insert(hash);
+        }
+        entries.push((
+            String::from_utf8_lossy(&key_bytes).into_owned(),
+            flags,
+            date,
+            hash,
+        ));
+    }
+    let mut raw_by_hash: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+    for _ in 0..blob_count {
+        let mut hash = [0u8; 32];
+        cas_read_exact(&mut f, &mut hash)?;
+        let mut b8 = [0u8; 8];
+        cas_read_exact(&mut f, &mut b8)?;
+        let len = u64::from_le_bytes(b8);
+        if len > i64::MAX as u64 {
+            return Err(StoreError::Invalid("CAS blob is too large".into()));
+        }
+        if with_raw && referenced.contains(&hash) {
+            let file_len = f.metadata()?.len();
+            let pos = f.stream_position()?;
+            if len > file_len.saturating_sub(pos) {
+                return Err(StoreError::Invalid("CAS folder is truncated".into()));
+            }
+            let mut stored = vec![0u8; len as usize];
+            cas_read_exact(&mut f, &mut stored)?;
+            let raw = cas_unpack_blob(&stored, store_key)?;
+            raw_by_hash.insert(hash, raw);
+        } else {
+            f.seek(SeekFrom::Current(len as i64))?;
+        }
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (key, flags, date, hash) in entries {
+        let raw = if with_raw {
+            raw_by_hash.get(&hash).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        out.push(StoredMessage {
+            key,
+            flags,
+            date,
+            raw,
+        });
+    }
+    Ok(out)
 }
 
 const THUNDERBIRD_STATE_FILE: &str = ".rustbird-thunderbird.json";
@@ -1179,6 +1490,13 @@ fn thunderbird_folder_name(
     format!("{}/{}", prefix, joined)
 }
 
+/// Result of [`Store::rotate_key`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyRotation {
+    pub folders: usize,
+    pub messages: usize,
+}
+
 #[derive(Debug)]
 struct CachedFolder {
     fingerprint: FolderFingerprint,
@@ -1189,7 +1507,8 @@ struct CachedFolder {
 pub struct Store {
     root: PathBuf,
     cache: Arc<Mutex<HashMap<String, CachedFolder>>>,
-    key: [u8; 32],
+    key: Arc<RwLock<[u8; 32]>>,
+    io_lock: Arc<RwLock<()>>,
     encrypt_mode: Arc<AtomicU8>,
     storage_format: Arc<AtomicU8>,
 }
@@ -1197,14 +1516,20 @@ pub struct Store {
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
+        recover_interrupted_rotation(&root);
         let key = load_or_create_key(&root);
         Store {
             root,
             cache: Arc::new(Mutex::new(HashMap::new())),
-            key,
+            key: Arc::new(RwLock::new(key)),
+            io_lock: Arc::new(RwLock::new(())),
             encrypt_mode: Arc::new(AtomicU8::new(EncryptionMode::Aes256Gcm.code())),
-            storage_format: Arc::new(AtomicU8::new(StorageFormat::Parquet.code())),
+            storage_format: Arc::new(AtomicU8::new(StorageFormat::ParquetDuckDb.code())),
         }
+    }
+
+    fn current_key(&self) -> [u8; 32] {
+        *self.key.read().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn set_storage_format(&self, format: StorageFormat) {
@@ -1242,14 +1567,6 @@ impl Store {
         self.encryption_mode() != EncryptionMode::None
     }
 
-    fn write_key(&self) -> Option<(&[u8; 32], EncryptionMode)> {
-        let mode = self.encryption_mode();
-        if mode == EncryptionMode::None {
-            None
-        } else {
-            Some((&self.key, mode))
-        }
-    }
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -1273,11 +1590,12 @@ impl Store {
             StorageFormat::Folder => format!("{stem}.maildir"),
             StorageFormat::Mbox => format!("{stem}.mbox"),
             StorageFormat::Sqlite => format!("{stem}.sqlite"),
+            StorageFormat::Cas => format!("{stem}.cas"),
         };
         Ok(self.root.join(file))
     }
 
-    fn folder_paths(&self, name: &str) -> StoreResult<[(StorageFormat, PathBuf); 5]> {
+    fn folder_paths(&self, name: &str) -> StoreResult<[(StorageFormat, PathBuf); 6]> {
         Ok([
             (
                 StorageFormat::Parquet,
@@ -1298,6 +1616,10 @@ impl Store {
             (
                 StorageFormat::ParquetDuckDb,
                 self.folder_path_for(name, StorageFormat::ParquetDuckDb)?,
+            ),
+            (
+                StorageFormat::Cas,
+                self.folder_path_for(name, StorageFormat::Cas)?,
             ),
         ])
     }
@@ -1378,20 +1700,32 @@ impl Store {
         })
     }
 
+    fn read_rows_format_locked(
+        &self,
+        format: StorageFormat,
+        path: &Path,
+        with_raw: bool,
+    ) -> StoreResult<Vec<StoredMessage>> {
+        let key = self.current_key();
+        match format {
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb => {
+                read_parquet(path, &key, with_raw)
+            }
+            StorageFormat::Folder => format_read_folder(path, &key, with_raw),
+            StorageFormat::Mbox => format_read_mbox(path, &key, with_raw),
+            StorageFormat::Sqlite => format_read_sqlite(path, &key, with_raw),
+            StorageFormat::Cas => format_read_cas(path, &key, with_raw),
+        }
+    }
+
     fn read_rows_format(
         &self,
         format: StorageFormat,
         path: &Path,
         with_raw: bool,
     ) -> StoreResult<Vec<StoredMessage>> {
-        match format {
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb => {
-                read_parquet(path, &self.key, with_raw)
-            }
-            StorageFormat::Folder => format_read_folder(path, &self.key, with_raw),
-            StorageFormat::Mbox => format_read_mbox(path, &self.key, with_raw),
-            StorageFormat::Sqlite => format_read_sqlite(path, &self.key, with_raw),
-        }
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+        self.read_rows_format_locked(format, path, with_raw)
     }
 
     pub(crate) fn read_rows(&self, folder: &str) -> StoreResult<Vec<StoredMessage>> {
@@ -1417,6 +1751,7 @@ impl Store {
     }
 
     fn remove_folder_all_formats(&self, folder: &str) -> StoreResult<bool> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let paths = self.folder_paths(folder)?;
         let mut removed = false;
         for (_, path) in paths {
@@ -1431,21 +1766,35 @@ impl Store {
         Ok(removed)
     }
 
-    fn write_rows(&self, folder: &str, rows: &[StoredMessage]) -> StoreResult<()> {
+    fn write_rows_format_at(
+        &self,
+        format: StorageFormat,
+        path: &Path,
+        rows: &[StoredMessage],
+        key: Option<(&[u8; 32], EncryptionMode)>,
+    ) -> StoreResult<()> {
+        match format {
+            StorageFormat::Parquet => write_parquet(path, rows, key, false),
+            StorageFormat::ParquetDuckDb => write_parquet(path, rows, key, true),
+            StorageFormat::Folder => format_write_folder(path, rows, key),
+            StorageFormat::Mbox => format_write_mbox(path, rows, key),
+            StorageFormat::Sqlite => format_write_sqlite(path, rows, key),
+            StorageFormat::Cas => format_write_cas(path, rows, key),
+        }
+    }
+
+    fn write_rows_locked(&self, folder: &str, rows: &[StoredMessage]) -> StoreResult<()> {
         if !self.root.is_dir() {
             std::fs::create_dir_all(&self.root)?;
         }
         let format = self.storage_format();
         let path = self.folder_path_for(folder, format)?;
-        match format {
-            StorageFormat::Parquet => write_parquet(&path, rows, self.write_key(), false)?,
-            StorageFormat::ParquetDuckDb => {
-                write_parquet(&path, rows, self.write_key(), true)?
-            }
-            StorageFormat::Folder => format_write_folder(&path, rows, self.write_key())?,
-            StorageFormat::Mbox => format_write_mbox(&path, rows, self.write_key())?,
-            StorageFormat::Sqlite => format_write_sqlite(&path, rows, self.write_key())?,
-        }
+        let key = self.current_key();
+        let wk = match self.encryption_mode() {
+            EncryptionMode::None => None,
+            mode => Some((&key, mode)),
+        };
+        self.write_rows_format_at(format, &path, rows, wk)?;
         for (other, other_path) in self.folder_paths(folder)? {
             if other != format && other_path != path && other_path.exists() {
                 Self::remove_folder_path(&other_path);
@@ -1457,6 +1806,94 @@ impl Store {
         }
         gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
         Ok(())
+    }
+
+    fn write_rows(&self, folder: &str, rows: &[StoredMessage]) -> StoreResult<()> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+        self.write_rows_locked(folder, rows)
+    }
+
+    /// Generate a fresh store key and re-encrypt every message row in every
+    /// folder under the current storage format and encryption mode. The old
+    /// folder files are kept beside the new ones until the key file is
+    /// swapped; failures roll back, and [`recover_interrupted_rotation`]
+    /// finishes or rolls back a rotation interrupted by a crash.
+    pub fn rotate_key(&self) -> StoreResult<KeyRotation> {
+        let folders = self.list_folders()?;
+        let _guard = self.io_lock.write().unwrap_or_else(|p| p.into_inner());
+        let new_key = generate_store_key()?;
+        let mode = self.encryption_mode();
+        let marker = self.root.join(ROTATION_MARKER_FILE);
+        std::fs::create_dir_all(&self.root)?;
+        write_atomic(&marker, hex_encode(&new_key).as_bytes())?;
+        let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut messages = 0usize;
+        let mut rotated_folders = 0usize;
+        let result: StoreResult<()> = (|| {
+            for folder in &folders {
+                let (format, path) = match self.resolve_folder(folder) {
+                    Ok(v) => v,
+                    Err(StoreError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                let rows = self.read_rows_format_locked(format, &path, true)?;
+                messages += rows.len();
+                let base = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "folder".into());
+                let backup = path.with_file_name(format!("{}{}{}", base, ROTATION_BACKUP_TAG, unique_name()));
+                remove_disk_path(&backup);
+                std::fs::rename(&path, &backup)?;
+                backups.push((path.clone(), backup.clone()));
+                let wk = match mode {
+                    EncryptionMode::None => None,
+                    mode => Some((&new_key, mode)),
+                };
+                self.write_rows_format_at(format, &path, &rows, wk)?;
+                rotated_folders += 1;
+            }
+            write_store_key_file(&self.root, &new_key)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                {
+                    let mut key = self.key.write().unwrap_or_else(|p| p.into_inner());
+                    *key = new_key;
+                }
+                self.invalidate_all_cache();
+                for (_, backup) in &backups {
+                    remove_disk_path(backup);
+                }
+                // The Gloda index contains derived message text; drop it so
+                // it is rebuilt from the re-encrypted store on next search.
+                let db = gloda::gloda_db_path(&self.root);
+                for p in [
+                    db.clone(),
+                    db.with_extension("sqlite3-wal"),
+                    db.with_extension("sqlite3-shm"),
+                ] {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_file(&marker);
+                Ok(KeyRotation {
+                    folders: rotated_folders,
+                    messages,
+                })
+            }
+            Err(e) => {
+                for (original, backup) in backups.into_iter().rev() {
+                    if backup.exists() {
+                        remove_disk_path(&original);
+                        let _ = std::fs::rename(&backup, &original);
+                    }
+                }
+                self.invalidate_all_cache();
+                let _ = std::fs::remove_file(&marker);
+                Err(e)
+            }
+        }
     }
     /// Reconcile the persistent Gloda full-text/metadata index with every
     /// folder in the store. Long-running; callers run this off the UI
@@ -1748,6 +2185,7 @@ impl Store {
 
     /// Folder names (display form, without leading dot), Inbox first.
     pub fn list_folders(&self) -> StoreResult<Vec<String>> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let mut seen: HashSet<String> = HashSet::new();
         let mut names: Vec<String> = Vec::new();
         if self.folder_exists(FOLDER_INBOX) {
@@ -1772,6 +2210,7 @@ impl Store {
                         .strip_suffix(".parquet")
                         .or_else(|| fname.strip_suffix(".mbox"))
                         .or_else(|| fname.strip_suffix(".sqlite"))
+                        .or_else(|| fname.strip_suffix(".cas"))
                     {
                         Some(s) => s,
                         None => continue,
@@ -3105,6 +3544,109 @@ mod tests {
     }
 
     #[test]
+    fn rotate_key_reencrypts_every_folder_and_format() {
+        let root = temp_root("rotate-key");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let mut expected: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let cases: [(StorageFormat, &str, &str); 6] = [
+            (StorageFormat::Parquet, "Inbox", "parquet secret"),
+            (StorageFormat::Folder, "Files", "files secret"),
+            (StorageFormat::Mbox, "Mbox", "mbox secret"),
+            (StorageFormat::Sqlite, "Sqlite", "sqlite secret"),
+            (StorageFormat::ParquetDuckDb, "Duck", "duck secret"),
+            (StorageFormat::Cas, "Cas", "cas secret"),
+        ];
+        for (format, folder, subject) in cases {
+            s.set_storage_format(format);
+            if !s.folder_exists(folder) {
+                s.create_folder(folder).unwrap();
+            }
+            let raw_msg = raw(subject, "alice@example.com");
+            let key = s.add_message(folder, &raw_msg, Flags::SEEN).unwrap();
+            expected.push((folder.to_string(), key, raw_msg));
+        }
+        s.set_storage_format(StorageFormat::Parquet);
+        let old_key = std::fs::read(s.key_path()).unwrap();
+        let old_files: Vec<Vec<u8>> = [
+            "Inbox.parquet",
+            ".Files.maildir",
+            ".Mbox.mbox",
+            ".Sqlite.sqlite",
+            ".Duck.parquet",
+            ".Cas.cas",
+        ]
+        .iter()
+        .map(|name| {
+            let p = root.join(name);
+            if p.is_dir() {
+                let mut names: Vec<_> = std::fs::read_dir(&p)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| std::fs::read(e.path()).unwrap())
+                    .collect();
+                names.sort();
+                names.concat()
+            } else {
+                std::fs::read(p).unwrap_or_default()
+            }
+        })
+        .collect();
+        let result = s.rotate_key().unwrap();
+        assert!(result.folders >= 5, "{result:?}");
+        assert!(result.messages >= 5, "{result:?}");
+        let new_key = std::fs::read(s.key_path()).unwrap();
+        assert_ne!(old_key, new_key, "key file must roll");
+        assert_eq!(new_key.len(), 64);
+        for (folder, key, raw_msg) in &expected {
+            assert_eq!(&s.read_raw(folder, key).unwrap(), raw_msg, "{folder}");
+        }
+        // Every on-disk folder representation changed.
+        let new_files: Vec<Vec<u8>> = [
+            "Inbox.parquet",
+            ".Files.maildir",
+            ".Mbox.mbox",
+            ".Sqlite.sqlite",
+            ".Duck.parquet",
+            ".Cas.cas",
+        ]
+        .iter()
+        .map(|name| {
+            let p = root.join(name);
+            if p.is_dir() {
+                let mut names: Vec<_> = std::fs::read_dir(&p)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| std::fs::read(e.path()).unwrap())
+                    .collect();
+                names.sort();
+                names.concat()
+            } else {
+                std::fs::read(p).unwrap_or_default()
+            }
+        })
+        .collect();
+        for (i, (old, new)) in old_files.iter().zip(new_files.iter()).enumerate() {
+            assert_ne!(old, new, "folder {i} was not re-encrypted");
+        }
+        // A fresh Store can read the rotated store; no temporary backups
+        // or rotation marker remain.
+        let s2 = Store::new(&root);
+        for (folder, key, raw_msg) in &expected {
+            assert_eq!(&s2.read_raw(folder, key).unwrap(), raw_msg, "{folder}");
+        }
+        assert!(!root.join(ROTATION_MARKER_FILE).exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(ROTATION_BACKUP_TAG))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stored_mail_is_encrypted_and_legacy_plaintext_still_reads() {
         let root = temp_root("encrypted");
         let s = Store::new(&root);
@@ -3523,6 +4065,86 @@ mod tests {
         assert!(!root.join("Inbox.sqlite").exists());
         assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cas_format_dedups_and_recompresses_losslessly() {
+        let root = temp_root("cas-format");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        // New stores default to Parquet + DuckDB.
+        assert_eq!(s.storage_format(), StorageFormat::ParquetDuckDb);
+        s.set_storage_format(StorageFormat::Cas);
+        let body = "repeated lossless body text ".repeat(1500);
+        let msg = format!(
+            "From: alice@example.com\r\nTo: me@example.com\r\nSubject: cas test\r\n\r\n{}",
+            body
+        )
+        .into_bytes();
+        let k1 = s.add_message("Inbox", &msg, Flags::SEEN).unwrap();
+        let k2 = s.add_message("Inbox", &msg, Flags::FLAGGED).unwrap();
+        let cas_path = root.join("Inbox.cas");
+        assert!(cas_path.is_file());
+        let size = std::fs::metadata(&cas_path).unwrap().len();
+        assert!(
+            size < msg.len() as u64,
+            "CAS should compress and deduplicate: file {} bytes vs one message {} bytes",
+            size,
+            msg.len()
+        );
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), msg);
+        assert_eq!(s.read_raw("Inbox", &k2).unwrap(), msg);
+        let metas = s.list_messages("Inbox").unwrap();
+        assert_eq!(metas.len(), 2);
+        assert!(metas.iter().any(|m| m.id == k1 && m.flags.contains(Flags::SEEN)));
+        assert!(metas.iter().any(|m| m.id == k2 && m.flags.contains(Flags::FLAGGED)));
+        // CAS blobs are encrypted at rest too.
+        let bytes = std::fs::read(&cas_path).unwrap();
+        assert!(!bytes.windows(18).any(|w| w == b"repeated lossless "));
+        // Switching formats keeps all rows readable and converts on next save.
+        s.set_storage_format(StorageFormat::ParquetDuckDb);
+        s.add_message("Inbox", &raw("cas converted", "bob@example.com"), Flags::default())
+            .unwrap();
+        assert!(!cas_path.exists());
+        assert!(root.join("Inbox.parquet").is_file());
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), msg);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mbox_storage_is_a_plain_standard_mbox_when_unencrypted() {
+        let root = temp_root("mbox-tb");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_encryption_mode(EncryptionMode::None);
+        s.set_storage_format(StorageFormat::Mbox);
+        let msg = raw("tb mbox", "alice@example.com");
+        let key = s.add_message("Inbox", &msg, Flags::SEEN).unwrap();
+        let bytes = std::fs::read(root.join("Inbox.mbox")).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("From - "), "{}", text);
+        let idx = text.find("X-Rustbird-Length: ").unwrap();
+        let after = &text[idx..];
+        let line_end = after.find('\n').unwrap();
+        // The original RFC 5322 header block follows the metadata headers
+        // directly, so Thunderbird parses the message as a normal mbox mail.
+        assert!(
+            after[line_end + 1..].starts_with("From: alice <alice@example.com>\r\n"),
+            "{:?}",
+            &after[line_end + 1..(line_end + 80).min(after.len())]
+        );
+        assert_eq!(s.read_raw("Inbox", &key).unwrap(), msg);
+        // Import through the standard Thunderbird mbox importer.
+        let root2 = temp_root("mbox-tb2");
+        let s2 = Store::new(&root2);
+        s2.init().unwrap();
+        let n = s2.import_mbox("Inbox", &bytes).unwrap();
+        assert_eq!(n, 1);
+        let metas = s2.list_messages("Inbox").unwrap();
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].subject, "tb mbox");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 
     #[test]

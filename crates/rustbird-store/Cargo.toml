@@ -20,3 +20,5 @@ parquet = { version = "55", default-features = false, features = ["snap", "flate
 # Stored-mail key generation and at-rest AES-256-GCM (obfuscation, not a
 # user-password vault: the key lives beside the profile).
 ring = "0.17"
+# Lossless content compression for the CAS storage format.
+flate2 = "1"

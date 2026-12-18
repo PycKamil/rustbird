@@ -393,8 +393,8 @@ impl FieldId {
             FieldId::SmtpHost => "smtp.example.com:465",
             FieldId::SmtpUser => "SMTP username",
             FieldId::PasswordEnv => "Env var holding the password",
-            FieldId::OauthClientId => "Google OAuth client ID",
-            FieldId::OauthSecretEnv => "Env var holding the OAuth secret",
+            FieldId::OauthClientId => "OAuth client ID (Google or Microsoft)",
+            FieldId::OauthSecretEnv => "OAuth secret env (Google; blank for Microsoft)",
             FieldId::ExcludeFolders => "Folders to exclude, comma separated",
             FieldId::PdfSigText => "Type your name",
             FieldId::PdfText => "Add text or date to place on the PDF",
@@ -625,10 +625,41 @@ pub struct GuiSettings {
     /// `None` falls back to the legacy boolean `storage_encrypt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_encryption: Option<EncryptionMode>,
+    /// Mail pane and column layout, kept across restarts and view switches.
+    #[serde(default = "default_folder_width")]
+    pub folder_width: f32,
+    #[serde(default = "default_list_width")]
+    pub list_width: f32,
+    #[serde(default = "default_col_from")]
+    pub col_from: f32,
+    #[serde(default = "default_col_subject")]
+    pub col_subject: f32,
+    #[serde(default = "default_col_date")]
+    pub col_date: f32,
+    #[serde(default = "default_col_size")]
+    pub col_size: f32,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_folder_width() -> f32 {
+    190.0
+}
+fn default_list_width() -> f32 {
+    560.0
+}
+fn default_col_from() -> f32 {
+    130.0
+}
+fn default_col_subject() -> f32 {
+    200.0
+}
+fn default_col_date() -> f32 {
+    76.0
+}
+fn default_col_size() -> f32 {
+    64.0
 }
 
 /// Thunderbird's default automatic check interval: every 10 minutes.
@@ -661,9 +692,15 @@ impl Default for GuiSettings {
             comprehensive_attachments: false,
             link_status_location: LinkStatusLocation::Left,
             show_all_accounts: true,
-            storage_format: StorageFormat::Parquet,
+            storage_format: StorageFormat::ParquetDuckDb,
             storage_encrypt: true,
             storage_encryption: None,
+            folder_width: default_folder_width(),
+            list_width: default_list_width(),
+            col_from: default_col_from(),
+            col_subject: default_col_subject(),
+            col_date: default_col_date(),
+            col_size: default_col_size(),
         }
     }
 }
@@ -750,24 +787,7 @@ pub fn is_openable_url(url: &str) -> bool {
 }
 
 pub fn load_profile_env(profile_dir: &Path) {
-    let Ok(text) = std::fs::read_to_string(profile_dir.join(".env")) else {
-        return;
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line).trim();
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim().trim_matches('"').trim_matches('\'');
-            let valid_key = !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if valid_key && !v.is_empty() && std::env::var_os(k).is_none() {
-                std::env::set_var(k, v);
-            }
-        }
-    }
+    rustbird_app::backup::load_profile_env(profile_dir);
 }
 
 pub fn settings_section(p: &Palette, title: &str) -> AnyElement {

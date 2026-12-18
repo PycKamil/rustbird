@@ -23,6 +23,7 @@ pub mod accounts;
 pub mod backup;
 pub mod send;
 pub mod sync;
+pub mod thunderbird;
 
 use rustbird_proto::ProtoError;
 use rustbird_store::StoreError;

@@ -195,14 +195,19 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   or with a separate key file; exports are opaque binary with no
   identifying header/extension and Save As suggests a random alphanumeric
   name of random length so a found file does not reveal what it is. Stored
-  mail uses Parquet (compressed), Parquet + DuckDB (queryable header
-  columns), SQLite (fast database) or Message files (one .eml per message)
-  folders selectable in Storage, and is encrypted at rest with a per-profile
+  mail defaults to Parquet + DuckDB (queryable header columns) and can be
+  switched in Storage to Parquet (compressed), SQLite (fast database),
+  CAS + lossless recompression (content-addressed, deduplicated compressed
+  blobs), Message files (one .eml per message) or Mbox (Thunderbird-compatible
+  single file per folder), and is encrypted at rest with a per-profile
   key generated on first launch (AES-256-GCM, AES-128-GCM or None selectable
-  in Storage). Mbox import/export remains available for migration. On first
+  in Storage); the padlock button beside Move To rolls the key and re-encrypts
+  every folder with a fresh key. Mbox import/export remains available for migration. On first
   run, Thunderbird
   mbox folders, accounts/identities/signatures, and saved PDF signatures
-  are migrated automatically.
+  are migrated automatically; Settings -> Backup also has an explicit
+  **Import Thunderbird** button for re-importing accounts, mail folders
+  and saved PDF signatures from detected or chosen Thunderbird profiles.
 - Compose dialog: From picker (including custom sender address), To/Cc/Bcc
   recipient chips with validation, formatting toolbar (bold, italic,
   underline, strike, lists, quote, preview), attachments via file picker,
@@ -297,8 +302,9 @@ $RUSTBIRD_HOME/
     .<prefix>.Inbox.parquet   per-account folder namespace, e.g. acc-me/Inbox
 ```
 
-Each logical folder is one file (`.parquet`, `.sqlite`, `.mbox` or a
-`.maildir/` directory of `.eml` files), chosen in Settings -> Storage.
+Each logical folder is one file (`.parquet`, `.sqlite`, `.cas`, `.mbox` or a
+`.maildir/` directory of `.eml` files), chosen in Settings -> Storage
+(default: Parquet + DuckDB).
 Writes are atomic and encrypted at rest with the profile's store key
 (AES-256-GCM by default). Legacy Maildir folders are migrated automatically;
 mbox import/export is supported for migration from Thunderbird's default
@@ -355,10 +361,22 @@ mbox folders.
 
   Refresh/access tokens live in `<profile>/oauth.json` (mode 0600).
   `--exclude-folder` (repeatable, `*` = prefix) skips remote folders at
-  sync time — recommended for `[Gmail]/All Mail`, which would otherwise
+  sync time - recommended for `[Gmail]/All Mail`, which would otherwise
   duplicate every message. The GUI also provides the manual fields and
-  a "Sign in with Google" button in Account Settings (blank OAuth fields =
-  `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_SECRET` from env or `<profile>/.env`).
+  a "Sign in with Google"/"Sign in with Microsoft" button in Account
+  Settings (blank OAuth fields = `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_SECRET`
+  or `MICROSOFT_OAUTH_CLIENT_ID` from env or `<profile>/.env`).
+
+- **Microsoft 365 / Outlook.com (OAuth, no password):** Microsoft disables
+  basic IMAP/POP/SMTP password login for these accounts. Register a public
+  Entra ID app (redirect URI `http://localhost`) and put
+  `MICROSOFT_OAUTH_CLIENT_ID` in `<profile>/.env` (or build with
+  `RUSTBIRD_MICROSOFT_CLIENT_ID`), then use **Sign in with Microsoft** in
+  Settings -> Accounts (or `rustbird account oauth --provider microsoft
+  --account ID`, or `rustbird account outlook` for a new account). No
+  client secret is needed for Microsoft. Gmail IMAP likewise requires a
+  Google App Password or Google OAuth; normal account passwords are rejected
+  by Google.
 
 
 ## MCP server (agents)

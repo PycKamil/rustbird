@@ -193,7 +193,13 @@ pub fn sync_accounts(
         }
         let calendar = match opts.calendar {
             CalendarSync::Off => false,
-            CalendarSync::OAuthAccounts => acc.imap.as_ref().is_some_and(|c| c.oauth.is_some()),
+            // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
+            // needed), so Microsoft-signed-in accounts skip calendar sync.
+            CalendarSync::OAuthAccounts => acc
+                .imap
+                .as_ref()
+                .and_then(|c| c.oauth.as_ref())
+                .is_some_and(|o| o.provider.is_google()),
             CalendarSync::Required => true,
         };
         if calendar {
@@ -216,7 +222,7 @@ pub fn sync_accounts(
         if let Err(e) = run {
             match e {
                 AppError::Locked(_) => return Err(e),
-                e => errors.push(format!("{}", e)),
+                e => errors.push(credential_hint(acc, &format!("{}", e))),
             }
         }
     }
@@ -261,10 +267,42 @@ fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()>
     if cfg.oauth.is_some() || cfg.password().is_some() {
         return Ok(());
     }
+    let var = cfg
+        .password_env
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("(none)");
     Err(AppError::Msg(format!(
-        "{} password for account {} unavailable: set the env var named by password_env (--password-env)",
-        kind, acct
+        "{} password for account {} unavailable: set the env var named by password_env ({}) in <profile>/.env or the environment",
+        kind, acct, var
     )))
+}
+
+/// Turn provider auth failures into actionable guidance while keeping the
+/// original server response.
+fn credential_hint(acc: &Account, msg: &str) -> String {
+    let host = [&acc.imap, &acc.pop3, &acc.smtp]
+        .into_iter()
+        .flatten()
+        .map(|c| c.host.to_ascii_lowercase())
+        .next()
+        .unwrap_or_default();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("basic authentication is disabled") {
+        return format!(
+            "{} — Microsoft accounts require sign-in: open Settings -> Accounts and use Sign in with Microsoft (OAuth)",
+            msg
+        );
+    }
+    if host.contains("gmail.com")
+        && (msg.contains("AUTHENTICATIONFAILED") || lower.contains("invalid credentials"))
+    {
+        return format!(
+            "{} — Gmail IMAP requires an App Password (Google Account -> Security -> 2-Step Verification -> App passwords) or Sign in with Google in Settings -> Accounts",
+            msg
+        );
+    }
+    msg.to_string()
 }
 
 type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;

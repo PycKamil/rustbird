@@ -44,10 +44,10 @@ pub fn sync_account(profile_dir: &Path, acc: &Account) -> Result<usize, String> 
     let cfg = [&acc.imap, &acc.pop3, &acc.smtp]
         .into_iter()
         .flatten()
-        .find(|c| c.oauth.is_some())
+        .find(|c| c.oauth.as_ref().is_some_and(|o| o.provider.is_google()))
         .ok_or_else(|| {
             format!(
-                "account {} has no OAuth server for CalDAV (needs Google sign-in)",
+                "account {} has no Google OAuth server for CalDAV (needs Google sign-in; Microsoft calendars are not supported yet)",
                 acc.id
             )
         })?;

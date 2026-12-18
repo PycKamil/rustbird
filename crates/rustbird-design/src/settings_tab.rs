@@ -20,10 +20,10 @@ impl Render for AccountDragPreview {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .px(px(7.0))
-            .py(px(4.0))
-            .min_w(px(160.0))
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .min_w(px(276.0))
             .rounded_md()
             .bg(p.surface)
             .border_1()
@@ -33,7 +33,7 @@ impl Render for AccountDragPreview {
             .child(
                 Avatar::new()
                     .name(self.name.clone())
-                    .with_size(px(20.0)),
+                    .with_size(px(30.0)),
             )
             .child(
                 div()
@@ -43,7 +43,7 @@ impl Render for AccountDragPreview {
                     .child(
                         div()
                             .truncate()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
                             .child(self.name.clone()),
@@ -51,7 +51,7 @@ impl Render for AccountDragPreview {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(9.5))
+                            .text_xs()
                             .text_color(p.muted)
                             .child(self.email.clone()),
                     ),
@@ -62,6 +62,17 @@ impl Render for AccountDragPreview {
                     .text_color(p.muted),
             )
     }
+}
+
+/// OAuth provider implied by the form's servers: Microsoft-hosted
+/// (office365 / outlook.com) -> Microsoft, anything else -> Google.
+fn form_oauth_provider(f: &AccountForm) -> OAuthProvider {
+    let host = [&f.imap_host, &f.smtp_host]
+        .into_iter()
+        .map(|h| h.trim())
+        .find(|h| !h.is_empty())
+        .unwrap_or("");
+    OAuthProvider::for_host(host.rsplit_once(':').map_or(host, |(h, _)| h))
 }
 
 impl DesignApp {
@@ -194,11 +205,6 @@ impl DesignApp {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
                             .text_color(p.fg)
                             .child(title.to_string()),
                     )
@@ -241,11 +247,13 @@ impl DesignApp {
             return;
         }
         if !f.oauth_client_id.trim().is_empty() {
-            if f.oauth_secret_env.trim().is_empty() {
+            let provider = form_oauth_provider(&f);
+            if f.oauth_secret_env.trim().is_empty() && provider == OAuthProvider::Google {
                 self.account_form.error = "OAuth client ID needs the secret env var name.".into();
                 return;
             }
             let oauth = OAuthConfig {
+                provider,
                 client_id: f.oauth_client_id.trim().to_string(),
                 client_secret_env: f.oauth_secret_env.trim().to_string(),
             };
@@ -295,33 +303,28 @@ impl DesignApp {
             return;
         }
         let f = self.account_form.clone();
-        let client_id = if f.oauth_client_id.trim().is_empty() {
-            match rustbird_proto::oauth::env_client_id(&self.profile_dir) {
-                Some(id) => id,
-                None => {
-                    self.account_form.error = "No OAuth client ID: enter yours above, or set GOOGLE_OAUTH_CLIENT_ID in the env / <profile>/.env.".into();
-                    return;
-                }
+        let provider = form_oauth_provider(&f);
+        let oauth = match rustbird_app::accounts::resolve_oauth_config(
+            &self.profile_dir,
+            provider,
+            Some(f.oauth_client_id.clone()),
+            Some(f.oauth_secret_env.clone()),
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                self.account_form.error = e.to_string();
+                return;
             }
-        } else {
-            f.oauth_client_id.trim().to_string()
         };
-        let secret_env = if f.oauth_secret_env.trim().is_empty() {
-            rustbird_proto::oauth::GOOGLE_OAUTH_SECRET_ENV.to_string()
-        } else {
-            f.oauth_secret_env.trim().to_string()
-        };
-        let email = f.email.trim().to_string();
+        let client_id = oauth.client_id.clone();
+        let hint = f.email.trim().to_string();
+        let email = hint.clone();
         let user_or_email = |u: &str| {
             if u.trim().is_empty() {
                 email.clone()
             } else {
                 u.trim().to_string()
             }
-        };
-        let oauth = OAuthConfig {
-            client_id: client_id.clone(),
-            client_secret_env: secret_env.clone(),
         };
         let mk = |host: &str, u: &str, sec: Security, def: u16| -> Option<ServerConfig> {
             server_from(host, u, sec, def, "").map(|mut c| {
@@ -348,15 +351,41 @@ impl DesignApp {
             }
         };
         let profile_dir = self.profile_dir.clone();
+        let edit_id = self.account_edit_id.clone();
+        let oauth_for_save = oauth.clone();
         let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
-            let result = rustbird_proto::oauth::run_loopback_oauth(&client_id, &secret, |_url| {});
+            let name = provider.label();
+            let result = rustbird_proto::oauth::run_loopback_oauth(
+                provider,
+                &client_id,
+                secret.as_deref(),
+                Some(&hint),
+                |_url| {},
+            );
             let text = match result {
                 Ok(outcome) => match rustbird_app::accounts::store_tokens(&profile_dir, &cfgs, &outcome) {
-                    Ok(done) => format!("OK: Google sign-in complete ({})", done.join(", ")),
-                    Err(e) => format!("ERR: Google sign-in succeeded but saving tokens failed: {}", e),
+                    Ok(done) => {
+                        let mut profile = Profile::load(&profile_dir);
+                        let mut updated = false;
+                        for a in &mut profile.accounts {
+                            let matches_id = edit_id.as_deref() == Some(a.id.as_str());
+                            let matches_email = !email.is_empty() && a.email.eq_ignore_ascii_case(&email);
+                            if matches_id || matches_email {
+                                for c in [&mut a.imap, &mut a.pop3, &mut a.smtp].into_iter().flatten() {
+                                    c.oauth = Some(oauth_for_save.clone());
+                                }
+                                updated = true;
+                            }
+                        }
+                        if updated {
+                            let _ = profile.save(&profile_dir);
+                        }
+                        format!("OK: {} sign-in complete ({})", name, done.join(", "))
+                    }
+                    Err(e) => format!("ERR: {} sign-in succeeded but saving tokens failed: {}", name, e),
                 },
-                Err(e) => format!("ERR: Google sign-in failed: {}", e),
+                Err(e) => format!("ERR: {} sign-in failed: {}", name, e),
             };
             let _ = tx.send(PendingResult {
                 text,
@@ -365,24 +394,31 @@ impl DesignApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Google sign-in…".to_string();
+        self.pending_label = format!("{} sign-in.", provider.label());
         self.set_status("Waiting for browser sign-in (complete it in your browser).");
         self.start_poll(cx);
     }
 
-    pub fn start_gmail_oneclick(&mut self, cx: &mut Context<Self>) {
+    pub fn start_oauth_oneclick(&mut self, provider: OAuthProvider, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
         }
         let f = self.account_form.clone();
-        let setup = rustbird_app::accounts::GmailSetup {
-            client_id: Some(f.oauth_client_id.clone()),
-            client_secret_env: Some(f.oauth_secret_env.clone()),
+        let use_fields = form_oauth_provider(&f) == provider;
+        let field = |v: &str| use_fields.then(|| v.to_string());
+        let setup = rustbird_app::accounts::OAuthSetup {
+            provider,
+            client_id: field(&f.oauth_client_id),
+            client_secret_env: field(&f.oauth_secret_env),
             email_fallback: Some(f.email.clone()),
             name: Some(f.name.clone()),
             include_all_mail: false,
         };
-        let signin = match rustbird_app::accounts::prepare_gmail(&self.profile_dir, setup) {
+        let kind = match provider {
+            OAuthProvider::Google => "Gmail",
+            OAuthProvider::Microsoft => "Microsoft",
+        };
+        let signin = match rustbird_app::accounts::prepare_oauth_account(&self.profile_dir, setup) {
             Ok(s) => s,
             Err(e) => {
                 self.account_form.error = e.to_string();
@@ -392,8 +428,8 @@ impl DesignApp {
         let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
             let text = match signin.run(|_url| {}) {
-                Ok(acc) => format!("OK: Gmail account {} added - press Get Messages to sync", acc.email),
-                Err(e) => format!("ERR: Gmail sign-in failed: {}", e),
+                Ok(acc) => format!("OK: {} account {} added - press Get Messages to sync", kind, acc.email),
+                Err(e) => format!("ERR: {} sign-in failed: {}", kind, e),
             };
             let _ = tx.send(PendingResult {
                 text,
@@ -402,7 +438,7 @@ impl DesignApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Gmail sign-in…".to_string();
+        self.pending_label = format!("{} sign-in.", kind);
         self.set_status("Waiting for browser sign-in (complete it in your browser).");
         self.start_poll(cx);
     }
@@ -434,6 +470,114 @@ impl DesignApp {
                     app.set_status(format!("Imported {} messages into {}", n, folder));
                     app.refresh_folders();
                     app.refresh_messages();
+                }
+                Ok(None) => {}
+                Err(e) => app.set_status(e),
+            },
+        );
+    }
+
+    pub fn import_thunderbird(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let profile_dir = self.profile_dir.clone();
+        let store = self.store.clone();
+        run_async_dialog(
+            cx,
+            move || -> Result<Option<String>, String> {
+                let mut roots = discover_thunderbird_profile_dirs();
+                if roots.is_empty() {
+                    let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Choose a Thunderbird profile folder")
+                        .pick_folder()
+                    else {
+                        return Ok(None);
+                    };
+                    let looks_profile = |p: &std::path::Path| {
+                        p.join("prefs.js").is_file()
+                            || p.join("Mail").is_dir()
+                            || p.join("ImapMail").is_dir()
+                    };
+                    fn collect_roots(
+                        dir: &std::path::Path,
+                        looks_profile: &dyn Fn(&std::path::Path) -> bool,
+                        out: &mut Vec<PathBuf>,
+                    ) {
+                        if looks_profile(dir) {
+                            if !out.iter().any(|p| p == dir) {
+                                out.push(dir.to_path_buf());
+                            }
+                            return;
+                        }
+                        if let Ok(rd) = std::fs::read_dir(dir) {
+                            for entry in rd.flatten() {
+                                let p = entry.path();
+                                if p.is_dir() {
+                                    collect_roots(&p, looks_profile, out);
+                                }
+                            }
+                        }
+                    }
+                    collect_roots(&dir, &looks_profile, &mut roots);
+                    if roots.is_empty() {
+                        roots.push(dir);
+                    }
+                }
+                let mut profile = Profile::load(&profile_dir);
+                let accounts =
+                    rustbird_app::thunderbird::migrate_accounts_from_roots(&mut profile, &roots);
+                if accounts.accounts_added > 0 || accounts.signatures_filled > 0 {
+                    profile.ensure_folder_prefixes();
+                    profile
+                        .save(&profile_dir)
+                        .map_err(|e| format!("Saving imported accounts failed: {}", e))?;
+                }
+                let mail = store
+                    .migrate_thunderbird_from_roots(&roots)
+                    .map_err(|e| format!("Thunderbird mail import failed: {}", e))?;
+                let sigs = signature::import_thunderbird_signatures_from_roots(&profile_dir, &roots);
+                let mut parts: Vec<String> = Vec::new();
+                if mail.messages > 0 {
+                    parts.push(format!(
+                        "{} message(s) in {} folder(s)",
+                        mail.messages,
+                        mail.folders.len()
+                    ));
+                }
+                if accounts.accounts_added > 0 {
+                    parts.push(format!("{} account(s)", accounts.accounts_added));
+                }
+                if accounts.signatures_filled > 0 {
+                    parts.push(format!("{} account signature(s)", accounts.signatures_filled));
+                }
+                if sigs > 0 {
+                    parts.push(format!("{} PDF signature(s)", sigs));
+                }
+                if parts.is_empty() {
+                    if accounts.profiles == 0 && mail.profiles == 0 && sigs == 0 {
+                        return Ok(Some(
+                            "No Thunderbird profile data found in the selected folder(s)."
+                                .to_string(),
+                        ));
+                    }
+                    parts.push("nothing new (already imported)".to_string());
+                }
+                Ok(Some(format!(
+                    "Thunderbird import complete: {}",
+                    parts.join(", ")
+                )))
+            },
+            |app, result, _cx| match result {
+                Ok(Some(msg)) => {
+                    app.profile = Profile::load(&app.profile_dir);
+                    app.signatures = signature::load_signatures(&app.profile_dir);
+                    app.reading_cache = None;
+                    app.new_account_form();
+                    app.refresh_folders();
+                    app.refresh_messages();
+                    app.kick_gloda_reconcile();
+                    app.set_status(msg);
                 }
                 Ok(None) => {}
                 Err(e) => app.set_status(e),
@@ -1466,20 +1610,6 @@ impl DesignApp {
                                     .child("Mail stays readable when switching formats and is converted the next time it is saved."),
                             )
                             .child(self.storage_option(
-                                "storage-parquet",
-                                "Parquet (Slower but saves more disk space)",
-                                "",
-                                storage_format == StorageFormat::Parquet,
-                                cx,
-                                |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Parquet;
-                                    app.store.set_storage_format(StorageFormat::Parquet);
-                                    app.save_settings();
-                                    app.refresh_folders();
-                                    app.refresh_messages();
-                                },
-                            ))
-                            .child(self.storage_option(
                                 "storage-parquet-duckdb",
                                 "Parquet + DuckDB (SQL-queryable, saves disk space)",
                                 "",
@@ -1488,6 +1618,20 @@ impl DesignApp {
                                 |app, _cx| {
                                     app.settings.storage_format = StorageFormat::ParquetDuckDb;
                                     app.store.set_storage_format(StorageFormat::ParquetDuckDb);
+                                    app.save_settings();
+                                    app.refresh_folders();
+                                    app.refresh_messages();
+                                },
+                            ))
+                            .child(self.storage_option(
+                                "storage-parquet",
+                                "Parquet (Slower but saves more disk space)",
+                                "",
+                                storage_format == StorageFormat::Parquet,
+                                cx,
+                                |app, _cx| {
+                                    app.settings.storage_format = StorageFormat::Parquet;
+                                    app.store.set_storage_format(StorageFormat::Parquet);
                                     app.save_settings();
                                     app.refresh_folders();
                                     app.refresh_messages();
@@ -1508,6 +1652,20 @@ impl DesignApp {
                                 },
                             ))
                             .child(self.storage_option(
+                                "storage-cas",
+                                "CAS + lossless recompression (deduplicated, compressed)",
+                                "Content-addressed blobs with lossless compression and duplicate-message deduplication.",
+                                storage_format == StorageFormat::Cas,
+                                cx,
+                                |app, _cx| {
+                                    app.settings.storage_format = StorageFormat::Cas;
+                                    app.store.set_storage_format(StorageFormat::Cas);
+                                    app.save_settings();
+                                    app.refresh_folders();
+                                    app.refresh_messages();
+                                },
+                            ))
+                            .child(self.storage_option(
                                 "storage-folder",
                                 "Message files (.eml) (Portable, many small files)",
                                 "",
@@ -1516,6 +1674,20 @@ impl DesignApp {
                                 |app, _cx| {
                                     app.settings.storage_format = StorageFormat::Folder;
                                     app.store.set_storage_format(StorageFormat::Folder);
+                                    app.save_settings();
+                                    app.refresh_folders();
+                                    app.refresh_messages();
+                                },
+                            ))
+                            .child(self.storage_option(
+                                "storage-mbox",
+                                "Mbox (Thunderbird-compatible single file)",
+                                "",
+                                storage_format == StorageFormat::Mbox,
+                                cx,
+                                |app, _cx| {
+                                    app.settings.storage_format = StorageFormat::Mbox;
+                                    app.store.set_storage_format(StorageFormat::Mbox);
                                     app.save_settings();
                                     app.refresh_folders();
                                     app.refresh_messages();
@@ -1670,8 +1842,17 @@ impl DesignApp {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
+                                    .child(self.button(
+                                        "set-import-thunderbird",
+                                        "Import Thunderbird",
+                                        BtnStyle::Normal,
+                                        true,
+                                        cx,
+                                        |app, cx| app.import_thunderbird(cx),
+                                    ))
                                     .child(self.button(
                                         "set-import-mbox",
                                         "Import .mbox mailbox",
@@ -1703,7 +1884,7 @@ impl DesignApp {
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Import a Mozilla/Thunderbird mailbox file (.mbox) into Inbox; Export saves the selected folder as an .mbox archive (messages only, not account settings)."),
+                                    .child("Import Thunderbird imports accounts/identities, mail folders and saved PDF signatures from a detected Thunderbird profile (or lets you choose one). Import .mbox adds a single mailbox file to Inbox; Export saves the selected folder as an .mbox archive (messages only)."),
                             ),
                     );
             }            SettingsSection::Accounts => {
@@ -2033,6 +2214,7 @@ impl DesignApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .pt(px(6.0))
@@ -2046,7 +2228,10 @@ impl DesignApp {
                             ))
                             .child(self.button(
                                 "acct-oauth",
-                                "Sign in with Google…",
+                                &format!(
+                                    "Sign in with {}.",
+                                    form_oauth_provider(&self.account_form).label()
+                                ),
                                 BtnStyle::Normal,
                                 self.pending.is_none(),
                                 cx,
@@ -2058,7 +2243,15 @@ impl DesignApp {
                                 BtnStyle::Normal,
                                 self.pending.is_none(),
                                 cx,
-                                |app, cx| app.start_gmail_oneclick(cx),
+                                |app, cx| app.start_oauth_oneclick(OAuthProvider::Google, cx),
+                            ))
+                            .child(self.button(
+                                "acct-outlook",
+                                "Add Outlook (one click)",
+                                BtnStyle::Normal,
+                                self.pending.is_none(),
+                                cx,
+                                |app, cx| app.start_oauth_oneclick(OAuthProvider::Microsoft, cx),
                             )),
                     )
                     .child(

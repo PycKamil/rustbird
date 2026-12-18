@@ -605,6 +605,7 @@ impl ComposeWindow {
         if self.busy {
             return;
         }
+        load_profile_env(&self.profile_dir);
         self.commit_all_recipient_drafts();
         if let Some(field) = [
             FieldId::ComposeTo,

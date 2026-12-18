@@ -559,6 +559,12 @@ impl DesignApp {
     ) -> DesignApp {
         load_profile_env(&profile_dir);
         let settings = GuiSettings::load(&profile_dir);
+        let folder_width = settings.folder_width.clamp(160.0, 420.0);
+        let list_width = settings.list_width.clamp(260.0, 760.0);
+        let col_from = settings.col_from.clamp(40.0, 600.0);
+        let col_subject = settings.col_subject.clamp(40.0, 600.0);
+        let col_date = settings.col_date.clamp(40.0, 600.0);
+        let col_size = settings.col_size.clamp(40.0, 600.0);
         let store = Store::new(profile_dir.join("Mail"));
         store.set_encryption_mode(settings.encryption_mode());
         store.set_storage_format(settings.storage_format);
@@ -673,13 +679,13 @@ impl DesignApp {
             message_rx: None,
             first_frame_rendered: false,
             next_frame_armed: false,
-            folder_width: 190.0,
-            list_width: 560.0,
+            folder_width,
+            list_width,
             drag: None,
-            col_from: 130.0,
-            col_subject: 200.0,
-            col_date: 76.0,
-            col_size: 64.0,
+            col_from,
+            col_subject,
+            col_date,
+            col_size,
             col_drag: None,
             compose_dirty: Arc::new(AtomicBool::new(false)),
             compose_status: Arc::new(Mutex::new(None)),
@@ -831,6 +837,18 @@ impl DesignApp {
         self.settings.theme = pref;
         self.save_settings();
         self.applied_mode = None;
+    }
+
+    /// Mirror the current pane/column widths into settings and save them so
+    /// mail layout changes survive tab switches and app restarts.
+    pub fn persist_layout(&mut self) {
+        self.settings.folder_width = self.folder_width;
+        self.settings.list_width = self.list_width;
+        self.settings.col_from = self.col_from;
+        self.settings.col_subject = self.col_subject;
+        self.settings.col_date = self.col_date;
+        self.settings.col_size = self.col_size;
+        self.settings.save(&self.profile_dir);
     }
 
     pub fn set_status(&mut self, s: impl Into<String>) {
@@ -1583,10 +1601,43 @@ impl DesignApp {
         self.compose_windows += 1;
     }
 
+    /// Roll the at-rest store key: every message row in every folder is
+    /// re-encrypted under a fresh key, then the key file is swapped.
+    pub fn rotate_encryption_key(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.dismiss_menus();
+        self.show_move_menu = false;
+        self.show_about = false;
+        self.confirm_delete = false;
+        let (tx, rx) = channel::<PendingResult>();
+        let store = self.store.clone();
+        thread::spawn(move || {
+            let text = match store.rotate_key() {
+                Ok(rot) => format!(
+                    "OK: Encryption key rolled; re-encrypted {} message(s) in {} folder(s)",
+                    rot.messages, rot.folders
+                ),
+                Err(e) => format!("ERR: Key rotation failed: {}", e),
+            };
+            let _ = tx.send(PendingResult {
+                text,
+                new_mail: Vec::new(),
+                notify: false,
+            });
+        });
+        self.pending = Some(rx);
+        self.pending_label = "Rotating key.".to_string();
+        self.set_status("Rolling encryption key and re-encrypting all mail...");
+        self.start_poll(cx);
+    }
+
     pub fn start_sync(&mut self, cx: &mut Context<Self>, notify: bool) {
         if self.pending.is_some() {
             return;
         }
+        load_profile_env(&self.profile_dir);
         if self.profile.accounts.is_empty() {
             self.view = AppView::Settings;
             self.set_status("No accounts configured — add one in Settings");
@@ -5415,7 +5466,12 @@ impl Render for DesignApp {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|app, _ev, _w, cx| {
-                let mut had = app.drag.take().is_some() | app.col_drag.take().is_some();
+                let pane_drag = app.drag.take().is_some();
+                let col_drag = app.col_drag.take().is_some();
+                if pane_drag || col_drag {
+                    app.persist_layout();
+                }
+                let mut had = pane_drag || col_drag;
                 if app.pdf_resize.take().is_some() {
                     had = true;
                 }
@@ -5466,6 +5522,49 @@ impl Render for DesignApp {
             let x = menu_state.x.min(vp.width.as_f32() - 230.0).max(4.0);
             let y = menu_state.y.min(vp.height.as_f32() - 220.0).max(4.0);
             root = root.child(self.reading_menu_layer(x, y, menu_state.target, window, cx));
+        }
+        if self.pending_label.starts_with("Rotating key") {
+            root = root.child(
+                div()
+                    .id("rotating-key-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(p.surface.opacity(0.86))
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .px(px(28.0))
+                            .py(px(22.0))
+                            .rounded_lg()
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .shadow_2xl()
+                            .child(Spinner::new().color(p.accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child("Rolling encryption key"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Re-encrypting every email folder with a fresh key..."),
+                            ),
+                    ),
+            );
         }
         root
     }
