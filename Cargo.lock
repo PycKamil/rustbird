@@ -6723,7 +6723,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustbird-calendar",
  "rustbird-core",
@@ -6733,7 +6733,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-calendar"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustbird-core",
  "rustbird-proto",
@@ -6743,7 +6743,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "rustbird-app",
@@ -6758,7 +6758,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "keyring",
  "serde",
@@ -6767,7 +6767,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gpui-base",
  "gpui-kit",
@@ -6787,7 +6787,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rustbird-calendar",
  "rustbird-core",
@@ -6797,7 +6797,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-mime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "encoding_rs",
  "rustbird-core",
@@ -6805,7 +6805,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "native-tls",
  "rcgen",
@@ -6819,7 +6819,7 @@ dependencies = [
 
 [[package]]
 name = "rustbird-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusqlite",
  "rustbird-core",
