@@ -4,8 +4,13 @@
 #
 #   scripts/release.sh [--label alpha] [--arch arm64|x86_64] [--skip-notarize]
 #
-# Signing and notarization go through Xcode's distribution pipeline with
-# the Apple account signed in to Xcode (cloud-managed Developer ID
+# Two signing paths:
+#
+# * App Store Connect API key (CI; used when ASC_KEY_PATH is set): signs
+#   with the "Developer ID Application" identity in the keychain and
+#   notarizes with notarytool. No Xcode account needed.
+# * Otherwise, signing and notarization go through Xcode's distribution
+#   pipeline with the Apple account signed in to Xcode (cloud-managed Developer ID
 # certificate; no local certificate or notarytool credentials needed):
 # each Cargo-built app is wrapped in an .xcarchive, exported with method
 # developer-id (re-signed with the hardened runtime + timestamp) and
@@ -19,6 +24,9 @@
 # Environment:
 #   RUSTBIRD_TEAM_ID   Apple Developer team ID; default: read from the
 #                      "Apple Development" certificate in the keychain
+#   ASC_KEY_PATH       App Store Connect API key (AuthKey_XXXX.p8); with
+#   ASC_KEY_ID         its key ID and
+#   ASC_ISSUER_ID      the issuer ID, selects the API-key path
 #
 # Produces, for VERSION from Cargo.toml, an optional -LABEL and each
 # ARCH (arm64, x86_64; --arch builds only one):
@@ -43,7 +51,7 @@ while [ $# -gt 0 ]; do
             esac
             shift 2 ;;
         --skip-notarize) NOTARIZE=0; shift ;;
-        -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
         *) echo "error: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -66,9 +74,21 @@ done
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 NAME="$VERSION${LABEL:+-$LABEL}"
 
-# Any valid team signature works for the archive; export re-signs it.
-DEV_ID=$(security find-identity -v -p codesigning \
-    | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1)
+if [ -n "${ASC_KEY_PATH:-}" ]; then
+    API=1
+    : "${ASC_KEY_ID:?set ASC_KEY_ID with ASC_KEY_PATH}" "${ASC_ISSUER_ID:?set ASC_ISSUER_ID with ASC_KEY_PATH}"
+    [ -f "$ASC_KEY_PATH" ] || { echo "error: ASC_KEY_PATH $ASC_KEY_PATH not found" >&2; exit 1; }
+    # Signs the final app directly, so it must be the Developer ID identity.
+    DEV_ID=$(security find-identity -v -p codesigning \
+        | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+    [ -n "$DEV_ID" ] || { echo "error: no Developer ID Application identity in the keychain" >&2; exit 1; }
+    RUSTBIRD_TEAM_ID=${RUSTBIRD_TEAM_ID:-$(echo "$DEV_ID" | sed -n 's/.*(\([A-Z0-9]*\))$/\1/p')}
+else
+    API=0
+    # Any valid team signature works for the archive; export re-signs it.
+    DEV_ID=$(security find-identity -v -p codesigning \
+        | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -1)
+fi
 if [ -z "${RUSTBIRD_TEAM_ID:-}" ] && [ -n "$DEV_ID" ]; then
     RUSTBIRD_TEAM_ID=$(security find-certificate -c "$DEV_ID" -p \
         | openssl x509 -noout -subject -nameopt multiline \
@@ -78,7 +98,8 @@ if [ -z "${RUSTBIRD_TEAM_ID:-}" ]; then
     echo "error: set RUSTBIRD_TEAM_ID, or sign in to Xcode (Settings → Accounts) so an Apple Development certificate exists" >&2
     exit 1
 fi
-echo "==> Rustbird $NAME ($ARCHS), team $RUSTBIRD_TEAM_ID"
+if [ "$API" = 1 ]; then how="API key, $DEV_ID"; else how="Xcode account"; fi
+echo "==> Rustbird $NAME ($ARCHS), team $RUSTBIRD_TEAM_ID, signing via $how"
 if [ -n "$(git status --porcelain)" ]; then
     echo "warning: working tree has uncommitted changes" >&2
 fi
@@ -106,9 +127,16 @@ build_archive() {
     mkdir -p "$app/Contents/Helpers"
     cp "$out/rustbird" "$app/Contents/Helpers/rustbird"
     sign="${DEV_ID:--}"
-    codesign --force --options runtime --timestamp=none --identifier org.rustbird.cli \
+    # The API-key path ships this signature, so it needs a secure
+    # timestamp; the Xcode path re-signs on export.
+    if [ "$API" = 1 ]; then ts=--timestamp; else ts=--timestamp=none; fi
+    codesign --force --options runtime "$ts" --identifier org.rustbird.cli \
         --sign "$sign" "$app/Contents/Helpers/rustbird"
-    codesign --force --options runtime --timestamp=none --sign "$sign" "$app"
+    codesign --force --options runtime "$ts" --sign "$sign" "$app"
+    if [ "$API" = 1 ]; then
+        codesign --verify --deep --strict "$app"
+        return
+    fi
     cat > "$archive/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -132,9 +160,24 @@ build_archive() {
 EOF
 }
 
-# Re-sign $WORK/$1's archive with Developer ID (and upload it).
+notary() {
+    xcrun notarytool "$@" --key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID"
+}
+
+# Re-sign $WORK/$1's archive with Developer ID (and upload it). On the
+# API-key path the app is already signed: just upload it.
 export_archive() {
     arch=$1
+    if [ "$API" = 1 ]; then
+        [ "$NOTARIZE" = 1 ] || return 0
+        echo "==> Uploading $arch for notarization"
+        ditto -c -k --keepParent "$WORK/$arch/Rustbird.xcarchive/Products/Applications/Rustbird.app" \
+            "$WORK/$arch/notarize.zip"
+        notary submit "$WORK/$arch/notarize.zip" --output-format json > "$WORK/$arch/submit.json"
+        sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' "$WORK/$arch/submit.json" > "$WORK/$arch/submission-id"
+        [ -s "$WORK/$arch/submission-id" ] || { cat "$WORK/$arch/submit.json" >&2; exit 1; }
+        return
+    fi
     if [ "$NOTARIZE" = 1 ]; then
         echo "==> Signing $arch with Developer ID and uploading for notarization"
     else
@@ -153,7 +196,27 @@ export_archive() {
 finish() {
     arch=$1
     archive="$WORK/$arch/Rustbird.xcarchive"
-    if [ "$NOTARIZE" = 1 ]; then
+    if [ "$API" = 1 ]; then
+        out="$archive/Products/Applications/Rustbird.app"
+        if [ "$NOTARIZE" = 1 ]; then
+            id=$(cat "$WORK/$arch/submission-id")
+            echo "==> Waiting for $arch notarization ($id)"
+            notary wait "$id" --timeout 30m > "$WORK/$arch/wait.log" 2>&1 || true
+            notary info "$id" --output-format json > "$WORK/$arch/info.json"
+            if ! grep -q '"status" *: *"Accepted"' "$WORK/$arch/info.json"; then
+                cat "$WORK/$arch/info.json" >&2
+                notary log "$id" >&2 || true
+                echo "error: $arch notarization was not accepted" >&2
+                exit 1
+            fi
+            xcrun stapler staple "$out"
+            xcrun stapler validate "$out"
+            echo "==> Gatekeeper assessment ($arch)"
+            spctl --assess --type execute --verbose=2 "$out"
+        else
+            echo "==> $arch not notarized (--skip-notarize)"
+        fi
+    elif [ "$NOTARIZE" = 1 ]; then
         echo "==> Waiting for $arch notarization (usually a few minutes)"
         i=0
         until xcodebuild -exportNotarizedApp -archivePath "$archive" \
@@ -190,7 +253,7 @@ finish() {
     tar -C "$out/Contents/Helpers" -czf "$DIST/rustbird-cli-$NAME-macos-$arch.tar.gz" rustbird
 }
 
-cat > "$WORK/ExportOptions.plist" <<EOF
+[ "$API" = 1 ] || cat > "$WORK/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
