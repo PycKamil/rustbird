@@ -62,6 +62,17 @@ pub struct ComposeWindow {
     close_requested: bool,
     error: String,
     from_menu_open: bool,
+    recipients: HashMap<FieldId, Vec<MailAddress>>,
+    recipient_drafts: HashMap<FieldId, String>,
+    recipient_errors: HashMap<FieldId, String>,
+    show_format_preview: bool,
+}
+
+fn is_recipient_field(field: FieldId) -> bool {
+    matches!(
+        field,
+        FieldId::ComposeTo | FieldId::ComposeCc | FieldId::ComposeBcc
+    )
 }
 
 impl Focusable for ComposeWindow {
@@ -92,9 +103,7 @@ impl ComposeWindow {
         ] {
             let value = match field {
                 FieldId::ComposeFrom => state.custom_from.clone(),
-                FieldId::ComposeTo => state.to.clone(),
-                FieldId::ComposeCc => state.cc.clone(),
-                FieldId::ComposeBcc => state.bcc.clone(),
+                FieldId::ComposeTo | FieldId::ComposeCc | FieldId::ComposeBcc => String::new(),
                 _ => state.subject.clone(),
             };
             let input = cx.new(|cx| {
@@ -103,14 +112,41 @@ impl ComposeWindow {
                     .default_value(value)
             });
             let sub = cx.subscribe(&input, move |app, input, ev: &InputEvent, cx| {
-                if let InputEvent::Change = ev {
-                    let text = input.read(cx).value().to_string();
-                    app.store_field(field, text);
+                match ev {
+                    InputEvent::Change => {
+                        let text = input.read(cx).value().to_string();
+                        if is_recipient_field(field) {
+                            app.on_recipient_change(field, text);
+                        } else {
+                            app.store_field(field, text);
+                        }
+                    }
+                    InputEvent::PressEnter { .. } if is_recipient_field(field) => {
+                        app.commit_recipient_draft(field);
+                    }
+                    InputEvent::Blur if is_recipient_field(field) => {
+                        let has_draft = app
+                            .recipient_drafts
+                            .get(&field)
+                            .is_some_and(|t| !t.trim().is_empty());
+                        if has_draft {
+                            app.commit_recipient_draft(field);
+                        }
+                    }
+                    _ => {}
                 }
                 cx.notify();
             });
             inputs.insert(field, input);
             subs.push(sub);
+        }
+        let mut recipients: HashMap<FieldId, Vec<MailAddress>> = HashMap::new();
+        for (field, text) in [
+            (FieldId::ComposeTo, &state.to),
+            (FieldId::ComposeCc, &state.cc),
+            (FieldId::ComposeBcc, &state.bcc),
+        ] {
+            recipients.insert(field, rustbird_mime::parse_address_list(text));
         }
         let body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -142,6 +178,111 @@ impl ComposeWindow {
             close_requested: false,
             error: String::new(),
             from_menu_open: false,
+            recipients,
+            recipient_drafts: HashMap::new(),
+            recipient_errors: HashMap::new(),
+            show_format_preview: false,
+        }
+    }
+
+    fn sync_recipient_state(&mut self, field: FieldId) {
+        let text = self
+            .recipients
+            .get(&field)
+            .map(|list| format_addresses(list))
+            .unwrap_or_default();
+        match field {
+            FieldId::ComposeTo => self.state.to = text,
+            FieldId::ComposeCc => self.state.cc = text,
+            FieldId::ComposeBcc => self.state.bcc = text,
+            _ => {}
+        }
+    }
+
+    fn add_recipient(&mut self, field: FieldId, addr: MailAddress) -> bool {
+        let list = self.recipients.entry(field).or_default();
+        if list
+            .iter()
+            .any(|a| a.email.eq_ignore_ascii_case(&addr.email))
+        {
+            self.recipient_errors
+                .insert(field, format!("{} is already added.", addr.email));
+            return false;
+        }
+        list.push(addr);
+        self.sync_recipient_state(field);
+        true
+    }
+
+    fn remove_recipient(&mut self, field: FieldId, idx: usize) {
+        if let Some(list) = self.recipients.get_mut(&field) {
+            if idx < list.len() {
+                list.remove(idx);
+            }
+        }
+        self.sync_recipient_state(field);
+        self.recipient_errors.remove(&field);
+        self.error.clear();
+    }
+
+    fn on_recipient_change(&mut self, field: FieldId, mut text: String) {
+        self.recipient_errors.remove(&field);
+        self.error.clear();
+        while let Some(pos) = text.find([',', ';']) {
+            let head = text[..pos].trim().to_string();
+            let rest = text[pos + 1..].to_string();
+            if head.is_empty() {
+                text = rest;
+                continue;
+            }
+            match parse_recipient(&head) {
+                Ok(addr) => {
+                    self.add_recipient(field, addr);
+                    text = rest;
+                }
+                Err(e) => {
+                    self.recipient_errors.insert(field, e);
+                    self.recipient_drafts.insert(field, text);
+                    return;
+                }
+            }
+        }
+        self.recipient_drafts.insert(field, text);
+    }
+
+    fn commit_recipient_draft(&mut self, field: FieldId) {
+        let draft = self
+            .recipient_drafts
+            .get(&field)
+            .cloned()
+            .unwrap_or_default();
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            self.recipient_errors.remove(&field);
+            return;
+        }
+        match parse_recipient_list(trimmed) {
+            Ok(list) => {
+                let mut ok = true;
+                for addr in list {
+                    if !self.add_recipient(field, addr) {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    self.recipient_errors.remove(&field);
+                }
+                self.recipient_drafts.insert(field, String::new());
+            }
+            Err(e) => {
+                self.recipient_errors.insert(field, e);
+            }
+        }
+    }
+
+    fn commit_all_recipient_drafts(&mut self) {
+        for field in [FieldId::ComposeTo, FieldId::ComposeCc, FieldId::ComposeBcc] {
+            self.commit_recipient_draft(field);
         }
     }
 
@@ -191,9 +332,292 @@ impl ComposeWindow {
             .into_any_element()
     }
 
+    fn recipient_row(
+        &self,
+        label: &str,
+        field: FieldId,
+        _id: &'static str,
+        bcc_toggle: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let p = palette(cx);
+        let error = self.recipient_errors.get(&field).cloned();
+        let mut chips = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .flex_1()
+            .min_w_0()
+            .min_h(px(30.0))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded_md()
+            .border_1()
+            .border_color(if error.is_some() { p.danger } else { p.border })
+            .bg(p.surface);
+        if let Some(list) = self.recipients.get(&field) {
+            for (i, addr) in list.iter().enumerate() {
+                let idx = i;
+                let field_copy = field;
+                let chip_label = addr.to_string();
+                chips = chips.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(10.0))
+                        .bg(p.accent.opacity(0.14))
+                        .text_size(px(12.0))
+                        .text_color(p.fg)
+                        .child(
+                            div()
+                                .max_w(px(220.0))
+                                .truncate()
+                                .child(chip_label),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "recipient-chip-remove-{:?}-{}",
+                                    field, i
+                                )))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                    app.remove_recipient(field_copy, idx);
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(KitIcon::X).size(px(10.0)).text_color(p.muted)),
+                        ),
+                );
+            }
+        }
+        if let Some(state) = self.inputs.get(&field) {
+            chips = chips.child(
+                div()
+                    .flex_1()
+                    .min_w(px(120.0))
+                    .child(
+                        Input::new(state)
+                            .small()
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+            );
+        }
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .flex_1()
+            .min_w_0()
+            .child(chips);
+        if let Some(err) = error {
+            col = col.child(div().text_xs().text_color(p.danger).child(err));
+        } else if let Some(draft) = self
+            .recipient_drafts
+            .get(&field)
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+        {
+            if let Ok(list) = parse_recipient_list(draft) {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(format!(
+                            "Press Enter or comma to add {}",
+                            format_addresses(&list)
+                        )),
+                );
+            }
+        }
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_2()
+            .w_full()
+            .child(
+                div()
+                    .w(px(60.0))
+                    .flex_none()
+                    .pt(px(5.0))
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(label.to_string()),
+            )
+            .child(col);
+        if bcc_toggle && !self.state.show_bcc {
+            row = row.child(
+                div().pt(px(4.0)).flex_none().child(
+                    Button::new("compose-show-bcc")
+                        .ghost()
+                        .small()
+                        .label("Bcc")
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            app.state.show_bcc = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn apply_body_format(&mut self, format: BodyFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.body_input.clone();
+        let mut new_body = String::new();
+        input.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let (new_text, new_range) = apply_body_format(&text, sel, format);
+            state.replace_all(new_text.clone(), window, cx);
+            state.set_selected_range(new_range, cx);
+            state.focus(window, cx);
+            new_body = new_text;
+        });
+        self.state.body = new_body;
+        self.error.clear();
+        cx.notify();
+    }
+
+    fn format_button(
+        &self,
+        id: &'static str,
+        icon: KitIcon,
+        tooltip: &'static str,
+        format: BodyFormat,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .flex_none()
+            .child(
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(icon).size(px(14.0)))
+                    .tooltip(tooltip)
+                    .disabled(self.show_format_preview)
+                    .on_click(cx.listener(move |app, _ev, window, cx| {
+                        app.apply_body_format(format, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn formatting_toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .w_full()
+            .flex_none()
+            .child(self.format_button(
+                "fmt-bold",
+                KitIcon::Bold,
+                "Bold (Ctrl+B)",
+                BodyFormat::Bold,
+                cx,
+            ))
+            .child(self.format_button(
+                "fmt-italic",
+                KitIcon::Italic,
+                "Italic (Ctrl+I)",
+                BodyFormat::Italic,
+                cx,
+            ))
+            .child(self.format_button(
+                "fmt-underline",
+                KitIcon::Underline,
+                "Underline (Ctrl+U)",
+                BodyFormat::Underline,
+                cx,
+            ))
+            .child(self.format_button(
+                "fmt-strike",
+                KitIcon::Strikethrough,
+                "Strikethrough",
+                BodyFormat::Strike,
+                cx,
+            ))
+            .child(div().w(px(1.0)).h(px(18.0)).bg(p.border).mx(px(3.0)).flex_none())
+            .child(self.format_button(
+                "fmt-bullets",
+                KitIcon::List,
+                "Bulleted list",
+                BodyFormat::BulletList,
+                cx,
+            ))
+            .child(self.format_button(
+                "fmt-numbered",
+                KitIcon::ListOrdered,
+                "Numbered list",
+                BodyFormat::NumberedList,
+                cx,
+            ))
+            .child(self.format_button(
+                "fmt-quote",
+                KitIcon::Quote,
+                "Quote",
+                BodyFormat::Quote,
+                cx,
+            ))
+            .child(self.format_button(
+                "fmt-clear",
+                KitIcon::RemoveFormatting,
+                "Clear formatting",
+                BodyFormat::Clear,
+                cx,
+            ))
+            .child(div().flex_1())
+            .child(
+                Button::new("compose-preview-toggle")
+                    .ghost()
+                    .small()
+                    .label(if self.show_format_preview {
+                        "Edit"
+                    } else {
+                        "Preview"
+                    })
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.show_format_preview = !app.show_format_preview;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn action(&mut self, action: ComposeAction, _window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
+        }
+        self.commit_all_recipient_drafts();
+        if let Some(field) = [
+            FieldId::ComposeTo,
+            FieldId::ComposeCc,
+            FieldId::ComposeBcc,
+        ]
+        .into_iter()
+        .find(|f| self.recipient_errors.contains_key(f))
+        {
+            if let Some(err) = self.recipient_errors.get(&field).cloned() {
+                self.error = err;
+                return;
+            }
         }
         let Some(account) = self
             .profile
@@ -207,7 +631,7 @@ impl ComposeWindow {
             return;
         };
         if self.state.recipients().0.is_empty() {
-            self.error = "Enter at least one recipient in To:".into();
+            self.error = "Add at least one valid recipient in To:".into();
             return;
         }
         let msg = match self.state.to_message(&account, &self.store) {
@@ -327,15 +751,14 @@ impl ComposeWindow {
     fn render_inner(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let mut body = div()
-            .id("compose-body-scroll")
+            .id("compose-fields")
             .flex()
             .flex_col()
             .gap_2()
             .px(px(12.0))
-            .py(px(10.0))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
+            .pt(px(10.0))
+            .pb(px(6.0))
+            .flex_none();
 
         // From row: active identity plus a `+` button that opens the
         // in-place identity dropdown (other accounts + Custom).
@@ -395,6 +818,8 @@ impl ComposeWindow {
         from_line = from_line.child(
             div()
                 .id("compose-from-plus")
+                .relative()
+                .top(px(2.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -410,11 +835,9 @@ impl ComposeWindow {
                     cx.notify();
                 }))
                 .child(
-                    div().relative().top(px(2.0)).child(
-                        Icon::new(KitIcon::Plus)
-                            .size(px(12.0))
-                            .text_color(p.accent_fg),
-                    ),
+                    Icon::new(KitIcon::Plus)
+                        .size(px(12.0))
+                        .text_color(p.accent_fg),
                 ),
         );
         let mut from_wrap = div()
@@ -449,47 +872,28 @@ impl ComposeWindow {
                 )
                 .child(from_wrap),
         );
-        body = body.child(self.field_row("To:", FieldId::ComposeTo, "compose-to", cx));
-        let cc_input = match self.inputs.get(&FieldId::ComposeCc) {
-            Some(state) => div()
-                .id("compose-cc")
-                .flex_1()
-                .min_w_0()
-                .child(Input::new(state))
-                .into_any_element(),
-            None => div().id("compose-cc").flex_1().into_any_element(),
-        };
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .child(
-                    div()
-                        .w(px(60.0))
-                        .flex_none()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child("Cc:"),
-                )
-                .child(cc_input)
-                .when(!self.state.show_bcc, |d| {
-                    d.child(
-                        Button::new("compose-show-bcc")
-                            .ghost()
-                            .small()
-                            .label("Bcc")
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.state.show_bcc = true;
-                                cx.notify();
-                            })),
-                    )
-                }),
-        );
+        body = body.child(self.recipient_row(
+            "To:",
+            FieldId::ComposeTo,
+            "compose-to",
+            false,
+            cx,
+        ));
+        body = body.child(self.recipient_row(
+            "Cc:",
+            FieldId::ComposeCc,
+            "compose-cc",
+            true,
+            cx,
+        ));
         if self.state.show_bcc {
-            body = body.child(self.field_row("Bcc:", FieldId::ComposeBcc, "compose-bcc", cx));
+            body = body.child(self.recipient_row(
+                "Bcc:",
+                FieldId::ComposeBcc,
+                "compose-bcc",
+                false,
+                cx,
+            ));
         }
         let templates = load_templates(&self.profile_dir);
         if !templates.is_empty() {
@@ -515,15 +919,12 @@ impl ComposeWindow {
             }
             body = body.child(row);
         }
-        body = body
-            .child(self.field_row("Subject:", FieldId::ComposeSubject, "compose-subject", cx))
-            .child(div().h(px(1.0)).bg(p.border).my(px(2.0)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(260.0))
-                    .child(Textarea::new(&self.body_input).h(px(280.0))),
-            );
+        body = body.child(self.field_row(
+            "Subject:",
+            FieldId::ComposeSubject,
+            "compose-subject",
+            cx,
+        ));
         if !self.state.attachments.is_empty() {
             body = body.child(
                 div()
@@ -590,6 +991,63 @@ impl ComposeWindow {
                     .child(err),
             );
         }
+        let editor_area: gpui::AnyElement = if self.show_format_preview {
+            let html = body_to_html(&self.state.body);
+            div()
+                .id("compose-preview")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .rounded_md()
+                .border_1()
+                .border_color(p.border)
+                .bg(p.surface)
+                .p(px(10.0))
+                .child(
+                    gpui_base::TextView::html(
+                        "compose-body-preview",
+                        SharedString::from(html),
+                    )
+                    .selectable(true)
+                    .style(
+                        gpui_base::TextViewStyle::from_theme(&gpui_base::Theme::global(cx))
+                            .with_foreground(p.fg)
+                            .with_muted_foreground(p.muted)
+                            .with_border(p.border)
+                            .with_link(p.accent)
+                            .with_paragraph_gap(gpui::rems(0.35)),
+                    ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(Textarea::new(&self.body_input).w_full().h_full())
+                .into_any_element()
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .flex_1()
+                    .min_h(px(140.0))
+                    .w_full()
+                    .px(px(12.0))
+                    .pb(px(10.0))
+                    .child(self.formatting_toolbar(cx))
+                    .child(editor_area),
+            );
         let busy = self.busy;
         let footer = div()
             .flex()
@@ -695,6 +1153,12 @@ impl ComposeWindow {
                         window.remove_window();
                     }
                     cx.notify();
+                } else if cmd && ks.key == "b" {
+                    app.apply_body_format(BodyFormat::Bold, window, cx);
+                } else if cmd && ks.key == "i" {
+                    app.apply_body_format(BodyFormat::Italic, window, cx);
+                } else if cmd && ks.key == "u" {
+                    app.apply_body_format(BodyFormat::Underline, window, cx);
                 } else if ks.key == "escape" {
                     if app.from_menu_open {
                         app.from_menu_open = false;
@@ -729,7 +1193,7 @@ impl ComposeWindow {
                             .child("New Message"),
                     ),
             )
-            .child(body)
+            .child(content)
             .child(footer);
         if self.from_menu_open {
             root = root.child(
@@ -864,7 +1328,7 @@ impl ComposeWindow {
                         div()
                             .text_size(px(10.5))
                             .text_color(p.muted)
-                            .child("Type another sender address"),
+                            .child("Custom sender address"),
                     ),
             );
         menu.into_any_element()
@@ -873,14 +1337,15 @@ impl ComposeWindow {
     fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (field, state) in &self.inputs {
             let want = match field {
-                FieldId::ComposeFrom => &self.state.custom_from,
-                FieldId::ComposeTo => &self.state.to,
-                FieldId::ComposeCc => &self.state.cc,
-                FieldId::ComposeBcc => &self.state.bcc,
-                _ => &self.state.subject,
+                FieldId::ComposeFrom => self.state.custom_from.clone(),
+                FieldId::ComposeTo | FieldId::ComposeCc | FieldId::ComposeBcc => self
+                    .recipient_drafts
+                    .get(field)
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => self.state.subject.clone(),
             };
             if state.read(cx).value().as_ref() != want.as_str() {
-                let want = want.clone();
                 state.update(cx, |s, cx| s.set_value(want, window, cx));
             }
         }

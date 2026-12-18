@@ -203,7 +203,9 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   run, Thunderbird
   mbox folders, accounts/identities/signatures, and saved PDF signatures
   are migrated automatically.
-- Compose dialog: From picker, To/Cc/Bcc, attachments via file picker,
+- Compose dialog: From picker (including custom sender address), To/Cc/Bcc
+  recipient chips with validation, formatting toolbar (bold, italic,
+  underline, strike, lists, quote, preview), attachments via file picker,
   Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
 - Account Settings dialog (add/remove accounts, same env-var password
   rule), Address Book dialog (search/add/import/export vCard).

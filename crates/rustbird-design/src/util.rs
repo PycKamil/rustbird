@@ -367,8 +367,10 @@ impl FieldId {
         match self {
             FieldId::Search => "Search all messages",
             FieldId::QuickFilter => "Filter messages",
-            FieldId::ComposeFrom => "Custom sender, e.g. Name <you@example.com>",
-            FieldId::ComposeTo => "name@example.com, …",
+            FieldId::ComposeFrom => "Custom sender address, e.g. Name <you@example.com>",
+            FieldId::ComposeTo => "name@example.com",
+            FieldId::ComposeCc => "name@example.com",
+            FieldId::ComposeBcc => "name@example.com",
             FieldId::ComposeBody => "Write your message…",
             FieldId::AddrSearch => "Search contacts",
             FieldId::ContactName => "Name",
