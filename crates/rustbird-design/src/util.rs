@@ -5,15 +5,15 @@
 //! Shared helpers, palette, settings and form types for the design app.
 
 use gpui::{
-    div, img, px, rgb, AnyElement, App, Hsla, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, SharedString, Styled, StyledImage, WindowAppearance,
+    div, img, px, rgb, AnyElement, App, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, SharedString, Styled, StyledImage, WindowAppearance,
 };
 use gpui_kit::assets::IconName as KitIcon;
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::component::ActiveTheme;
 use rustbird_core::*;
-pub use rustbird_store::{EncryptionMode, StorageFormat};
 use rustbird_store::Store;
+pub use rustbird_store::{EncryptionMode, StorageFormat};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -103,17 +103,18 @@ pub const ALL_ACCOUNTS_PREFIX: &str = "__all_accounts__";
 pub const ALL_ACCOUNTS_CUSTOM_PREFIX: &str = "__all_accounts__/custom/";
 
 /// Special folders merged into the All accounts group, in display order.
-pub const ALL_ACCOUNTS_SPECIALS: [&str; 4] = [
-    FOLDER_INBOX,
-    FOLDER_SENT,
-    FOLDER_DRAFTS,
-    FOLDER_TRASH,
-];
+pub const ALL_ACCOUNTS_SPECIALS: [&str; 4] =
+    [FOLDER_INBOX, FOLDER_SENT, FOLDER_DRAFTS, FOLDER_TRASH];
 
 pub fn is_all_accounts_folder(name: &str) -> bool {
     name.starts_with(ALL_ACCOUNTS_CUSTOM_PREFIX) || {
-        if let Some(rest) = name.strip_prefix(ALL_ACCOUNTS_PREFIX).and_then(|r| r.strip_prefix('/')) {
-            !rest.is_empty() && !rest.contains('/') && !rest.ends_with('/')
+        if let Some(rest) = name
+            .strip_prefix(ALL_ACCOUNTS_PREFIX)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            !rest.is_empty()
+                && !rest.contains('/')
+                && !rest.ends_with('/')
                 && special_folder(rest).is_some()
                 && ALL_ACCOUNTS_SPECIALS
                     .iter()
@@ -125,7 +126,10 @@ pub fn is_all_accounts_folder(name: &str) -> bool {
 }
 
 pub fn is_all_accounts_merged_special(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(ALL_ACCOUNTS_PREFIX).and_then(|r| r.strip_prefix('/')) else {
+    let Some(rest) = name
+        .strip_prefix(ALL_ACCOUNTS_PREFIX)
+        .and_then(|r| r.strip_prefix('/'))
+    else {
         return false;
     };
     !rest.contains('/')
@@ -315,6 +319,7 @@ pub enum FieldId {
     SmtpHost,
     SmtpUser,
     PasswordEnv,
+    AcctPassword,
     OauthClientId,
     OauthSecretEnv,
     ExcludeFolders,
@@ -325,7 +330,7 @@ pub enum FieldId {
 }
 
 impl FieldId {
-    pub const SINGLE_LINE: [FieldId; 35] = [
+    pub const SINGLE_LINE: [FieldId; 36] = [
         FieldId::Search,
         FieldId::QuickFilter,
         FieldId::ComposeFrom,
@@ -355,6 +360,7 @@ impl FieldId {
         FieldId::SmtpHost,
         FieldId::SmtpUser,
         FieldId::PasswordEnv,
+        FieldId::AcctPassword,
         FieldId::OauthClientId,
         FieldId::OauthSecretEnv,
         FieldId::PdfSigText,
@@ -393,6 +399,7 @@ impl FieldId {
             FieldId::SmtpHost => "smtp.example.com:465",
             FieldId::SmtpUser => "SMTP username",
             FieldId::PasswordEnv => "Env var holding the password",
+            FieldId::AcctPassword => "App password (saved to encrypted .env)",
             FieldId::OauthClientId => "OAuth client ID (Google or Microsoft)",
             FieldId::OauthSecretEnv => "OAuth secret env (Google; blank for Microsoft)",
             FieldId::ExcludeFolders => "Folders to exclude, comma separated",
@@ -416,6 +423,9 @@ pub struct AccountForm {
     pub smtp_user: String,
     pub smtp_sec: Security,
     pub password_env: String,
+    /// New app password typed in the form; written to `<profile>/.env`
+    /// under `password_env` and never saved in accounts.json.
+    pub password: String,
     pub oauth_client_id: String,
     pub oauth_secret_env: String,
     pub exclude_folders: String,
@@ -638,6 +648,42 @@ pub struct GuiSettings {
     pub col_date: f32,
     #[serde(default = "default_col_size")]
     pub col_size: f32,
+    /// Persisted view state: selected account/folder/message, sort,
+    /// threading/collapse and scroll offsets.
+    #[serde(default)]
+    pub selected_account_id: Option<String>,
+    #[serde(default = "default_selected_folder")]
+    pub selected_folder: String,
+    #[serde(default)]
+    pub selected_message_id: Option<String>,
+    #[serde(default = "default_sort_key")]
+    pub sort_key: String,
+    #[serde(default)]
+    pub sort_asc: bool,
+    #[serde(default)]
+    pub threaded: bool,
+    #[serde(default)]
+    pub collapsed_threads: Vec<String>,
+    #[serde(default)]
+    pub collapsed_accounts: Vec<String>,
+    #[serde(default)]
+    pub folder_scroll_y: f32,
+    #[serde(default)]
+    pub list_scroll_y: f32,
+    #[serde(default)]
+    pub reading_scroll_y: f32,
+    #[serde(default)]
+    pub cal_scroll_y: f32,
+    #[serde(default)]
+    pub overlay_scroll_y: f32,
+    #[serde(default)]
+    pub account_scroll_y: f32,
+    #[serde(default)]
+    pub window_bounds: Option<[f32; 4]>,
+    /// Legacy plaintext warning dismissal / last key rotation metadata shown
+    /// in Storage even if the meta file is absent.
+    #[serde(default)]
+    pub last_key_rotation: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -670,6 +716,12 @@ fn default_sync_interval() -> u32 {
 fn default_mcp_port() -> u16 {
     rustbird_mcp::DEFAULT_HTTP_PORT
 }
+fn default_selected_folder() -> String {
+    "Inbox".to_string()
+}
+fn default_sort_key() -> String {
+    "date".to_string()
+}
 
 impl Default for GuiSettings {
     fn default() -> Self {
@@ -701,6 +753,22 @@ impl Default for GuiSettings {
             col_subject: default_col_subject(),
             col_date: default_col_date(),
             col_size: default_col_size(),
+            selected_account_id: None,
+            selected_folder: default_selected_folder(),
+            selected_message_id: None,
+            sort_key: default_sort_key(),
+            sort_asc: false,
+            threaded: false,
+            collapsed_threads: Vec::new(),
+            collapsed_accounts: Vec::new(),
+            folder_scroll_y: 0.0,
+            list_scroll_y: 0.0,
+            reading_scroll_y: 0.0,
+            cal_scroll_y: 0.0,
+            overlay_scroll_y: 0.0,
+            account_scroll_y: 0.0,
+            window_bounds: None,
+            last_key_rotation: None,
         }
     }
 }
@@ -722,15 +790,36 @@ impl GuiSettings {
     }
 
     pub fn load(profile_dir: &Path) -> Self {
-        std::fs::read_to_string(profile_dir.join("settings.json"))
+        rustbird_core::secure::read_profile_bytes(profile_dir, &profile_dir.join("settings.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    pub fn reset_layout(&mut self) {
+        self.folder_width = default_folder_width();
+        self.list_width = default_list_width();
+        self.col_from = default_col_from();
+        self.col_subject = default_col_subject();
+        self.col_date = default_col_date();
+        self.col_size = default_col_size();
+    }
+
+    pub fn reset_columns(&mut self) {
+        self.col_from = default_col_from();
+        self.col_subject = default_col_subject();
+        self.col_date = default_col_date();
+        self.col_size = default_col_size();
     }
 
     pub fn save(&self, profile_dir: &Path) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = write_atomic(&profile_dir.join("settings.json"), s.as_bytes());
+            let _ = rustbird_core::secure::write_profile_bytes(
+                profile_dir,
+                &profile_dir.join("settings.json"),
+                s.as_bytes(),
+                true,
+            );
         }
     }
 }
@@ -745,7 +834,8 @@ pub fn build_body_html(
     remote: Option<&crate::html_view::InlineImages>,
     plain_text_only: bool,
 ) -> String {
-    let Some(html) = crate::html_view::select_html(msg.html_body.as_deref(), plain_text_only) else {
+    let Some(html) = crate::html_view::select_html(msg.html_body.as_deref(), plain_text_only)
+    else {
         return crate::html_view::text_to_html(&msg.text_body);
     };
     let mut inline = crate::html_view::InlineImages::new();
@@ -799,4 +889,115 @@ pub fn settings_section(p: &Palette, title: &str) -> AnyElement {
         .text_color(p.fg)
         .child(title.to_string())
         .into_any_element()
+}
+
+/// Wrap long error/tooltip text into short lines so hover tooltips never
+/// run off the screen beside pane edges.
+pub fn wrap_tooltip_text(text: &str) -> String {
+    const MAX_CHARS: usize = 58;
+    const MAX_LINES: usize = 10;
+    let mut lines_out: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let mut line = String::new();
+        for word in raw_line.split_whitespace() {
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > MAX_CHARS {
+                lines_out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            if word.chars().count() > MAX_CHARS {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    chunk.push(ch);
+                    if chunk.chars().count() >= MAX_CHARS {
+                        lines_out.push(std::mem::take(&mut chunk));
+                    }
+                }
+                line.push_str(&chunk);
+            } else {
+                line.push_str(word);
+            }
+        }
+        if !line.is_empty() {
+            lines_out.push(line);
+        }
+    }
+    if lines_out.len() > MAX_LINES {
+        lines_out.truncate(MAX_LINES);
+        lines_out.push("...".to_string());
+    }
+    lines_out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn gui_settings_layout_and_view_state_roundtrip_encrypted() {
+        let dir =
+            std::env::temp_dir().join(format!("rustbird-gui-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Mail")).unwrap();
+        std::fs::write(
+            dir.join("Mail").join(".rustbird-key"),
+            rustbird_core::secure::encode_key_file(&[7u8; 32], &[8u8; 32]),
+        )
+        .unwrap();
+        let mut s = GuiSettings::default();
+        s.folder_width = 321.0;
+        s.list_width = 654.0;
+        s.col_from = 141.0;
+        s.col_subject = 333.0;
+        s.sort_key = "subject".into();
+        s.sort_asc = true;
+        s.threaded = true;
+        s.collapsed_threads = vec!["thread-1".into()];
+        s.collapsed_accounts = vec!["acct".into()];
+        s.selected_account_id = Some("acct".into());
+        s.selected_folder = "acct/Archive".into();
+        s.selected_message_id = Some("m-42".into());
+        s.folder_scroll_y = -44.0;
+        s.list_scroll_y = -180.0;
+        s.reading_scroll_y = -12.0;
+        s.window_bounds = Some([10.0, 20.0, 1280.0, 820.0]);
+        s.storage_format = StorageFormat::Cas;
+        s.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        s.save(&dir);
+        let raw = std::fs::read(dir.join("settings.json")).unwrap();
+        assert!(rustbird_core::secure::is_vault_data(&raw));
+        assert!(!raw.windows(9).any(|w| w == b"acct/Archive"));
+        let loaded = GuiSettings::load(&dir);
+        assert_eq!(loaded.folder_width, 321.0);
+        assert_eq!(loaded.list_width, 654.0);
+        assert_eq!(loaded.col_from, 141.0);
+        assert_eq!(loaded.col_subject, 333.0);
+        assert_eq!(loaded.sort_key, "subject");
+        assert!(loaded.sort_asc && loaded.threaded);
+        assert_eq!(loaded.collapsed_threads, vec!["thread-1".to_string()]);
+        assert_eq!(loaded.collapsed_accounts, vec!["acct".to_string()]);
+        assert_eq!(loaded.selected_account_id.as_deref(), Some("acct"));
+        assert_eq!(loaded.selected_folder, "acct/Archive");
+        assert_eq!(loaded.selected_message_id.as_deref(), Some("m-42"));
+        assert_eq!(loaded.folder_scroll_y, -44.0);
+        assert_eq!(loaded.list_scroll_y, -180.0);
+        assert_eq!(loaded.reading_scroll_y, -12.0);
+        assert_eq!(loaded.window_bounds, Some([10.0, 20.0, 1280.0, 820.0]));
+        assert_eq!(loaded.storage_format, StorageFormat::Cas);
+        assert_eq!(loaded.encryption_mode(), EncryptionMode::Aes128Gcm);
+
+        let mut reset = loaded;
+        reset.reset_layout();
+        assert_eq!(reset.folder_width, 190.0);
+        assert_eq!(reset.list_width, 560.0);
+        reset.col_from = 99.0;
+        reset.reset_columns();
+        assert_eq!(reset.col_from, 130.0);
+        reset.col_subject = 200.0;
+        reset.col_date = 76.0;
+        reset.col_size = 64.0;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

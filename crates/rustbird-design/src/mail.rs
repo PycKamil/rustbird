@@ -50,12 +50,7 @@ pub fn quick_filter_rank(
 }
 
 /// Selectable plain text for reading-pane/message-list metadata.
-fn selectable_meta_text(
-    id: String,
-    text: &str,
-    p: &Palette,
-    cx: &App,
-) -> gpui_base::TextView {
+fn selectable_meta_text(id: String, text: &str, p: &Palette, cx: &App) -> gpui_base::TextView {
     gpui_base::TextView::html(
         gpui::ElementId::Name(SharedString::from(id)),
         SharedString::from(format!("<div>{}</div>", html_view::escape(text))),
@@ -124,7 +119,12 @@ impl DesignApp {
             .into_any_element()
     }
 
-    fn splitter(&self, kind: PaneKind, id: &'static str, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn splitter(
+        &self,
+        kind: PaneKind,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let p = palette(cx);
         let width = match kind {
             PaneKind::Folder => self.folder_width,
@@ -207,7 +207,14 @@ impl DesignApp {
                 cx,
                 |app, cx| app.compose_new(cx),
             ))
-            .child(div().w(px(1.0)).h(px(24.0)).flex_none().bg(p.border).mx(px(3.0)))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(24.0))
+                    .flex_none()
+                    .bg(p.border)
+                    .mx(px(3.0)),
+            )
             .child(self.icon_button(
                 "tb-reply",
                 KitIcon::Reply,
@@ -232,7 +239,14 @@ impl DesignApp {
                 cx,
                 |app, cx| app.compose_forward(cx),
             ))
-            .child(div().w(px(1.0)).h(px(24.0)).flex_none().bg(p.border).mx(px(3.0)))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(24.0))
+                    .flex_none()
+                    .bg(p.border)
+                    .mx(px(3.0)),
+            )
             .child(self.icon_button(
                 "tb-archive",
                 KitIcon::Archive,
@@ -259,7 +273,11 @@ impl DesignApp {
             ))
             .child(self.icon_button(
                 "tb-read",
-                if unread { KitIcon::Mail } else { KitIcon::MailOpen },
+                if unread {
+                    KitIcon::Mail
+                } else {
+                    KitIcon::MailOpen
+                },
                 if unread { "Mark Read" } else { "Mark Unread" },
                 has_msg,
                 cx,
@@ -267,7 +285,11 @@ impl DesignApp {
             ))
             .child(self.icon_button(
                 "tb-star",
-                if flagged { KitIcon::Star } else { KitIcon::StarOff },
+                if flagged {
+                    KitIcon::Star
+                } else {
+                    KitIcon::StarOff
+                },
                 if flagged { "Remove Star" } else { "Star" },
                 has_msg,
                 cx,
@@ -283,13 +305,28 @@ impl DesignApp {
             ))
             .child(self.icon_button(
                 "tb-rotate-key",
-                KitIcon::LockKeyhole,
-                "Roll encryption key and re-encrypt all mail",
+                if self.store.encryption_enabled() {
+                    KitIcon::LockKeyhole
+                } else {
+                    KitIcon::LockOpen
+                },
+                if self.store.encryption_enabled() {
+                    "Encryption on: roll store key (AES-256/AES-128)"
+                } else {
+                    "Encryption off: plain text storage"
+                },
                 !busy,
                 cx,
-                |app, cx| app.rotate_encryption_key(cx),
+                |app, cx| app.open_key_rotation_dialog(cx),
             ))
-            .child(div().w(px(1.0)).h(px(24.0)).flex_none().bg(p.border).mx(px(3.0)))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(24.0))
+                    .flex_none()
+                    .bg(p.border)
+                    .mx(px(3.0)),
+            )
             .child(self.icon_button(
                 "tb-quick-filter",
                 KitIcon::ListFilter,
@@ -395,24 +432,23 @@ impl DesignApp {
         }
         let menu_name = f.name.clone();
         if !is_all_accounts_folder(&f.name) {
-            row = row
-                .hover(|s| s.bg(p.hover))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |app, ev: &MouseDownEvent, _w, cx| {
-                        app.blur_fields();
-                        app.open_folder_menu_at(
-                            ev.position.x.as_f32(),
-                            ev.position.y.as_f32(),
-                            menu_name.clone(),
-                        );
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                );
+            row = row.hover(|s| s.bg(p.hover)).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, ev: &MouseDownEvent, _w, cx| {
+                    app.blur_fields();
+                    app.open_folder_menu_at(
+                        ev.position.x.as_f32(),
+                        ev.position.y.as_f32(),
+                        menu_name.clone(),
+                    );
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
         } else {
             row = row.hover(|s| s.bg(p.hover));
-        }        row.into_any_element()
+        }
+        row.into_any_element()
     }
 
     fn account_row(
@@ -470,6 +506,52 @@ impl DesignApp {
                     .text_color(p.fg)
                     .child(acc.email.clone()),
             )
+            .child({
+                let auth = rustbird_app::accounts::account_auth_state(&self.profile_dir, acc);
+                let err = self.sync_errors.get(&acc.id).cloned();
+                let detail = wrap_tooltip_text(&match &err {
+                    Some(e) => format!("{} sync failed: {} (click to fix)", acc.email, e),
+                    None => format!(
+                        "{}: {} - {} (click to fix)",
+                        acc.email,
+                        auth.label(),
+                        auth.detail()
+                    ),
+                });
+                let problem_id = acc.id.clone();
+                if err.is_some() {
+                    div()
+                        .id(SharedString::from(format!("acc-sync-err-{}", acc.id)))
+                        .flex_none()
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.open_account_problem(Some(&problem_id), cx);
+                        }))
+                        .child(
+                            Icon::new(KitIcon::TriangleAlert)
+                                .size(px(12.0))
+                                .text_color(p.danger),
+                        )
+                        .into_any_element()
+                } else if auth == rustbird_app::accounts::AuthState::Ok {
+                    // Don't label working accounts: no status mark at all.
+                    div().into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("acc-auth-dot-{}", acc.id)))
+                        .flex_none()
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                        .on_click(cx.listener(move |app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.open_account_problem(Some(&problem_id), cx);
+                        }))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(p.danger))
+                        .into_any_element()
+                }
+            })
             .into_any_element()
     }
 
@@ -665,8 +747,8 @@ impl DesignApp {
                     let Some(info) = self.folder_info_for(&virtual_name) else {
                         continue;
                     };
-                    let selected = self.selected_search.is_none()
-                        && virtual_name == self.selected_folder;
+                    let selected =
+                        self.selected_search.is_none() && virtual_name == self.selected_folder;
                     rows.push(self.folder_row(
                         &info,
                         folder_leaf(&virtual_name),
@@ -694,16 +776,9 @@ impl DesignApp {
                         total: f.total,
                     };
                     let label = self.all_accounts_custom_label(&f.name);
-                    let selected = self.selected_search.is_none()
-                        && virtual_name == self.selected_folder;
-                    rows.push(self.folder_row(
-                        &info,
-                        &label,
-                        0,
-                        selected,
-                        ALL_ACCOUNTS_ID,
-                        cx,
-                    ));
+                    let selected =
+                        self.selected_search.is_none() && virtual_name == self.selected_folder;
+                    rows.push(self.folder_row(&info, &label, 0, selected, ALL_ACCOUNTS_ID, cx));
                 }
             }
         }
@@ -1043,11 +1118,11 @@ impl DesignApp {
                         app.select_folder_async(&name.clone(), cx);
                         cx.notify();
                     }))
-                    .child(
-                        Icon::new(icon)
-                            .size(px(16.0))
-                            .text_color(if selected { p.accent } else { p.muted }),
-                    ),
+                    .child(Icon::new(icon).size(px(16.0)).text_color(if selected {
+                        p.accent
+                    } else {
+                        p.muted
+                    })),
             );
         }
         col.into_any_element()
@@ -1088,7 +1163,10 @@ impl DesignApp {
             let mb = &self.metas[b];
             let ord = match key {
                 SortKey::Date => ma.effective_date().cmp(&mb.effective_date()),
-                SortKey::From => ma.from.to_ascii_lowercase().cmp(&mb.from.to_ascii_lowercase()),
+                SortKey::From => ma
+                    .from
+                    .to_ascii_lowercase()
+                    .cmp(&mb.from.to_ascii_lowercase()),
                 SortKey::Subject => ma
                     .subject
                     .to_ascii_lowercase()
@@ -1120,18 +1198,16 @@ impl DesignApp {
             }
         }
         groups.sort_by(|a, b| {
-            let da = a
-                .1
-                .iter()
-                .map(|&i| self.metas[i].effective_date())
-                .max()
-                .unwrap_or(0);
-            let db = b
-                .1
-                .iter()
-                .map(|&i| self.metas[i].effective_date())
-                .max()
-                .unwrap_or(0);
+            let da =
+                a.1.iter()
+                    .map(|&i| self.metas[i].effective_date())
+                    .max()
+                    .unwrap_or(0);
+            let db =
+                b.1.iter()
+                    .map(|&i| self.metas[i].effective_date())
+                    .max()
+                    .unwrap_or(0);
             db.cmp(&da)
         });
         let mut out = Vec::new();
@@ -1166,9 +1242,7 @@ impl DesignApp {
                     } else {
                         0.0
                     };
-                (self.list_width - fixed)
-                    .max(self.col_subject)
-                    .max(120.0)
+                (self.list_width - fixed).max(self.col_subject).max(120.0)
             }
             SortKey::Date => self.col_date,
             SortKey::Size => self.col_size,
@@ -1187,12 +1261,56 @@ impl DesignApp {
         }
     }
 
-    fn sort_header(
-        &self,
-        label: &str,
-        key: SortKey,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    /// Auto-fit a column to the visible folder's content (double-click on a
+    /// column divider). Bounded so one giant subject cannot eat the pane.
+    pub fn auto_fit_column(&mut self, key: SortKey) {
+        let width = match key {
+            SortKey::From => self
+                .metas
+                .iter()
+                .map(|m| {
+                    let shown = if m.from.is_empty() {
+                        "(no sender)".to_string()
+                    } else {
+                        m.from.clone()
+                    };
+                    shown.chars().count() as f32 * 6.8 + 26.0
+                })
+                .fold(110.0_f32, f32::max),
+            SortKey::Subject => self
+                .metas
+                .iter()
+                .map(|m| {
+                    let shown = if m.subject.is_empty() {
+                        "(no subject)".to_string()
+                    } else {
+                        m.subject.clone()
+                    };
+                    shown.chars().count() as f32 * 6.5 + 30.0
+                })
+                .fold(150.0_f32, f32::max),
+            SortKey::Date => self
+                .metas
+                .iter()
+                .map(|m| {
+                    let d =
+                        rustbird_mime::format_date(m.date.unwrap_or_else(|| m.effective_date()));
+                    d.chars().count() as f32 * 6.5 + 22.0
+                })
+                .fold(76.0_f32, f32::max),
+            SortKey::Size => self
+                .metas
+                .iter()
+                .map(|m| fmt_size(m.size).chars().count() as f32 * 6.5 + 24.0)
+                .fold(64.0_f32, f32::max),
+            _ => return,
+        };
+        let width = width.clamp(50.0, 520.0);
+        self.set_col_width(key, width);
+        self.persist_layout();
+    }
+
+    fn sort_header(&self, label: &str, key: SortKey, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let active = self.sort_key == key;
         let arrow = if active {
@@ -1233,6 +1351,7 @@ impl DesignApp {
                     app.sort_key = key;
                     app.sort_asc = key != SortKey::Date;
                 }
+                app.persist_layout();
                 cx.notify();
             }))
             .child(div().truncate().child(label.to_string()));
@@ -1262,6 +1381,11 @@ impl DesignApp {
                         MouseButton::Left,
                         cx.listener(move |app, ev: &MouseDownEvent, _w, cx| {
                             cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                app.auto_fit_column(key);
+                                cx.notify();
+                                return;
+                            }
                             app.col_drag = Some((key, ev.position.x.as_f32(), width));
                             cx.notify();
                         }),
@@ -1282,7 +1406,11 @@ impl DesignApp {
                 .child(
                     Input::new(state)
                         .small()
-                        .prefix(Icon::new(KitIcon::ListFilter).size(px(12.0)).text_color(p.muted))
+                        .prefix(
+                            Icon::new(KitIcon::ListFilter)
+                                .size(px(12.0))
+                                .text_color(p.muted),
+                        )
                         .cleanable(true),
                 )
                 .into_any_element(),
@@ -1300,12 +1428,20 @@ impl DesignApp {
             .border_b_1()
             .border_color(p.border)
             .child(input)
-            .child(self.chip("qf-unread", "Unread", self.filter_unread, cx, |app, _cx| {
-                app.filter_unread = !app.filter_unread;
-            }))
-            .child(self.chip("qf-starred", "Starred", self.filter_starred, cx, |app, _cx| {
-                app.filter_starred = !app.filter_starred;
-            }))
+            .child(
+                self.chip("qf-unread", "Unread", self.filter_unread, cx, |app, _cx| {
+                    app.filter_unread = !app.filter_unread;
+                }),
+            )
+            .child(self.chip(
+                "qf-starred",
+                "Starred",
+                self.filter_starred,
+                cx,
+                |app, _cx| {
+                    app.filter_starred = !app.filter_starred;
+                },
+            ))
             .child(self.chip(
                 "qf-attach",
                 "Attachments",
@@ -1315,9 +1451,12 @@ impl DesignApp {
                     app.filter_attachments = !app.filter_attachments;
                 },
             ))
-            .child(self.chip("qf-threads", "Threads", self.threaded, cx, |app, _cx| {
-                app.threaded = !app.threaded;
-            }))
+            .child(
+                self.chip("qf-threads", "Threads", self.threaded, cx, |app, _cx| {
+                    app.threaded = !app.threaded;
+                    app.persist_layout();
+                }),
+            )
             .into_any_element()
     }
 
@@ -1362,6 +1501,7 @@ impl DesignApp {
                         if !app.collapsed_threads.remove(&key_toggle) {
                             app.collapsed_threads.insert(key_toggle.clone());
                         }
+                        app.persist_layout();
                         cx.notify();
                     }))
                     .child(
@@ -1465,7 +1605,10 @@ impl DesignApp {
                         cx.listener(move |app, ev: &MouseDownEvent, _window, cx| {
                             app.blur_fields();
                             app.select_message(&ctx_id.clone());
-                            app.open_message_menu_at(ev.position.x.as_f32(), ev.position.y.as_f32());
+                            app.open_message_menu_at(
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                            );
                             cx.notify();
                         }),
                     )
@@ -1609,41 +1752,31 @@ impl DesignApp {
         } else {
             "Reading the folder store."
         };
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px(px(4.0))
-                    .py(px(4.0))
-                    .flex_none()
-                    .child(Spinner::new().small().color(p.accent))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.fg)
-                                    .child(title.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(sub.to_string()),
-                            ),
-                    ),
-            );
+        let mut col = div().flex().flex_col().gap_2().p(px(10.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px(px(4.0))
+                .py(px(4.0))
+                .flex_none()
+                .child(Spinner::new().small().color(p.accent))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.fg)
+                                .child(title.to_string()),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(sub.to_string())),
+                ),
+        );
         let widths = [96.0f32, 128.0, 80.0, 142.0, 108.0, 118.0, 88.0];
         for (i, w) in widths.into_iter().enumerate() {
             let row = div()
@@ -1664,8 +1797,7 @@ impl DesignApp {
                         .repeat()
                         .with_easing(ease_in_out),
                     move |this, delta| {
-                        let pulse =
-                            0.38 + 0.45 * ((delta * std::f32::consts::PI).sin().abs());
+                        let pulse = 0.38 + 0.45 * ((delta * std::f32::consts::PI).sin().abs());
                         this.opacity(pulse)
                     },
                 );
@@ -1682,16 +1814,14 @@ impl DesignApp {
             .map(|f| (f.total, f.unread))
             .unwrap_or((0, 0));
         let active_search = self.active_saved_search();
-        let title = active_search
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| {
-                self.folder_display_path(
-                    folder_info
-                        .as_ref()
-                        .map(|f| f.name.as_str())
-                        .unwrap_or(self.selected_folder.as_str()),
-                )
-            });
+        let title = active_search.map(|s| s.name.clone()).unwrap_or_else(|| {
+            self.folder_display_path(
+                folder_info
+                    .as_ref()
+                    .map(|f| f.name.as_str())
+                    .unwrap_or(self.selected_folder.as_str()),
+            )
+        });
         let mut sub = match active_search {
             Some(s) => format!("{} matching “{}”", self.metas.len(), truncate(&s.query, 24)),
             None => {
@@ -1736,15 +1866,10 @@ impl DesignApp {
                 .line_height(px(18.0)),
             )
             .child(
-                selectable_meta_text(
-                    format!("list-count-{}", self.selected_folder),
-                    &sub,
-                    &p,
-                    cx,
-                )
-                .text_xs()
-                .text_color(p.muted)
-                .line_height(px(16.0)),
+                selectable_meta_text(format!("list-count-{}", self.selected_folder), &sub, &p, cx)
+                    .text_xs()
+                    .text_color(p.muted)
+                    .line_height(px(16.0)),
             );
         if !self.search.trim().is_empty() {
             header = header.child(div().flex_1()).child(self.icon_button(
@@ -1803,16 +1928,18 @@ impl DesignApp {
                         .text_color(p.fg)
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(if self.quick_filter.trim().is_empty()
-                            && !self.filter_unread
-                            && !self.filter_starred
-                            && !self.filter_attachments
-                            && self.search.trim().is_empty()
-                        {
-                            "All caught up"
-                        } else {
-                            "No matches"
-                        }),
+                        .child(
+                            if self.quick_filter.trim().is_empty()
+                                && !self.filter_unread
+                                && !self.filter_starred
+                                && !self.filter_attachments
+                                && self.search.trim().is_empty()
+                            {
+                                "All caught up"
+                            } else {
+                                "No matches"
+                            },
+                        ),
                 )
                 .child(
                     div()
@@ -1826,7 +1953,9 @@ impl DesignApp {
                 "msg-list",
                 rows.len(),
                 cx.processor(move |app, range: std::ops::Range<usize>, _window, cx| {
-                    range.map(|i| app.mail_row(&rows[i], cx)).collect::<Vec<_>>()
+                    range
+                        .map(|i| app.mail_row(&rows[i], cx))
+                        .collect::<Vec<_>>()
                 }),
             )
             .track_scroll(&self.list_scroll)
@@ -1904,7 +2033,10 @@ impl DesignApp {
         } else {
             att.data.clone()
         };
-        let default_name = att.filename.clone().unwrap_or_else(|| "attachment.bin".into());
+        let default_name = att
+            .filename
+            .clone()
+            .unwrap_or_else(|| "attachment.bin".into());
         run_async_dialog(
             cx,
             move || {
@@ -2048,16 +2180,11 @@ impl DesignApp {
                     cx.notify();
                 }))
                 .child(Icon::new(KitIcon::Image).size(px(11.0)).text_color(p.muted))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(p.muted)
-                        .child(format!(
-                            "Load {} image{}",
-                            n,
-                            if n == 1 { "" } else { "s" }
-                        )),
-                )
+                .child(div().text_size(px(10.5)).text_color(p.muted).child(format!(
+                    "Load {} image{}",
+                    n,
+                    if n == 1 { "" } else { "s" }
+                )))
                 .into_any_element(),
         )
     }
@@ -2137,9 +2264,11 @@ impl DesignApp {
             .items_center()
             .gap_1()
             .flex_none()
-            .child(self.icon_button("rp-reply", KitIcon::Reply, "Reply", true, cx, |app, cx| {
-                app.compose_reply(false, cx)
-            }))
+            .child(
+                self.icon_button("rp-reply", KitIcon::Reply, "Reply", true, cx, |app, cx| {
+                    app.compose_reply(false, cx)
+                }),
+            )
             .child(self.icon_button(
                 "rp-reply-all",
                 KitIcon::ReplyAll,
@@ -2205,11 +2334,9 @@ impl DesignApp {
                 |app, _cx| app.act_selected("delete"),
             ));
 
-        let pane_inner_px = (window.viewport_size().width.as_f32()
-            - self.folder_width
-            - self.list_width
-            - 56.0)
-            .max(160.0);
+        let pane_inner_px =
+            (window.viewport_size().width.as_f32() - self.folder_width - self.list_width - 56.0)
+                .max(160.0);
         let width_bucket = (pane_inner_px / 10.0) as i32;
         let stale = self
             .reading_cache
@@ -2228,7 +2355,10 @@ impl DesignApp {
                     while end > 0 && !h.is_char_boundary(end) {
                         end -= 1;
                     }
-                    (Some(SharedString::from(h[..end].to_string())), end < h.len())
+                    (
+                        Some(SharedString::from(h[..end].to_string())),
+                        end < h.len(),
+                    )
                 }
                 None => (None, false),
             };
@@ -2380,10 +2510,7 @@ impl DesignApp {
                         .as_deref()
                         .map(|f| f.to_ascii_lowercase().ends_with(".pdf"))
                         .unwrap_or(false);
-                let filename = att
-                    .filename
-                    .clone()
-                    .unwrap_or_else(|| "(unnamed)".into());
+                let filename = att.filename.clone().unwrap_or_else(|| "(unnamed)".into());
                 let mut row = div()
                     .id(SharedString::from(format!(
                         "att-row-{}-{}",
@@ -2411,10 +2538,18 @@ impl DesignApp {
                 }
                 row = row
                     .child(
-                        Icon::new(if is_pdf { KitIcon::FileText } else { KitIcon::Paperclip })
-                            .size(px(13.0))
-                            .flex_none()
-                            .text_color(if is_pdf { p.accent } else { p.muted }),
+                        Icon::new(if is_pdf {
+                            KitIcon::FileText
+                        } else {
+                            KitIcon::Paperclip
+                        })
+                        .size(px(13.0))
+                        .flex_none()
+                        .text_color(if is_pdf {
+                            p.accent
+                        } else {
+                            p.muted
+                        }),
                     )
                     .child(
                         div()
@@ -2507,10 +2642,7 @@ impl DesignApp {
                         .as_deref()
                         .map(|f| f.to_ascii_lowercase().ends_with(".pdf"))
                         .unwrap_or(false);
-                let filename = att
-                    .filename
-                    .clone()
-                    .unwrap_or_else(|| "(unnamed)".into());
+                let filename = att.filename.clone().unwrap_or_else(|| "(unnamed)".into());
                 let type_label = if is_pdf {
                     "PDF".to_string()
                 } else {
@@ -2572,7 +2704,11 @@ impl DesignApp {
                                     KitIcon::Paperclip
                                 })
                                 .size(px(12.0))
-                                .text_color(if is_pdf { p.accent } else { p.muted }),
+                                .text_color(if is_pdf {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                }),
                             ),
                     )
                     .child(
@@ -2608,7 +2744,8 @@ impl DesignApp {
                 chips = chips.child(chip);
             }
             floating_attachments = Some(chips.into_any_element());
-        }        if msg.html_body.is_some() {
+        }
+        if msg.html_body.is_some() {
             let show = self.show_html_source;
             let mut wrap = div()
                 .flex()
@@ -2659,16 +2796,10 @@ impl DesignApp {
             body_col = body_col.child(wrap);
         }
 
-        let subject_id = SharedString::from(format!(
-            "subject-{}-{}",
-            msg.folder, msg.id
-        ));
+        let subject_id = SharedString::from(format!("subject-{}-{}", msg.folder, msg.id));
         let subject_view = gpui_base::TextView::html(
             gpui::ElementId::Name(subject_id),
-            SharedString::from(format!(
-                "<div>{}</div>",
-                html_view::escape(&subject_cached)
-            )),
+            SharedString::from(format!("<div>{}</div>", html_view::escape(&subject_cached))),
         )
         .selectable(true)
         .style(
@@ -2788,9 +2919,7 @@ impl DesignApp {
                                 selectable_meta_text(
                                     format!("date-{}-{}", msg.folder, msg.id),
                                     &match self.settings.date_format {
-                                        DateFormat::Dmy => {
-                                            date_dmy(msg.date.or(msg.internal_date))
-                                        }
+                                        DateFormat::Dmy => date_dmy(msg.date.or(msg.internal_date)),
                                         DateFormat::Friendly => msg
                                             .date
                                             .map(rustbird_mime::format_date)

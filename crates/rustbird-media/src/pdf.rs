@@ -32,7 +32,7 @@ pub struct PageGeometry {
 
 impl PageGeometry {
     pub fn new(crop: [f32; 4], rotation: i64) -> Self {
-        let rot = (((rotation % 360) + 360) % 360) as u16;
+        let rot = rotation.rem_euclid(360) as u16;
         let rotation = match rot {
             0..=44 => 0,
             45..=134 => 90,
@@ -105,13 +105,19 @@ pub fn render_pages(
         if pw <= 0.0 || ph <= 0.0 {
             continue;
         }
-        let scale = (max_width_px / pw).min(2.0).max(0.2);
+        let scale = (max_width_px / pw).clamp(0.2, 2.0);
         let pixmap_settings = hayro::PixmapSettings {
             x_scale: scale,
             y_scale: scale,
             bg_color: hayro::vello_cpu::color::palette::css::WHITE,
         };
-        let rendered = hayro::render(page, &cache, &interpreter, &render_settings, &pixmap_settings);
+        let rendered = hayro::render(
+            page,
+            &cache,
+            &interpreter,
+            &render_settings,
+            &pixmap_settings,
+        );
         let width_px = rendered.width() as u32;
         let height_px = rendered.height() as u32;
         let png = rendered
@@ -245,7 +251,10 @@ fn geometry_for_page(doc: &Document, page_id: ObjectId) -> PageGeometry {
 pub fn page_geometries(pdf_bytes: &[u8]) -> Result<Vec<PageGeometry>, String> {
     let doc = Document::load_mem(pdf_bytes).map_err(|e| format!("Cannot open PDF: {e}"))?;
     let pages = doc.get_pages();
-    Ok(pages.values().map(|id| geometry_for_page(&doc, *id)).collect())
+    Ok(pages
+        .values()
+        .map(|id| geometry_for_page(&doc, *id))
+        .collect())
 }
 
 /// A decoded RGBA signature image ready for stamping.
@@ -272,7 +281,7 @@ fn decode_stamp_png(png_bytes: &[u8]) -> Result<StampImage, String> {
     let raw = img.as_raw();
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
     let mut alpha = Vec::with_capacity((width * height) as usize);
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
@@ -371,11 +380,9 @@ pub fn stamp_pdf(
             .get_dictionary(page_id)
             .ok()
             .and_then(|p| p.get(b"Resources").ok())
-            .map(|res| deref_obj(&doc, res).as_dict().ok())
-            .flatten()
+            .and_then(|res| deref_obj(&doc, res).as_dict().ok())
             .and_then(|res| res.get(b"XObject").ok())
-            .map(|x| deref_obj(&doc, x).as_dict().ok())
-            .flatten()
+            .and_then(|x| deref_obj(&doc, x).as_dict().ok())
             .map(|xobjects| xobjects.has(&candidate))
             .unwrap_or(false);
         if !taken {
@@ -453,8 +460,7 @@ mod tests {
             c.set("Pages", Object::Reference(pages_id));
             c
         }));
-        doc.trailer
-            .set("Root", Object::Reference(catalog_id));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
         let mut out = Vec::new();
         doc.save_to(&mut out).unwrap();
         out
@@ -545,7 +551,12 @@ mod tests {
         let pages = render_pages(&stamped, &dir, 400.0).unwrap();
         let img = image::open(&pages[0].path).unwrap().to_rgba8();
         // Display is portrait; center must be blue, corners white.
-        assert!(img.height() > img.width(), "{}x{}", img.width(), img.height());
+        assert!(
+            img.height() > img.width(),
+            "{}x{}",
+            img.width(),
+            img.height()
+        );
         let px = img.get_pixel(img.width() / 2, img.height() / 2);
         assert!(px[2] > 200 && px[0] < 60, "center px={px:?}");
         let corner = img.get_pixel(2, 2);

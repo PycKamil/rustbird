@@ -278,6 +278,147 @@ pub fn store_tokens<'a>(
     Ok(saved)
 }
 
+/// Authentication status shown beside each account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthState {
+    Ok,
+    PasswordMissing,
+    AppPasswordRequired,
+    OAuthRequired,
+}
+
+impl AuthState {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthState::Ok => "OK",
+            AuthState::PasswordMissing => "Password missing",
+            AuthState::AppPasswordRequired => "App password required",
+            AuthState::OAuthRequired => "OAuth sign-in required",
+        }
+    }
+    pub fn detail(self) -> &'static str {
+        match self {
+            AuthState::Ok => "Credentials are configured",
+            AuthState::PasswordMissing => {
+                "Set an app password or configure the named env var in <profile>/.env"
+            }
+            AuthState::AppPasswordRequired => {
+                "Gmail/Outlook password auth needs an app password (or use OAuth sign-in)"
+            }
+            AuthState::OAuthRequired => "Finish OAuth sign-in to store a refresh token",
+        }
+    }
+    pub fn usable(self) -> bool {
+        matches!(self, AuthState::Ok | AuthState::AppPasswordRequired)
+    }
+}
+
+/// Incoming server used to judge an account's authentication state.
+fn primary_server(acc: &Account) -> Option<&ServerConfig> {
+    acc.imap
+        .as_ref()
+        .or(acc.pop3.as_ref())
+        .or(acc.smtp.as_ref())
+}
+
+fn is_app_password_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h.contains("gmail.com")
+        || h.contains("googlemail.com")
+        || h.contains("outlook.")
+        || h.contains("office365.")
+        || h.contains("hotmail.")
+        || h.contains("live.com")
+}
+
+pub fn account_auth_state(profile_dir: &Path, acc: &Account) -> AuthState {
+    let Some(cfg) = primary_server(acc) else {
+        return AuthState::Ok;
+    };
+    if cfg.oauth.is_some() {
+        return if rustbird_proto::oauth::has_stored_token(profile_dir, cfg) {
+            AuthState::Ok
+        } else {
+            AuthState::OAuthRequired
+        };
+    }
+    if cfg.password().is_none() {
+        return AuthState::PasswordMissing;
+    }
+    if is_app_password_host(&cfg.host) {
+        AuthState::AppPasswordRequired
+    } else {
+        AuthState::Ok
+    }
+}
+
+/// Whether credentials exist that can actually be used for IDLE/sync.
+pub fn has_usable_credentials(profile_dir: &Path, acc: &Account) -> bool {
+    account_auth_state(profile_dir, acc).usable()
+}
+
+/// Env var name to save an app password under when the form left it blank.
+pub fn derived_password_env(acc: &Account) -> String {
+    let cfg = primary_server(acc).and_then(|c| c.password_env.as_deref());
+    if let Some(v) = cfg.map(str::trim).filter(|v| !v.is_empty()) {
+        return v.to_string();
+    }
+    let clean: String = acc
+        .id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("PW_{}_MAIL", clean.trim_matches('_'))
+}
+
+/// Connect to the account's incoming server and authenticate, returning a
+/// short success line with the server's response or the exact error text.
+pub fn test_login(profile_dir: &Path, acc: &Account) -> Result<String, String> {
+    if let Some(cfg) = &acc.imap {
+        let mut client = rustbird_proto::connect_imap(cfg)
+            .map_err(|e| format!("IMAP connect {} failed: {}", cfg.endpoint(), e))?;
+        rustbird_proto::authenticate_imap(&mut client, cfg, profile_dir)
+            .map_err(|e| format!("IMAP login {} failed: {}", cfg.endpoint(), e))?;
+        let _ = client.logout();
+        return Ok(format!("IMAP login succeeded ({})", cfg.endpoint()));
+    }
+    if let Some(cfg) = &acc.pop3 {
+        let mut client = rustbird_proto::connect_pop3(cfg)
+            .map_err(|e| format!("POP3 connect {} failed: {}", cfg.endpoint(), e))?;
+        rustbird_proto::authenticate_pop3(&mut client, cfg, profile_dir)
+            .map_err(|e| format!("POP3 login {} failed: {}", cfg.endpoint(), e))?;
+        let _ = client.quit();
+        return Ok(format!("POP3 login succeeded ({})", cfg.endpoint()));
+    }
+    Err("No incoming (IMAP/POP3) server configured for this account".into())
+}
+
+/// OAuth onboarding readiness and step-by-step instructions for a provider.
+pub fn oauth_guide(profile_dir: &Path, provider: OAuthProvider) -> (bool, Vec<String>) {
+    let ready = resolve_oauth_config(profile_dir, provider, None, None).is_ok();
+    let steps = match provider {
+        OAuthProvider::Google => vec![
+            "1. Create a Google Cloud OAuth client (Desktop app) and enable Gmail API.".into(),
+            "2. Put GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_SECRET in <profile>/.env or the env.".into(),
+            "3. Click Sign in with Google (or Add Gmail) and approve access in the browser.".into(),
+            "4. Rustbird stores the refresh token in the encrypted profile and syncs immediately.".into(),
+        ],
+        OAuthProvider::Microsoft => vec![
+            "1. Register an Entra ID app with public client / loopback redirect and Mail IMAP/POP/SMTP scopes.".into(),
+            "2. Set MICROSOFT_OAUTH_CLIENT_ID in <profile>/.env or use a build with RUSTBIRD_MICROSOFT_CLIENT_ID.".into(),
+            "3. Click Sign in with Microsoft (or Add Outlook); no client secret is needed.".into(),
+            "4. Rustbird stores the rotated refresh token and syncs immediately.".into(),
+        ],
+    };
+    (ready, steps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,9 +459,18 @@ mod tests {
             client_secret_env: String::new(),
         };
         let (imap, pop3, smtp) = preset_servers(OAuthProvider::Microsoft, "me@contoso.com", &cfg);
-        assert_eq!((imap.host.as_str(), imap.port, imap.security), ("outlook.office365.com", 993, Security::Tls));
-        assert_eq!((pop3.host.as_str(), pop3.port), ("outlook.office365.com", 995));
-        assert_eq!((smtp.host.as_str(), smtp.port, smtp.security), ("smtp.office365.com", 587, Security::StartTls));
+        assert_eq!(
+            (imap.host.as_str(), imap.port, imap.security),
+            ("outlook.office365.com", 993, Security::Tls)
+        );
+        assert_eq!(
+            (pop3.host.as_str(), pop3.port),
+            ("outlook.office365.com", 995)
+        );
+        assert_eq!(
+            (smtp.host.as_str(), smtp.port, smtp.security),
+            ("smtp.office365.com", 587, Security::StartTls)
+        );
         for c in [&imap, &pop3, &smtp] {
             assert_eq!(c.username, "me@contoso.com");
             assert_eq!(c.oauth.as_ref().unwrap().provider, OAuthProvider::Microsoft);

@@ -1202,15 +1202,20 @@ fn default_junk_enabled() -> bool {
 
 impl GuiSettings {
     fn load(profile_dir: &Path) -> Self {
-        std::fs::read_to_string(profile_dir.join("settings.json"))
+        rustbird_core::secure::read_profile_bytes(profile_dir, &profile_dir.join("settings.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
 
     fn save(&self, profile_dir: &Path) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(profile_dir.join("settings.json"), s);
+            let _ = rustbird_core::secure::write_profile_bytes(
+                profile_dir,
+                &profile_dir.join("settings.json"),
+                s.as_bytes(),
+                true,
+            );
         }
     }
 }
@@ -1486,8 +1491,15 @@ impl RustbirdApp {
         startup_rx: Option<Receiver<StartupData>>,
     ) -> RustbirdApp {
         let store = Store::new(profile_dir.join("Mail"));
+        rustbird_core::secure::encrypt_known_profile_files(&profile_dir);
+        rustbird_app::backup::load_profile_env(&profile_dir);
         let _ = store.init();
-        let profile = Profile::load(&profile_dir);
+        let mut profile = Profile::load(&profile_dir);
+        let _ = rustbird_app::thunderbird_creds::auto_import_missing_credentials(
+            &profile_dir,
+            &mut profile,
+        );
+        rustbird_app::backup::load_profile_env(&profile_dir);
         let address_book = AddressBook::load(&profile_dir);
         let settings = GuiSettings::load(&profile_dir);
         let calendars = {
@@ -2682,18 +2694,20 @@ impl RustbirdApp {
                     }
                 }
             },
-            ComposeAction::Later => match rustbird_app::send::queue_outbox(&self.store, &account, &raw) {
-                Ok(_) => {
-                    self.set_status("Queued in Outbox (Send Later)");
-                    self.compose = None;
-                    self.refresh_folders();
-                }
-                Err(e) => {
-                    if let Some(c) = &mut self.compose {
-                        c.error = format!("Queue failed: {}", e);
+            ComposeAction::Later => {
+                match rustbird_app::send::queue_outbox(&self.store, &account, &raw) {
+                    Ok(_) => {
+                        self.set_status("Queued in Outbox (Send Later)");
+                        self.compose = None;
+                        self.refresh_folders();
+                    }
+                    Err(e) => {
+                        if let Some(c) = &mut self.compose {
+                            c.error = format!("Queue failed: {}", e);
+                        }
                     }
                 }
-            },
+            }
             ComposeAction::Send => {
                 if account.smtp.is_none() {
                     if let Some(c) = &mut self.compose {
@@ -5142,6 +5156,7 @@ impl RustbirdApp {
     /// iTIP reply: send METHOD:REPLY with `partstat` to the organizer,
     /// record the response, and (on ACCEPT) add the event to the default
     /// calendar.
+    #[allow(clippy::field_reassign_with_default)]
     fn respond_invite(&mut self, partstat: &str, cx: &mut Context<Self>) {
         let Some(inv) = self
             .reading_cache

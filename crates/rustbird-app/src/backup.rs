@@ -4,7 +4,7 @@
 
 //! Settings/profile backup helpers.
 
-use rustbird_core::write_atomic;
+use rustbird_core::secure;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -56,12 +56,13 @@ pub fn parse_env_pairs(contents: &str) -> Vec<(String, String)> {
 /// values so edits to the profile's `.env` take effect on the next
 /// sync/send without restarting. Empty values and invalid names are skipped.
 pub fn load_profile_env(profile_dir: &Path) {
-    let Ok(text) = std::fs::read_to_string(profile_dir.join(".env")) else {
+    let path = profile_dir.join(".env");
+    let Ok(bytes) = secure::read_profile_bytes(profile_dir, &path) else {
         return;
     };
+    let text = String::from_utf8_lossy(&bytes);
     for (k, v) in parse_env_pairs(&text) {
-        let valid_key =
-            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let valid_key = !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if valid_key && !v.is_empty() {
             std::env::set_var(k, v);
         }
@@ -70,7 +71,10 @@ pub fn load_profile_env(profile_dir: &Path) {
 
 pub fn write_profile_env(profile_dir: &Path, updates: &[(String, String)]) -> std::io::Result<()> {
     let path = profile_dir.join(".env");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = secure::read_profile_bytes(profile_dir, &path)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
     let mut pairs = parse_env_pairs(&existing);
     for (k, v) in updates {
         if let Some(slot) = pairs.iter_mut().find(|(ek, _)| ek == k) {
@@ -83,7 +87,7 @@ pub fn write_profile_env(profile_dir: &Path, updates: &[(String, String)]) -> st
     for (k, v) in pairs {
         out.push_str(&format!("{}={}\n", k, v));
     }
-    write_atomic(&path, out.as_bytes())
+    secure::write_profile_bytes(profile_dir, &path, out.as_bytes(), true)
 }
 
 pub fn b64e(bytes: &[u8]) -> String {
@@ -147,7 +151,7 @@ pub fn collect_profile_files(profile_dir: &Path) -> serde_json::Map<String, serd
                     continue;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if let Ok(bytes) = std::fs::read(&path) {
+                if let Ok(bytes) = secure::read_profile_bytes(root, &path) {
                     out.insert(rel, serde_json::Value::String(b64e(&bytes)));
                 }
             }
@@ -189,8 +193,7 @@ pub fn restore_profile_files(
         if excluded_profile_dir(parts[0]) {
             continue;
         }
-        if parts.len() == 1
-            && (BACKUP_FILES.contains(&parts[0]) || excluded_profile_file(parts[0]))
+        if parts.len() == 1 && (BACKUP_FILES.contains(&parts[0]) || excluded_profile_file(parts[0]))
         {
             continue;
         }
@@ -201,7 +204,8 @@ pub fn restore_profile_files(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        write_atomic(&path, &bytes).map_err(|e| format!("{}: {}", rel, e))?;
+        secure::write_profile_bytes(profile_dir, &path, &bytes, true)
+            .map_err(|e| format!("{}: {}", rel, e))?;
         count += 1;
     }
     Ok(count)
@@ -261,8 +265,7 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
 
 pub fn random_filename() -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let bytes = random_bytes::<32>()
-        .expect("OS secure random generator unavailable");
+    let bytes = random_bytes::<32>().expect("OS secure random generator unavailable");
     let len = 8 + (bytes[0] as usize % 17);
     let mut out = String::with_capacity(len);
     for i in 0..len {
@@ -346,7 +349,13 @@ pub fn backup_seal_opaque(
     key.seal_in_place_append_tag(nonce_obj, aead::Aad::empty(), &mut in_out)
         .map_err(|_| "encrypt failed".to_string())?;
     let mut out = Vec::with_capacity(
-        OPAQUE_HEADER_LEN + if separate_key { 0 } else { OPAQUE_MASKED_KEY_LEN } + in_out.len(),
+        OPAQUE_HEADER_LEN
+            + if separate_key {
+                0
+            } else {
+                OPAQUE_MASKED_KEY_LEN
+            }
+            + in_out.len(),
     );
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
@@ -368,9 +377,8 @@ fn try_open_standalone(bytes: &[u8]) -> Option<Result<serde_json::Value, String>
     nonce.copy_from_slice(&bytes[OPAQUE_SALT_LEN..OPAQUE_HEADER_LEN]);
     if bytes.len() >= OPAQUE_HEADER_LEN + OPAQUE_MASKED_KEY_LEN + OPAQUE_TAG_LEN {
         let mut masked = [0u8; OPAQUE_MASKED_KEY_LEN];
-        masked.copy_from_slice(
-            &bytes[OPAQUE_HEADER_LEN..OPAQUE_HEADER_LEN + OPAQUE_MASKED_KEY_LEN],
-        );
+        masked
+            .copy_from_slice(&bytes[OPAQUE_HEADER_LEN..OPAQUE_HEADER_LEN + OPAQUE_MASKED_KEY_LEN]);
         let key = backup_mask_key(&masked, &salt, &nonce);
         if let Some(pt) = open_aead(
             &key,
@@ -391,10 +399,11 @@ pub fn backup_needs_key(bytes: &[u8]) -> bool {
     let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
     if first == Some(b'{') {
-        return serde_json::from_slice::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|v| v.get("version").and_then(|x| x.as_u64()))
-            == Some(5);
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+            if v.get("format").and_then(|x| x.as_str()) == Some(BACKUP_FORMAT) {
+                return v.get("version").and_then(|x| x.as_u64()) == Some(5);
+            }
+        }
     }
     try_open_standalone(bytes).is_none()
 }
@@ -403,8 +412,13 @@ pub fn backup_open_bytes(bytes: &[u8], key: Option<&str>) -> Result<serde_json::
     let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
     if first == Some(b'{') {
-        let text = std::str::from_utf8(trimmed).map_err(|_| "backup file is damaged".to_string())?;
-        return backup_open(text, key);
+        if let Ok(text) = std::str::from_utf8(trimmed) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                if v.get("format").and_then(|x| x.as_str()) == Some(BACKUP_FORMAT) {
+                    return backup_open(text, key);
+                }
+            }
+        }
     }
     if bytes.len() < OPAQUE_HEADER_LEN + OPAQUE_TAG_LEN {
         return Err("backup file is damaged".into());
@@ -423,6 +437,23 @@ pub fn backup_open_bytes(bytes: &[u8], key: Option<&str>) -> Result<serde_json::
         return Err("wrong separate key or damaged backup file".into());
     };
     backup_json_from_plain(&pt)
+}
+
+/// Open an existing backup with its current key (if any), then re-encrypt
+/// its payload under brand-new random backup key material. Returns the new
+/// file bytes plus the new separate key when the original used one (or
+/// `force_separate` is set). Fails when the old backup cannot be decrypted.
+pub fn rotate_saved_backup(
+    bytes: &[u8],
+    old_key: Option<&str>,
+    force_separate: bool,
+) -> Result<(Vec<u8>, Option<String>, bool), String> {
+    let needs_separate = backup_needs_key(bytes);
+    let value = backup_open_bytes(bytes, old_key)?;
+    let plain = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+    let separate = needs_separate || force_separate;
+    let (new_bytes, new_key) = backup_seal_opaque(&plain, separate)?;
+    Ok((new_bytes, new_key, separate))
 }
 
 pub fn backup_mask_key(key: &[u8; 32], salt: &[u8], nonce: &[u8]) -> [u8; 32] {
@@ -640,7 +671,10 @@ mod tests {
 
     #[test]
     fn opaque_backup_compresses_and_profile_files_roundtrip() {
-        let plain = format!("{{\"files\":{{\"accounts.json\":\"{}\"}}}}", "a".repeat(40_000));
+        let plain = format!(
+            "{{\"files\":{{\"accounts.json\":\"{}\"}}}}",
+            "a".repeat(40_000)
+        );
         let (blob, _) = backup_seal_opaque(&plain, false).unwrap();
         assert!(blob.len() < plain.len() / 2, "backup should be compressed");
 
@@ -674,8 +708,14 @@ mod tests {
         std::fs::create_dir_all(&dest).unwrap();
         let restore_val = serde_json::Value::Object(files);
         assert_eq!(restore_profile_files(&dest, &restore_val).unwrap(), 3);
-        assert_eq!(std::fs::read(dest.join("Calendars").join("default.ics")).unwrap(), b"CAL");
-        assert_eq!(std::fs::read(dest.join("signatures").join("sig.png")).unwrap(), b"PNG");
+        assert_eq!(
+            std::fs::read(dest.join("Calendars").join("default.ics")).unwrap(),
+            b"CAL"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("signatures").join("sig.png")).unwrap(),
+            b"PNG"
+        );
         assert!(!dest.join("Mail").join("Inbox.parquet").exists());
         // Path traversal entries are ignored.
         let evil = serde_json::json!({ "../escape.txt": b64e(b"bad") });
@@ -703,7 +743,10 @@ mod tests {
         assert!(backup_open_bytes(&blob, None).is_err());
         assert!(backup_needs_key(&blob));
         let opened = backup_open_bytes(&blob, Some(&key)).unwrap();
-        assert_eq!(opened["files"]["accounts.json"], "[{\"email\":\"secret@example.com\"}]");
+        assert_eq!(
+            opened["files"]["accounts.json"],
+            "[{\"email\":\"secret@example.com\"}]"
+        );
         let wrong = "00".repeat(32);
         assert!(backup_open_bytes(&blob, Some(&wrong)).is_err());
     }
@@ -747,5 +790,78 @@ mod tests {
         let opened = backup_open(&sealed, Some("secret")).unwrap();
         assert_eq!(opened["x"], 1);
     }
-}
+    #[test]
+    fn rotate_saved_backup_rekeys_standalone_and_separate() {
+        let payload = "{\"files\":{\"accounts.json\":\"{}\"},\"profile_files\":{}}";
+        let (standalone, _) = backup_seal_opaque(payload, false).unwrap();
+        let (rekeyed, key, separate) = rotate_saved_backup(&standalone, None, false).unwrap();
+        assert!(!separate && key.is_none());
+        let val = backup_open_bytes(&rekeyed, None).unwrap();
+        assert!(val.get("files").is_some());
 
+        let (sep, old_secret) = backup_seal_opaque(payload, true).unwrap();
+        assert!(backup_needs_key(&sep));
+        assert!(rotate_saved_backup(&sep, None, false).is_err());
+        let (new_sep, new_key, separate) =
+            rotate_saved_backup(&sep, old_secret.as_deref(), false).unwrap();
+        assert!(separate);
+        let new_key = new_key.unwrap();
+        assert_ne!(old_secret.as_deref().unwrap(), new_key.as_str());
+        assert!(backup_open_bytes(&new_sep, Some(&new_key)).is_ok());
+        assert!(backup_open_bytes(&new_sep, old_secret.as_deref()).is_err());
+    }
+
+    #[test]
+    fn backup_profile_files_decrypt_on_export_and_reencrypt_on_restore() {
+        let base =
+            std::env::temp_dir().join(format!("rustbird-backup-vault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dest = base.join("dest");
+        for (dir, master, dek) in [(&src, [1u8; 32], [2u8; 32]), (&dest, [3u8; 32], [4u8; 32])] {
+            std::fs::create_dir_all(dir.join("Mail")).unwrap();
+            std::fs::write(
+                dir.join("Mail").join(".rustbird-key"),
+                rustbird_core::secure::encode_key_file(&master, &dek),
+            )
+            .unwrap();
+        }
+        let searches = br#"[{"id":"s1","name":"Invoices"}]"#;
+        secure::write_profile_bytes(&src, &src.join("searches.json"), searches, true).unwrap();
+        std::fs::create_dir_all(src.join("signatures")).unwrap();
+        secure::write_profile_bytes(
+            &src,
+            &src.join("signatures").join("sig.png"),
+            b"PNGDATA",
+            true,
+        )
+        .unwrap();
+        let files = collect_profile_files(&src);
+        // Export payload holds logical plaintext for portability; the backup
+        // itself is sealed with its independent backup key.
+        let searches_val = files.get("searches.json").and_then(|v| v.as_str()).unwrap();
+        let decoded = b64d(searches_val).unwrap();
+        assert_eq!(decoded, searches);
+        assert_eq!(
+            b64d(files.get("signatures/sig.png").unwrap().as_str().unwrap()).unwrap(),
+            b"PNGDATA"
+        );
+        // Restoring into another profile encrypts the files with that profile's key.
+        let val = serde_json::Value::Object(files);
+        restore_profile_files(&dest, &val).unwrap();
+        let raw = std::fs::read(dest.join("searches.json")).unwrap();
+        assert!(secure::is_vault_data(&raw));
+        assert!(!raw.windows(8).any(|w| w == b"Invoices"));
+        assert_eq!(
+            secure::read_profile_bytes(&dest, &dest.join("searches.json")).unwrap(),
+            searches
+        );
+        let raw_png = std::fs::read(dest.join("signatures").join("sig.png")).unwrap();
+        assert!(secure::is_vault_data(&raw_png));
+        assert_eq!(
+            secure::read_profile_bytes(&dest, &dest.join("signatures").join("sig.png")).unwrap(),
+            b"PNGDATA"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

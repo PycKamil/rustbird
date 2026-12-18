@@ -571,7 +571,11 @@ impl DesignApp {
             }
         }
         self.save_calendar(cal_id);
-        self.set_status(if done { "Task completed" } else { "Task reopened" });
+        self.set_status(if done {
+            "Task completed"
+        } else {
+            "Task reopened"
+        });
     }
 
     pub(crate) fn cal_delete_task(&mut self, cal_id: &str, uid: &str) {
@@ -653,8 +657,8 @@ impl DesignApp {
                 else {
                     return Ok(None);
                 };
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("Read failed: {}", e))?;
+                let text =
+                    std::fs::read_to_string(&path).map_err(|e| format!("Read failed: {}", e))?;
                 CalendarStore::new(&profile_dir)
                     .import_into(&id, &text)
                     .map(Some)
@@ -1064,9 +1068,8 @@ impl DesignApp {
                 all_tasks.push((cal.id.clone(), t.clone(), cal_color(idx)));
             }
         }
-        all_tasks.sort_by_key(|(_, t, _)| {
-            (t.completed, t.due.unwrap_or(i64::MAX), t.summary.clone())
-        });
+        all_tasks
+            .sort_by_key(|(_, t, _)| (t.completed, t.due.unwrap_or(i64::MAX), t.summary.clone()));
         let mut task_rows = div().flex().flex_col().gap(px(2.0));
         for (cal_id, t, color) in all_tasks {
             let cid = cal_id.clone();
@@ -1079,7 +1082,10 @@ impl DesignApp {
                 .unwrap_or_default();
             let group = SharedString::from(format!("taskrow-{}-{}", cal_id, t.uid));
             let check = div()
-                .id(SharedString::from(format!("task-check-{}-{}", cal_id, t.uid)))
+                .id(SharedString::from(format!(
+                    "task-check-{}-{}",
+                    cal_id, t.uid
+                )))
                 .w(px(16.0))
                 .h(px(16.0))
                 .flex_none()
@@ -1129,10 +1135,7 @@ impl DesignApp {
                             )
                             .when(!due_label.is_empty(), |d| {
                                 d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.faint)
-                                        .child(due_label.clone()),
+                                    div().text_xs().text_color(p.faint).child(due_label.clone()),
                                 )
                             }),
                     )
@@ -1151,10 +1154,12 @@ impl DesignApp {
                                 .xsmall()
                                 .icon(Icon::new(KitIcon::X))
                                 .tooltip("Delete task")
-                                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                                    app.cal_delete_task(&did, &duid);
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    move |app, _ev, _w, cx| {
+                                        app.cal_delete_task(&did, &duid);
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -1314,14 +1319,12 @@ impl DesignApp {
                                             .flex_row()
                                             .items_center()
                                             .gap_1()
-                                            .child(
-                                                div().flex_1().min_w_0().child(self.text_input(
-                                                    FieldId::TaskDue,
-                                                    "task-due",
-                                                    false,
-                                                    cx,
-                                                )),
-                                            )
+                                            .child(div().flex_1().min_w_0().child(self.text_input(
+                                                FieldId::TaskDue,
+                                                "task-due",
+                                                false,
+                                                cx,
+                                            )))
                                             .child(self.icon_button(
                                                 "task-add",
                                                 KitIcon::Plus,

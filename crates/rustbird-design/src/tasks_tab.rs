@@ -65,7 +65,10 @@ impl DesignApp {
                         .py(px(9.0))
                         .child(
                             div()
-                                .id(SharedString::from(format!("task-check-{}-{}", cal_id, t.uid)))
+                                .id(SharedString::from(format!(
+                                    "task-check-{}-{}",
+                                    cal_id, t.uid
+                                )))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -104,16 +107,11 @@ impl DesignApp {
                                         .text_color(if t.completed { p.muted } else { p.fg })
                                         .child(t.summary.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .child(format!(
-                                            "{} · {}",
-                                            due_label,
-                                            if t.completed { "Completed" } else { "Open" }
-                                        )),
-                                ),
+                                .child(div().text_xs().text_color(p.muted).child(format!(
+                                    "{} · {}",
+                                    due_label,
+                                    if t.completed { "Completed" } else { "Open" }
+                                ))),
                         )
                         .child(self.icon_button(
                             SharedString::from(format!("task-del-{}-{}", cal_id, t.uid)),
@@ -199,12 +197,11 @@ impl DesignApp {
                             .text_color(p.fg)
                             .child("Tasks"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!("{} open · {} completed", total - done, done)),
-                    ),
+                    .child(div().text_xs().text_color(p.muted).child(format!(
+                        "{} open · {} completed",
+                        total - done,
+                        done
+                    ))),
             )
             .child(list)
             .child(
@@ -218,18 +215,18 @@ impl DesignApp {
                     .flex_none()
                     .border_t_1()
                     .border_color(p.border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.text_input(FieldId::TaskTitle, "task-title", false, cx)),
-                    )
-                    .child(
-                        div()
-                            .w(px(150.0))
-                            .flex_none()
-                            .child(self.text_input(FieldId::TaskDue, "task-due", false, cx)),
-                    )
+                    .child(div().flex_1().min_w_0().child(self.text_input(
+                        FieldId::TaskTitle,
+                        "task-title",
+                        false,
+                        cx,
+                    )))
+                    .child(div().w(px(150.0)).flex_none().child(self.text_input(
+                        FieldId::TaskDue,
+                        "task-due",
+                        false,
+                        cx,
+                    )))
                     .child(self.button(
                         "task-add",
                         "Add task",

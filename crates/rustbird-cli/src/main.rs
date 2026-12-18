@@ -193,12 +193,7 @@ impl Ctx {
         let exact_nonempty = self.store.folder_exists(name) && count(name) > 0;
         if exact_nonempty {
             let mut all = vec![name.to_string()];
-            all.extend(
-                candidates
-                    .iter()
-                    .filter(|c| count(c) > 0)
-                    .cloned(),
-            );
+            all.extend(candidates.iter().filter(|c| count(c) > 0).cloned());
             if all.len() == 1 {
                 return Ok(name.to_string());
             }
@@ -375,9 +370,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let profile_dir = resolve_profile_dir(profile.as_deref().map(Path::new));
+    let store = Store::new(profile_dir.join("Mail"));
+    rustbird_core::secure::encrypt_known_profile_files(&profile_dir);
     rustbird_app::backup::load_profile_env(&profile_dir);
     let ctx = Ctx {
-        store: Store::new(profile_dir.join("Mail")),
+        store,
         profile_dir,
         json,
     };

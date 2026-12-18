@@ -94,9 +94,7 @@ fn parse_quoted(s: &str) -> Option<(String, &str)> {
         match c {
             '"' => return Some((out, &s[idx + 1..])),
             '\\' => {
-                let Some((_, esc)) = chars.next() else {
-                    return None;
-                };
+                let (_, esc) = chars.next()?;
                 match esc {
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
@@ -150,7 +148,9 @@ fn get_ci<'a>(prefs: &'a BTreeMap<String, PrefValue>, key: &str) -> Option<&'a P
 }
 
 fn get_str(prefs: &BTreeMap<String, PrefValue>, key: &str) -> Option<String> {
-    get_ci(prefs, key).and_then(PrefValue::as_str).map(str::to_string)
+    get_ci(prefs, key)
+        .and_then(PrefValue::as_str)
+        .map(str::to_string)
 }
 
 #[allow(dead_code)]
@@ -230,7 +230,9 @@ fn field_get<'a>(
 }
 
 fn field_str(fields: &BTreeMap<String, &PrefValue>, field: &str) -> Option<String> {
-    field_get(fields, field).and_then(PrefValue::as_str).map(str::to_string)
+    field_get(fields, field)
+        .and_then(PrefValue::as_str)
+        .map(str::to_string)
 }
 
 fn field_i64(fields: &BTreeMap<String, &PrefValue>, field: &str) -> Option<i64> {
@@ -310,9 +312,17 @@ fn smtp_config(fields: &BTreeMap<String, &PrefValue>, fallback_user: &str) -> Op
     })
 }
 
-fn identity_candidates(
-    prefs: &BTreeMap<String, PrefValue>,
-) -> Vec<(String, String, Option<String>, Option<ServerConfig>, Option<ServerConfig>, Option<ServerConfig>, String)> {
+type IdentityCandidate = (
+    String,
+    String,
+    Option<String>,
+    Option<ServerConfig>,
+    Option<ServerConfig>,
+    Option<ServerConfig>,
+    String,
+);
+
+fn identity_candidates(prefs: &BTreeMap<String, PrefValue>) -> Vec<IdentityCandidate> {
     // (identity_id, email, full_name, imap, pop3, smtp, signature)
     let identities = collect_named(prefs, "mail.identity.");
     let servers = collect_named(prefs, "mail.server.");
@@ -350,20 +360,24 @@ fn identity_candidates(
             let Some(ident) = identities.get(identity_id) else {
                 continue;
             };
-            let email = field_str(ident, "useremail").unwrap_or_default().trim().to_string();
+            let email = field_str(ident, "useremail")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             if email.is_empty() {
                 continue;
             }
             let full_name = field_str(ident, "fullName")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let signature = field_str(ident, "htmlSigText")
-                .filter(|s| !s.trim().is_empty());
+            let signature = field_str(ident, "htmlSigText").filter(|s| !s.trim().is_empty());
             let mut imap = None;
             let mut pop3 = None;
             if let Some(srv_name) = account_server.as_deref() {
                 if let Some(srv) = servers.get(srv_name) {
-                    let typ = field_str(srv, "type").unwrap_or_default().to_ascii_lowercase();
+                    let typ = field_str(srv, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
                     match typ.as_str() {
                         "imap" => imap = server_config(srv, "imap", &email),
                         "pop3" => pop3 = server_config(srv, "pop3", &email),
@@ -391,16 +405,14 @@ fn identity_candidates(
 }
 
 /// Merge one Thunderbird `prefs.js` into `profile`.
-pub fn migrate_accounts_from_prefs(
-    profile: &mut Profile,
-    prefs_text: &str,
-) -> AccountMigration {
+pub fn migrate_accounts_from_prefs(profile: &mut Profile, prefs_text: &str) -> AccountMigration {
     let prefs = parse_prefs_js(prefs_text);
     let mut summary = AccountMigration {
         profiles: 1,
         ..Default::default()
     };
-    for (identity_id, email, full_name, imap, pop3, smtp, signature) in identity_candidates(&prefs) {
+    for (identity_id, email, full_name, imap, pop3, smtp, signature) in identity_candidates(&prefs)
+    {
         summary.identities_seen += 1;
         if let Some(existing) = profile
             .accounts
@@ -439,13 +451,8 @@ pub fn migrate_accounts_from_prefs(
             }
             id = cand;
         }
-        let name = full_name.unwrap_or_else(|| {
-            email
-                .split('@')
-                .next()
-                .unwrap_or(&email)
-                .to_string()
-        });
+        let name =
+            full_name.unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
         profile.accounts.push(Account {
             id,
             name,
@@ -620,11 +627,7 @@ user_pref("mail.smtp.server.smtp1.username", "alice@example.com");
         let s = migrate_accounts_from_prefs(&mut profile, PREFS);
         assert_eq!(s.accounts_added, 2);
         assert_eq!(s.signatures_filled, 1);
-        let a = profile
-            .accounts
-            .iter()
-            .find(|a| a.id == "keep-me")
-            .unwrap();
+        let a = profile.accounts.iter().find(|a| a.id == "keep-me").unwrap();
         assert_eq!(a.email, "ALICE@example.com");
         assert_eq!(a.signature.as_deref(), Some("<b>Alice</b>\nLine two"));
         // Existing non-empty signature is not overwritten.
@@ -632,11 +635,7 @@ user_pref("mail.smtp.server.smtp1.username", "alice@example.com");
         prefs2.push_str("user_pref(\"mail.identity.id1.htmlSigText\", \"new sig\");\n");
         let before = a.signature.clone();
         migrate_accounts_from_prefs(&mut profile, &prefs2);
-        let a = profile
-            .accounts
-            .iter()
-            .find(|a| a.id == "keep-me")
-            .unwrap();
+        let a = profile.accounts.iter().find(|a| a.id == "keep-me").unwrap();
         assert_eq!(a.signature, before);
     }
 

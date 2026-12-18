@@ -93,6 +93,8 @@ pub enum SyncEvent {
         account: String,
         result: Result<usize, String>,
     },
+    /// Per-account failure (surfaced in the UI alongside partial success).
+    Error { account: String, error: String },
 }
 
 impl std::fmt::Display for SyncEvent {
@@ -122,6 +124,7 @@ impl std::fmt::Display for SyncEvent {
                 account,
                 result: Err(e),
             } => write!(f, "CalDAV {}: {}", account, e),
+            SyncEvent::Error { account, error } => write!(f, "ERR sync {}: {}", account, error),
         }
     }
 }
@@ -164,6 +167,7 @@ pub fn sync_accounts(
     opts: &SyncOptions,
     on_event: &mut dyn FnMut(&SyncEvent),
 ) -> AppResult<SyncTotals> {
+    crate::backup::load_profile_env(profile_dir);
     let junk_filter = SpamFilter::load(profile_dir);
     let whitelist = AddressBook::load(profile_dir);
     let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
@@ -172,76 +176,83 @@ pub fn sync_accounts(
     let mut errors: Vec<String> = Vec::new();
     for acc in accounts {
         let run = (|| -> AppResult<()> {
-        let _lock = lock_account(profile_dir, &acc.id)?;
-        let mut mail = |protocol: MailProtocol, c: NewMail| {
-            totals.new += c.new;
-            totals.junk += c.junk;
-            totals.filtered += c.filtered;
-            on_event(&SyncEvent::Mail {
-                account: acc.id.clone(),
-                protocol,
-                new: c.new,
-                junk: c.junk,
-                filtered: c.filtered,
-            });
-        };
-        if opts.mail && !opts.explicit_pop3 {
-            if let Some(cfg) = &acc.imap {
-                let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
-                    .map_err(|e| context("IMAP", &acc.id, e))?;
-                mail(MailProtocol::Imap, r);
-            }
-        }
-        // POP3 only as fallback when IMAP isn't configured (or POP3 was
-        // asked for explicitly): both deliver the same mailbox, so
-        // syncing both duplicates Inbox. See Account::should_sync_pop3.
-        if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
-            if let Some(cfg) = &acc.pop3 {
-                let r = sync_pop3(
-                    store,
-                    profile_dir,
-                    acc,
-                    cfg,
-                    junk,
-                    &rules,
-                    opts.delete_from_server,
-                )
-                .map_err(|e| context("POP3", &acc.id, e))?;
-                mail(MailProtocol::Pop3, r);
-            }
-        }
-        let calendar = match opts.calendar {
-            CalendarSync::Off => false,
-            // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
-            // needed), so Microsoft-signed-in accounts skip calendar sync.
-            CalendarSync::OAuthAccounts => acc
-                .imap
-                .as_ref()
-                .and_then(|c| c.oauth.as_ref())
-                .is_some_and(|o| o.provider.is_google()),
-            CalendarSync::Required => true,
-        };
-        if calendar {
-            let result = rustbird_calendar::sync::sync_account(profile_dir, acc);
-            if opts.calendar == CalendarSync::Required {
-                if let Err(e) = &result {
-                    return Err(AppError::Msg(format!(
-                        "CalDAV sync {} failed: {}",
-                        acc.id, e
-                    )));
+            let _lock = lock_account(profile_dir, &acc.id)?;
+            let mut mail = |protocol: MailProtocol, c: NewMail| {
+                totals.new += c.new;
+                totals.junk += c.junk;
+                totals.filtered += c.filtered;
+                on_event(&SyncEvent::Mail {
+                    account: acc.id.clone(),
+                    protocol,
+                    new: c.new,
+                    junk: c.junk,
+                    filtered: c.filtered,
+                });
+            };
+            if opts.mail && !opts.explicit_pop3 {
+                if let Some(cfg) = &acc.imap {
+                    let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
+                        .map_err(|e| context("IMAP", &acc.id, e))?;
+                    mail(MailProtocol::Imap, r);
                 }
             }
-            on_event(&SyncEvent::Calendar {
-                account: acc.id.clone(),
-                result,
-            });
-        }
-        Ok(())
+            // POP3 only as fallback when IMAP isn't configured (or POP3 was
+            // asked for explicitly): both deliver the same mailbox, so
+            // syncing both duplicates Inbox. See Account::should_sync_pop3.
+            if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
+                if let Some(cfg) = &acc.pop3 {
+                    let r = sync_pop3(
+                        store,
+                        profile_dir,
+                        acc,
+                        cfg,
+                        junk,
+                        &rules,
+                        opts.delete_from_server,
+                    )
+                    .map_err(|e| context("POP3", &acc.id, e))?;
+                    mail(MailProtocol::Pop3, r);
+                }
+            }
+            let calendar = match opts.calendar {
+                CalendarSync::Off => false,
+                // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
+                // needed), so Microsoft-signed-in accounts skip calendar sync.
+                CalendarSync::OAuthAccounts => acc
+                    .imap
+                    .as_ref()
+                    .and_then(|c| c.oauth.as_ref())
+                    .is_some_and(|o| o.provider.is_google()),
+                CalendarSync::Required => true,
+            };
+            if calendar {
+                let result = rustbird_calendar::sync::sync_account(profile_dir, acc);
+                if opts.calendar == CalendarSync::Required {
+                    if let Err(e) = &result {
+                        return Err(AppError::Msg(format!(
+                            "CalDAV sync {} failed: {}",
+                            acc.id, e
+                        )));
+                    }
+                }
+                on_event(&SyncEvent::Calendar {
+                    account: acc.id.clone(),
+                    result,
+                });
+            }
+            Ok(())
         })();
         if let Err(e) = run {
             match e {
                 AppError::Locked(_) => return Err(e),
-                e => errors.push(credential_hint(acc, &format!("{}", e))),
+                e => {
+                    let hint = credential_hint(acc, &format!("{}", e));
+                    on_event(&SyncEvent::Error {
+                        account: acc.id.clone(),
+                        error: hint.clone(),
+                    });
+                    errors.push(hint);
+                }
             }
         }
     }
@@ -599,9 +610,8 @@ fn sync_imap(
                         .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
                     // Server keywords become tags before filters run, so
                     // filter conditions and actions see them.
-                    let kws = rustbird_core::tags::tag_keywords(
-                        meta.keywords.iter().map(|k| k.as_str()),
-                    );
+                    let kws =
+                        rustbird_core::tags::tag_keywords(meta.keywords.iter().map(|k| k.as_str()));
                     if !kws.is_empty() {
                         let _ = store.set_tags(&key, &kws);
                     }

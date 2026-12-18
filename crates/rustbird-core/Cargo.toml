@@ -9,6 +9,7 @@ description.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex = "1"
+ring = "0.17"
 
 # OS login manager for stored passwords. macOS uses the `security` tool
 # (no dependency); elsewhere the keyring crate: Secret Service (GNOME

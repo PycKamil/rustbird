@@ -30,11 +30,7 @@ impl Render for AccountDragPreview {
             .border_color(p.accent)
             .shadow_2xl()
             .occlude()
-            .child(
-                Avatar::new()
-                    .name(self.name.clone())
-                    .with_size(px(30.0)),
-            )
+            .child(Avatar::new().name(self.name.clone()).with_size(px(30.0)))
             .child(
                 div()
                     .flex()
@@ -104,17 +100,17 @@ impl DesignApp {
             smtp_user: user(&a.smtp),
             smtp_sec: sec(&a.smtp, Security::Tls),
             password_env: pw_env,
-            oauth_client_id: oauth.as_ref().map(|o| o.client_id.clone()).unwrap_or_default(),
+            password: String::new(),
+            oauth_client_id: oauth
+                .as_ref()
+                .map(|o| o.client_id.clone())
+                .unwrap_or_default(),
             oauth_secret_env: oauth
                 .as_ref()
                 .map(|o| o.client_secret_env.clone())
                 .unwrap_or_default(),
             exclude_folders: a.sync_exclude_folders.join(", "),
-            signature: a
-                .signature
-                .clone()
-                .unwrap_or_default()
-                .replace('\n', "\\n"),
+            signature: a.signature.clone().unwrap_or_default().replace('\n', "\\n"),
             error: String::new(),
         };
         self.account_edit_id = Some(a.id.clone());
@@ -136,7 +132,12 @@ impl DesignApp {
     }
 
     pub fn reorder_account_dragged(&mut self, dragged_id: &str, target_idx: usize) {
-        let Some(from) = self.profile.accounts.iter().position(|a| a.id == dragged_id) else {
+        let Some(from) = self
+            .profile
+            .accounts
+            .iter()
+            .position(|a| a.id == dragged_id)
+        else {
             return;
         };
         if target_idx >= self.profile.accounts.len() || from == target_idx {
@@ -202,12 +203,7 @@ impl DesignApp {
                     .gap(px(1.0))
                     .min_w_0()
                     .flex_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.fg)
-                            .child(title.to_string()),
-                    )
+                    .child(div().text_sm().text_color(p.fg).child(title.to_string()))
                     .when(!desc.is_empty(), |d| {
                         d.child(
                             div()
@@ -232,14 +228,22 @@ impl DesignApp {
             &f.imap_host,
             &f.imap_user,
             f.imap_sec,
-            if f.imap_sec == Security::Tls { 993 } else { 143 },
+            if f.imap_sec == Security::Tls {
+                993
+            } else {
+                143
+            },
             &f.password_env,
         );
         let mut smtp = server_from(
             &f.smtp_host,
             &f.smtp_user,
             f.smtp_sec,
-            if f.smtp_sec == Security::Tls { 465 } else { 587 },
+            if f.smtp_sec == Security::Tls {
+                465
+            } else {
+                587
+            },
             &f.password_env,
         );
         if imap.is_none() && smtp.is_none() {
@@ -271,7 +275,7 @@ impl DesignApp {
             Some(existing) => existing.clone(),
             None => email.split('@').next().unwrap_or("account").to_string(),
         };
-        let acc = Account {
+        let mut acc = Account {
             id: id.clone(),
             name: if f.name.trim().is_empty() {
                 email.clone()
@@ -286,16 +290,81 @@ impl DesignApp {
             sync_exclude_folders: exclude_folders,
             folder_prefix: None,
         };
+        let password = f.password.trim().to_string();
+        let mut password_env_name = f.password_env.trim().to_string();
+        if !password.is_empty() {
+            if password_env_name.is_empty() {
+                password_env_name = rustbird_app::accounts::derived_password_env(&acc);
+            }
+            for c in [&mut acc.imap, &mut acc.smtp, &mut acc.pop3]
+                .into_iter()
+                .flatten()
+            {
+                c.password_env = Some(password_env_name.clone());
+            }
+        }
         let id = self.profile.upsert_account(acc);
         match self.profile.save(&self.profile_dir) {
             Ok(()) => {
                 self.account_form.error.clear();
                 self.account_edit_id = Some(id.clone());
-                self.set_status(format!("Account {} saved", id));
+                if !password.is_empty() && !password_env_name.is_empty() {
+                    std::env::set_var(&password_env_name, &password);
+                    match write_profile_env(
+                        &self.profile_dir,
+                        &[(password_env_name.clone(), password)],
+                    ) {
+                        Ok(()) => self.set_status(format!(
+                            "Account {} saved; app password stored in encrypted .env as {}",
+                            id, password_env_name
+                        )),
+                        Err(e) => self
+                            .set_status(format!("Account saved, but writing .env failed: {}", e)),
+                    }
+                    self.account_form.password.clear();
+                    if let Some(input) = self.inputs.get(&FieldId::AcctPassword) {
+                        // The input is resynced from the form by render/sync_inputs.
+                        let _ = input;
+                    }
+                } else {
+                    self.set_status(format!("Account {} saved", id));
+                }
                 self.refresh_folders();
             }
             Err(e) => self.account_form.error = format!("Save failed: {}", e),
         }
+    }
+
+    /// Test an account's incoming login off the UI thread; shows the exact
+    /// server response/error in the form and beside the account row.
+    pub fn test_account_login(&mut self, id: &str, cx: &mut Context<Self>) {
+        load_profile_env(&self.profile_dir);
+        let Some(acc) = self.profile.accounts.iter().find(|a| a.id == id).cloned() else {
+            self.account_form.error = "Save the account before testing login.".into();
+            return;
+        };
+        let dir = self.profile_dir.clone();
+        let aid = acc.id.clone();
+        run_async_dialog(
+            cx,
+            move || rustbird_app::accounts::test_login(&dir, &acc),
+            move |app, result, cx| {
+                match result {
+                    Ok(msg) => {
+                        app.account_form.error.clear();
+                        app.sync_errors.remove(&aid);
+                        app.last_account_test.insert(aid.clone(), msg.clone());
+                        app.set_status(format!("{}: {}", aid, msg));
+                    }
+                    Err(e) => {
+                        app.account_form.error = e.clone();
+                        app.last_account_test.insert(aid.clone(), e.clone());
+                        app.set_status(format!("{} login failed: {}", aid, e));
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub fn start_oauth_signin(&mut self, cx: &mut Context<Self>) {
@@ -340,10 +409,12 @@ impl DesignApp {
             cfgs.push(c);
         }
         if cfgs.is_empty() {
-            self.account_form.error = "Enter at least one server host above before signing in.".into();
+            self.account_form.error =
+                "Enter at least one server host above before signing in.".into();
             return;
         }
-        let secret = match rustbird_proto::oauth::resolve_client_secret(&cfgs[0], &self.profile_dir) {
+        let secret = match rustbird_proto::oauth::resolve_client_secret(&cfgs[0], &self.profile_dir)
+        {
             Ok(s) => s,
             Err(e) => {
                 self.account_form.error = e.to_string();
@@ -363,34 +434,49 @@ impl DesignApp {
                 Some(&hint),
                 |_url| {},
             );
+            let mut sync_account: Option<String> = None;
             let text = match result {
-                Ok(outcome) => match rustbird_app::accounts::store_tokens(&profile_dir, &cfgs, &outcome) {
-                    Ok(done) => {
-                        let mut profile = Profile::load(&profile_dir);
-                        let mut updated = false;
-                        for a in &mut profile.accounts {
-                            let matches_id = edit_id.as_deref() == Some(a.id.as_str());
-                            let matches_email = !email.is_empty() && a.email.eq_ignore_ascii_case(&email);
-                            if matches_id || matches_email {
-                                for c in [&mut a.imap, &mut a.pop3, &mut a.smtp].into_iter().flatten() {
-                                    c.oauth = Some(oauth_for_save.clone());
+                Ok(outcome) => {
+                    match rustbird_app::accounts::store_tokens(&profile_dir, &cfgs, &outcome) {
+                        Ok(done) => {
+                            let mut profile = Profile::load(&profile_dir);
+                            let mut updated = false;
+                            for a in &mut profile.accounts {
+                                let matches_id = edit_id.as_deref() == Some(a.id.as_str());
+                                let matches_email =
+                                    !email.is_empty() && a.email.eq_ignore_ascii_case(&email);
+                                if matches_id || matches_email {
+                                    for c in [&mut a.imap, &mut a.pop3, &mut a.smtp]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        c.oauth = Some(oauth_for_save.clone());
+                                    }
+                                    sync_account = Some(a.id.clone());
+                                    updated = true;
                                 }
-                                updated = true;
                             }
+                            if updated {
+                                let _ = profile.save(&profile_dir);
+                            }
+                            format!("OK: {} sign-in complete ({})", name, done.join(", "))
                         }
-                        if updated {
-                            let _ = profile.save(&profile_dir);
-                        }
-                        format!("OK: {} sign-in complete ({})", name, done.join(", "))
+                        Err(e) => format!(
+                            "ERR: {} sign-in succeeded but saving tokens failed: {}",
+                            name, e
+                        ),
                     }
-                    Err(e) => format!("ERR: {} sign-in succeeded but saving tokens failed: {}", name, e),
-                },
+                }
                 Err(e) => format!("ERR: {} sign-in failed: {}", name, e),
             };
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
                 notify: false,
+                sync_account,
+                sync_errors: Vec::new(),
+                attempted_accounts: Vec::new(),
+                details: Vec::new(),
             });
         });
         self.pending = Some(rx);
@@ -427,14 +513,22 @@ impl DesignApp {
         };
         let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
+            let mut sync_account = None;
             let text = match signin.run(|_url| {}) {
-                Ok(acc) => format!("OK: {} account {} added - press Get Messages to sync", kind, acc.email),
+                Ok(acc) => {
+                    sync_account = Some(acc.id.clone());
+                    format!("OK: {} account {} added - syncing now", kind, acc.email)
+                }
                 Err(e) => format!("ERR: {} sign-in failed: {}", kind, e),
             };
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
                 notify: false,
+                sync_account,
+                sync_errors: Vec::new(),
+                attempted_accounts: Vec::new(),
+                details: Vec::new(),
             });
         });
         self.pending = Some(rx);
@@ -536,7 +630,8 @@ impl DesignApp {
                 let mail = store
                     .migrate_thunderbird_from_roots(&roots)
                     .map_err(|e| format!("Thunderbird mail import failed: {}", e))?;
-                let sigs = signature::import_thunderbird_signatures_from_roots(&profile_dir, &roots);
+                let sigs =
+                    signature::import_thunderbird_signatures_from_roots(&profile_dir, &roots);
                 let mut parts: Vec<String> = Vec::new();
                 if mail.messages > 0 {
                     parts.push(format!(
@@ -549,7 +644,10 @@ impl DesignApp {
                     parts.push(format!("{} account(s)", accounts.accounts_added));
                 }
                 if accounts.signatures_filled > 0 {
-                    parts.push(format!("{} account signature(s)", accounts.signatures_filled));
+                    parts.push(format!(
+                        "{} account signature(s)",
+                        accounts.signatures_filled
+                    ));
                 }
                 if sigs > 0 {
                     parts.push(format!("{} PDF signature(s)", sigs));
@@ -617,8 +715,11 @@ impl DesignApp {
     fn backup_payload(&self) -> serde_json::Value {
         let mut files = serde_json::Map::new();
         for name in BACKUP_FILES {
-            if let Ok(text) = std::fs::read_to_string(self.profile_dir.join(name)) {
-                files.insert((*name).to_string(), serde_json::Value::String(text));
+            let path = self.profile_dir.join(name);
+            if let Ok(bytes) = rustbird_core::secure::read_profile_bytes(&self.profile_dir, &path) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    files.insert((*name).to_string(), serde_json::Value::String(text));
+                }
             }
         }
         let mut passwords = serde_json::Map::new();
@@ -674,10 +775,7 @@ impl DesignApp {
         // event handler while Windows pumps modal messages would re-enter
         // the app borrow and panic.
         thread::spawn(move || {
-            let Some(path) = rfd::FileDialog::new()
-                .set_file_name(suggested)
-                .save_file()
-            else {
+            let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() else {
                 let _ = tx.send(Ok(None));
                 return;
             };
@@ -743,29 +841,27 @@ impl DesignApp {
                 .timer(Duration::from_millis(70))
                 .await;
             let mut finished = false;
-            let _ = this.update(cx, |app, cx| {
-                match rx.try_recv() {
-                    Ok(Some(path)) => {
-                        let bytes = std::fs::read(&path).unwrap_or_default();
-                        if backup_needs_key(&bytes) {
-                            app.close_overlays();
-                            app.backup_key.clear();
-                            app.backup_import_pending = Some(path);
-                            app.focus_request = Some(FieldId::BackupKey);
-                            app.set_status("Enter the backup key");
-                        } else {
-                            app.backup_import_path(path, None, cx);
-                        }
-                        finished = true;
-                        cx.notify();
+            let _ = this.update(cx, |app, cx| match rx.try_recv() {
+                Ok(Some(path)) => {
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    if backup_needs_key(&bytes) {
+                        app.close_overlays();
+                        app.backup_key.clear();
+                        app.backup_import_pending = Some(path);
+                        app.focus_request = Some(FieldId::BackupKey);
+                        app.set_status("Enter the backup key");
+                    } else {
+                        app.backup_import_path(path, None, cx);
                     }
-                    Ok(None) => {
-                        finished = true;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        finished = true;
-                    }
+                    finished = true;
+                    cx.notify();
+                }
+                Ok(None) => {
+                    finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
                 }
             });
             if finished {
@@ -774,6 +870,103 @@ impl DesignApp {
         })
         .detach();
     }
+    /// Prompt for/reuse the backup key field then import or re-key.
+    pub fn submit_backup_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.backup_key.trim().to_string();
+        if let Some(path) = self.backup_rekey_path.clone() {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let needs = backup_needs_key(&bytes);
+            if needs && key.is_empty() {
+                self.backup_import_pending = Some(path);
+                self.set_status("Enter the backup key to re-key this backup");
+                return;
+            }
+            match rustbird_app::backup::rotate_saved_backup(
+                &bytes,
+                (!key.is_empty()).then_some(key.as_str()),
+                needs,
+            ) {
+                Ok((new_bytes, new_key, separate)) => {
+                    if let Err(e) = std::fs::write(&path, &new_bytes) {
+                        self.set_status(format!("Re-key failed to write backup: {}", e));
+                        return;
+                    }
+                    self.backup_rekey_path = None;
+                    self.backup_import_pending = None;
+                    self.backup_key.clear();
+                    if separate {
+                        if let Some(k) = new_key {
+                            self.backup_key_popup = Some(k);
+                        }
+                        self.set_status(
+                            "Backup re-keyed with a new separate key - save the new key now",
+                        );
+                    } else {
+                        self.set_status(format!("Backup re-keyed in place: {}", path.display()));
+                    }
+                }
+                Err(e) => {
+                    self.set_status(format!("Re-key failed: {}", e));
+                }
+            }
+        } else if let Some(path) = self.backup_import_pending.clone() {
+            if key.is_empty() {
+                self.backup_import_pending = Some(path);
+                self.set_status("Enter the backup key");
+                return;
+            }
+            self.backup_import_pending = None;
+            self.backup_key.clear();
+            self.backup_import_path(path, Some(key), cx);
+        }
+    }
+
+    /// Re-key one saved backup file if it can be decrypted with the supplied
+    /// or prompted key; otherwise ask for the key first.
+    pub fn backup_rekey_prompt(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = channel::<Option<PathBuf>>();
+        thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_title("Choose a Rustbird backup to re-key")
+                .pick_file();
+            let _ = tx.send(path);
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(70))
+                .await;
+            let mut finished = false;
+            let _ = this.update(cx, |app, cx| match rx.try_recv() {
+                Ok(Some(path)) => {
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    if backup_needs_key(&bytes) {
+                        app.backup_key.clear();
+                        app.backup_import_pending = Some(path.clone());
+                        app.backup_rekey_path = Some(path);
+                        app.focus_request = Some(FieldId::BackupKey);
+                        app.set_status("Enter this backup's current key to re-key it");
+                    } else {
+                        app.backup_rekey_path = Some(path.clone());
+                        app.submit_backup_key(cx);
+                    }
+                    finished = true;
+                    cx.notify();
+                }
+                Ok(None) => {
+                    finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                }
+            });
+            if finished {
+                break;
+            }
+        })
+        .detach();
+    }
+
     pub fn backup_key_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let key = self.backup_key_popup.clone().unwrap_or_default();
@@ -905,15 +1098,18 @@ impl DesignApp {
                         },
                     )),
             );
-        self.overlay_shell("Save this backup key", 640.0, 440.0, cx, body.into_any_element())
+        self.overlay_shell(
+            "Save this backup key",
+            640.0,
+            440.0,
+            cx,
+            body.into_any_element(),
+        )
     }
     pub fn backup_key_input_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let input = match self.inputs.get(&FieldId::BackupKey) {
-            Some(state) => div()
-                .w_full()
-                .child(Input::new(state))
-                .into_any_element(),
+            Some(state) => div().w_full().child(Input::new(state)).into_any_element(),
             None => div().into_any_element(),
         };
         let body = div()
@@ -950,36 +1146,26 @@ impl DesignApp {
                         cx,
                         |app, _cx| {
                             app.backup_import_pending = None;
+                            app.backup_rekey_path = None;
                             app.backup_key.clear();
                         },
                     ))
                     .child(self.button(
                         "backup-key-entry-import",
-                        "Import",
+                        if self.backup_rekey_path.is_some() {
+                            "Re-key"
+                        } else {
+                            "Import"
+                        },
                         BtnStyle::Primary,
                         true,
                         cx,
                         |app, cx| {
-                            if let Some(path) = app.backup_import_pending.take() {
-                                let key = app.backup_key.trim().to_string();
-                                if key.is_empty() {
-                                    app.backup_import_pending = Some(path);
-                                    app.set_status("Enter the backup key");
-                                } else {
-                                    app.backup_key.clear();
-                                    app.backup_import_path(path, Some(key), cx);
-                                }
-                            }
+                            app.submit_backup_key(cx);
                         },
                     )),
             );
-        self.overlay_shell(
-            "Backup key",
-            560.0,
-            250.0,
-            cx,
-            body.into_any_element(),
-        )
+        self.overlay_shell("Backup key", 560.0, 250.0, cx, body.into_any_element())
     }
 
     pub fn backup_import_path(
@@ -1021,7 +1207,12 @@ impl DesignApp {
             let Some(s) = content.as_str() else {
                 continue;
             };
-            match write_atomic(&self.profile_dir.join(name), s.as_bytes()) {
+            match rustbird_core::secure::write_profile_bytes(
+                &self.profile_dir,
+                &self.profile_dir.join(name),
+                s.as_bytes(),
+                true,
+            ) {
                 Ok(()) => count += 1,
                 Err(e) => {
                     self.set_status(format!("Import failed on {}: {}", name, e));
@@ -1039,8 +1230,8 @@ impl DesignApp {
                     let _ = rustbird_core::keychain_set(label, s);
                     continue;
                 }
-                let valid_key = !k.is_empty()
-                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let valid_key =
+                    !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
                 if valid_key && !s.is_empty() {
                     std::env::set_var(k, s);
                     env_updates.push((k.clone(), s.to_string()));
@@ -1100,7 +1291,8 @@ impl DesignApp {
                 ("smtp", Security::StartTls) => "sec-smtp-starttls",
                 _ => "sec-smtp-tls",
             };
-            row = row.child(self.chip(id, label, current == sec, cx, move |app, _cx| set(app, sec)));
+            row =
+                row.child(self.chip(id, label, current == sec, cx, move |app, _cx| set(app, sec)));
         }
         row.into_any_element()
     }
@@ -1122,7 +1314,12 @@ impl DesignApp {
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
-                    .child(div().text_sm().text_color(p.fg).child("Automatic sync interval"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.fg)
+                            .child("Automatic sync interval"),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1148,7 +1345,6 @@ impl DesignApp {
         }
         row.into_any_element()
     }
-
 
     pub fn settings_tab(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
@@ -1201,11 +1397,11 @@ impl DesignApp {
                         app.settings_section = sec;
                         cx.notify();
                     }))
-                    .child(
-                        Icon::new(sec.icon())
-                            .size(px(15.0))
-                            .text_color(if active { p.accent } else { p.muted }),
-                    )
+                    .child(Icon::new(sec.icon()).size(px(15.0)).text_color(if active {
+                        p.accent
+                    } else {
+                        p.muted
+                    }))
                     .child(
                         div()
                             .text_sm()
@@ -1518,7 +1714,53 @@ impl DesignApp {
                                 !app.settings.comprehensive_attachments;
                             app.save_settings();
                         },
-                    ));
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(div().text_sm().text_color(p.fg).child("Mail layout"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Reset pane widths to Thunderbird defaults, or reset column widths only. Double-click a column divider to auto-fit it."),
+                                    ),
+                            )
+                            .child(self.button(
+                                "layout-reset",
+                                "Reset layout",
+                                BtnStyle::Normal,
+                                true,
+                                cx,
+                                |app, cx| {
+                                    app.reset_layout(false);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.button(
+                                "columns-reset",
+                                "Reset columns",
+                                BtnStyle::Normal,
+                                true,
+                                cx,
+                                |app, cx| {
+                                    app.reset_layout(true);
+                                    cx.notify();
+                                },
+                            )),
+                    );
             }
             SettingsSection::Junk => {
                 content = content
@@ -1530,8 +1772,7 @@ impl DesignApp {
                         s.junk_filter_enabled,
                         cx,
                         |app, _cx| {
-                            app.settings.junk_filter_enabled =
-                                !app.settings.junk_filter_enabled;
+                            app.settings.junk_filter_enabled = !app.settings.junk_filter_enabled;
                             app.save_settings();
                         },
                     ))
@@ -1556,15 +1797,10 @@ impl DesignApp {
                                             .text_color(p.fg)
                                             .child("Junk training data"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child(format!(
-                                                "{} ham / {} spam messages trained.",
-                                                junk_counts.0, junk_counts.1
-                                            )),
-                                    ),
+                                    .child(div().text_xs().text_color(p.muted).child(format!(
+                                        "{} ham / {} spam messages trained.",
+                                        junk_counts.0, junk_counts.1
+                                    ))),
                             )
                             .child(self.button(
                                 "set-junk-reset",
@@ -1583,6 +1819,29 @@ impl DesignApp {
             }
             SettingsSection::Storage => {
                 let storage_format = s.storage_format;
+                let mode_label = match s.encryption_mode() {
+                    EncryptionMode::None => "None (plain text)",
+                    EncryptionMode::Aes128Gcm => "AES-128-GCM",
+                    EncryptionMode::Aes256Gcm => "AES-256-GCM",
+                };
+                let last_rot = self.store.last_rotation();
+                let last_rot_text = match last_rot {
+                    Some(m) => format!(
+                        "{} · {} · {} folder(s), {} message(s), {} · {} ms",
+                        rustbird_mime::format_date(m.last_rotated),
+                        if m.kind == "rewrite" {
+                            "full rewrite"
+                        } else {
+                            "envelope rotation"
+                        },
+                        m.folders,
+                        m.messages,
+                        fmt_size(m.bytes),
+                        m.duration_ms
+                    ),
+                    None => "Not rotated yet".to_string(),
+                };
+                let key_path = self.store.key_path();
                 content = content
                     .child(settings_section(&p, "Storage"))
                     .child(
@@ -1610,14 +1869,14 @@ impl DesignApp {
                                     .child("Mail stays readable when switching formats and is converted the next time it is saved."),
                             )
                             .child(self.storage_option(
-                                "storage-parquet-duckdb",
-                                "Parquet + DuckDB (SQL-queryable, saves disk space)",
+                                "storage-cas",
+                                "CAS + lossless recompression (deduplicated, compressed)",
                                 "",
-                                storage_format == StorageFormat::ParquetDuckDb,
+                                storage_format == StorageFormat::Cas,
                                 cx,
                                 |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::ParquetDuckDb;
-                                    app.store.set_storage_format(StorageFormat::ParquetDuckDb);
+                                    app.settings.storage_format = StorageFormat::Cas;
+                                    app.store.set_storage_format(StorageFormat::Cas);
                                     app.save_settings();
                                     app.refresh_folders();
                                     app.refresh_messages();
@@ -1638,28 +1897,28 @@ impl DesignApp {
                                 },
                             ))
                             .child(self.storage_option(
-                                "storage-sqlite",
-                                "SQLite (Fast single database)",
+                                "storage-parquet-duckdb",
+                                "Parquet + DuckDB (SQL-queryable, saves disk space)",
                                 "",
-                                storage_format == StorageFormat::Sqlite,
+                                storage_format == StorageFormat::ParquetDuckDb,
                                 cx,
                                 |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Sqlite;
-                                    app.store.set_storage_format(StorageFormat::Sqlite);
+                                    app.settings.storage_format = StorageFormat::ParquetDuckDb;
+                                    app.store.set_storage_format(StorageFormat::ParquetDuckDb);
                                     app.save_settings();
                                     app.refresh_folders();
                                     app.refresh_messages();
                                 },
                             ))
                             .child(self.storage_option(
-                                "storage-cas",
-                                "CAS + lossless recompression (deduplicated, compressed)",
-                                "Content-addressed blobs with lossless compression and duplicate-message deduplication.",
-                                storage_format == StorageFormat::Cas,
+                                "storage-mbox",
+                                "Mbox (Thunderbird-compatible single file)",
+                                "",
+                                storage_format == StorageFormat::Mbox,
                                 cx,
                                 |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Cas;
-                                    app.store.set_storage_format(StorageFormat::Cas);
+                                    app.settings.storage_format = StorageFormat::Mbox;
+                                    app.store.set_storage_format(StorageFormat::Mbox);
                                     app.save_settings();
                                     app.refresh_folders();
                                     app.refresh_messages();
@@ -1680,19 +1939,19 @@ impl DesignApp {
                                 },
                             ))
                             .child(self.storage_option(
-                                "storage-mbox",
-                                "Mbox (Thunderbird-compatible single file)",
+                                "storage-sqlite",
+                                "SQLite (Fast single database)",
                                 "",
-                                storage_format == StorageFormat::Mbox,
+                                storage_format == StorageFormat::Sqlite,
                                 cx,
                                 |app, _cx| {
-                                    app.settings.storage_format = StorageFormat::Mbox;
-                                    app.store.set_storage_format(StorageFormat::Mbox);
+                                    app.settings.storage_format = StorageFormat::Sqlite;
+                                    app.store.set_storage_format(StorageFormat::Sqlite);
                                     app.save_settings();
                                     app.refresh_folders();
                                     app.refresh_messages();
                                 },
-                            )),                    )
+                            ))                    )
                     .child(
                         div()
                             .flex()
@@ -1715,7 +1974,7 @@ impl DesignApp {
                                     .pb(px(4.0))
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("How message bodies are protected at rest."),
+                                    .child("How message bodies and saved profile data are protected at rest."),
                             )
                             .child(self.storage_option(
                                 "storage-enc-aes256",
@@ -1754,8 +2013,90 @@ impl DesignApp {
                                     app.store.set_encryption_mode(EncryptionMode::None);
                                     app.save_settings();
                                 },
-                            )),                    );
-            }            SettingsSection::ProfileBackup => {
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .pt(px(8.0))
+                                    .child("Key management & recovery"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(format!("Current encryption: {mode_label} · Data key wrapped by the profile master key (envelope encryption)")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(format!("Last rotation: {last_rot_text}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(format!("Key file: {}", key_path.display())),
+                            )
+                            .child(
+                                div()
+                                    .rounded_md()
+                                    .bg(p.danger_bg)
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .text_xs()
+                                    .text_color(p.danger)
+                                    .child("Losing Mail/.rustbird-key makes encrypted mail and saved profile data (accounts, settings, contacts, calendars, signatures, OAuth tokens and .env credentials) unrecoverable. Export a recovery key and store it offline."),
+                            )
+                            .when(self.key_export_note.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.accent)
+                                        .child(format!(
+                                            "Recovery key exported: {}",
+                                            self.key_export_note.clone().unwrap_or_default()
+                                        )),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt(px(2.0))
+                                    .child(self.button(
+                                        "storage-rotate-dialog",
+                                        "Rotate encryption key...",
+                                        BtnStyle::Normal,
+                                        self.pending.is_none(),
+                                        cx,
+                                        |app, cx| app.open_key_rotation_dialog(cx),
+                                    ))
+                                    .child(self.button(
+                                        "storage-full-rewrite",
+                                        "Re-encrypt / repair...",
+                                        BtnStyle::Normal,
+                                        self.pending.is_none(),
+                                        cx,
+                                        |app, cx| app.open_key_rotation_dialog(cx),
+                                    ))
+                                    .child(self.button(
+                                        "storage-export-recovery",
+                                        "Export recovery key...",
+                                        BtnStyle::Normal,
+                                        true,
+                                        cx,
+                                        |app, cx| app.export_recovery_key(cx),
+                                    )),
+                            ),
+                    );
+            }
+            SettingsSection::ProfileBackup => {
                 content = content
                     .child(settings_section(&p, "Backup & Profile"))
                     .child(
@@ -1779,7 +2120,13 @@ impl DesignApp {
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Saves your profile data — settings, accounts, contacts, calendars, signatures, saved searches and saved passwords — encrypted and high-compression compressed into one file. Local mail folders and the search index stay on this computer."),
+                                    .child("Saves your profile data - settings, accounts, contacts, calendars, signatures, saved searches and saved passwords - encrypted and high-compression compressed into one file. Local mail folders and the search index stay on this computer."),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Backup encryption uses independent random keys: rotating the mail-store key never invalidates or rewrites old backup exports. To re-key old backups, import them and export a new encrypted backup (or use the recovery key exported from Storage)."),
                             )
                             .child(
                                 div()
@@ -1790,15 +2137,15 @@ impl DesignApp {
                                     .child(self.button(
                                         "set-backup-standalone",
                                         "Export single file",
-                                        BtnStyle::Primary,
+                                        BtnStyle::Normal,
                                         true,
                                         cx,
                                         |app, cx| app.backup_export(true, cx),
                                     ))
                                     .child(self.button(
                                         "set-backup-separate",
-                                        "Export with separate key",
-                                        BtnStyle::Normal,
+                                        "Export and key",
+                                        BtnStyle::Primary,
                                         true,
                                         cx,
                                         |app, cx| app.backup_export(false, cx),
@@ -1820,8 +2167,8 @@ impl DesignApp {
                                     .gap(px(2.0))
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("• Single file — one encrypted file; import needs nothing else.")
-                                    .child("• Separate key — same backup, then a one-time key is shown; keep that key or the backup cannot be imported."),
+                                    .child("Single file: one encrypted file with the key embedded - convenient, but anyone who gets that file can open it (less safe).")
+                                    .child("Export and key: the backup file AND a separate key are two different things. This is safer - the backup alone cannot be opened without the separate key; store the key apart from the backup file."),
                             ),
                     )
                     .child(settings_section(&p, "Profile folder & mail archive"))
@@ -1845,6 +2192,14 @@ impl DesignApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_2()
+                                    .child(self.button(
+                                        "set-backup-rekey",
+                                        "Re-key saved backup...",
+                                        BtnStyle::Normal,
+                                        true,
+                                        cx,
+                                        |app, cx| app.backup_rekey_prompt(cx),
+                                    ))
                                     .child(self.button(
                                         "set-import-thunderbird",
                                         "Import Thunderbird",
@@ -1887,7 +2242,8 @@ impl DesignApp {
                                     .child("Import Thunderbird imports accounts/identities, mail folders and saved PDF signatures from a detected Thunderbird profile (or lets you choose one). Import .mbox adds a single mailbox file to Inbox; Export saves the selected folder as an .mbox archive (messages only)."),
                             ),
                     );
-            }            SettingsSection::Accounts => {
+            }
+            SettingsSection::Accounts => {
                 let editing = self.account_edit_id.is_some();
                 // Left column: account list with reorder buttons.
                 let mut acc_list = div()
@@ -1900,16 +2256,16 @@ impl DesignApp {
                     .pr(px(12.0))
                     .border_r_1()
                     .border_color(p.border)
-                    .on_drag_move(cx.listener(
-                        |app, ev: &gpui::DragMoveEvent<String>, _w, cx| {
+                    .on_drag_move(
+                        cx.listener(|app, ev: &gpui::DragMoveEvent<String>, _w, cx| {
                             if !ev.bounds.contains(&ev.event.position)
                                 && app.account_drag_target.is_some()
                             {
                                 app.account_drag_target = None;
                                 cx.notify();
                             }
-                        },
-                    ));
+                        }),
+                    );
                 if self.profile.accounts.is_empty() {
                     acc_list = acc_list.child(
                         div()
@@ -1954,7 +2310,9 @@ impl DesignApp {
                         })
                         .cursor_pointer()
                         .when(selected, |d| d.bg(p.accent.opacity(0.14)))
-                        .when(!selected && !is_drag_target, |d| d.hover(|st| st.bg(p.hover)))
+                        .when(!selected && !is_drag_target, |d| {
+                            d.hover(|st| st.bg(p.hover))
+                        })
                         .when(is_drag_target, |d| d.bg(p.soft).opacity(0.72))
                         .on_drag(drag_id.clone(), move |_id, _offset, _window, cx| {
                             let name = drag_label.clone();
@@ -2013,7 +2371,83 @@ impl DesignApp {
                                         .text_xs()
                                         .text_color(p.muted)
                                         .child(a.email.clone()),
-                                ),
+                                )
+                                .child({
+                                    let auth = rustbird_app::accounts::account_auth_state(
+                                        &self.profile_dir,
+                                        a,
+                                    );
+                                    let sync_err = self.sync_errors.get(&a.id).cloned();
+                                    let test_note = self.last_account_test.get(&a.id).cloned();
+                                    // Working accounts show plain "OK" text with no
+                                    // green/status light (working is expected). Only
+                                    // problems or failed tests get a coloured indicator.
+                                    let test_failed = test_note
+                                        .as_deref()
+                                        .is_some_and(|n| !n.to_ascii_lowercase().contains("succeeded"));
+                                    if auth == rustbird_app::accounts::AuthState::Ok
+                                        && sync_err.is_none()
+                                        && !test_failed
+                                    {
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(p.muted)
+                                            .child("OK")
+                                            .into_any_element()
+                                    } else {
+                                        let auth_color = match auth {
+                                            rustbird_app::accounts::AuthState::Ok => p.accent,
+                                            rustbird_app::accounts::AuthState::PasswordMissing
+                                            | rustbird_app::accounts::AuthState::OAuthRequired => {
+                                                p.danger
+                                            }
+                                            rustbird_app::accounts::AuthState::AppPasswordRequired => {
+                                                p.fg
+                                            }
+                                        };
+                                        let label = sync_err
+                                            .as_ref()
+                                            .map(|_| "Sync failed".to_string())
+                                            .unwrap_or_else(|| auth.label().to_string());
+                                        let mut detail = format!("{}: {}", auth.label(), auth.detail());
+                                        if let Some(err) = &sync_err {
+                                            detail.push_str(&format!("\nSync error: {}", err));
+                                        }
+                                        if let Some(note) = &test_note {
+                                            detail.push_str(&format!("\nLast test: {}", note));
+                                        }
+                                        let detail = wrap_tooltip_text(&detail);
+                                        let problem_id = a.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!("acct-auth-{}", a.id)))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .cursor_pointer()
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(detail.clone()).build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                                cx.stop_propagation();
+                                                app.open_account_problem(Some(&problem_id), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(auth_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(auth_color)
+                                                    .child(label),
+                                            )
+                                            .into_any_element()
+                                    }
+                                }),
                         )
                         .child(self.icon_button(
                             SharedString::from(format!("acct-up-{}", a.id)),
@@ -2033,15 +2467,45 @@ impl DesignApp {
                         ));
                     acc_list = acc_list.child(row);
                 }
+                acc_list = acc_list.child(div().pt(px(6.0)).child(self.button(
+                    "acct-new",
+                    "Add account",
+                    BtnStyle::Normal,
+                    true,
+                    cx,
+                    |app, _cx| app.new_account_form(),
+                )));
+                if !self.sync_errors.is_empty() {
+                    acc_list =
+                        acc_list.child(div().pt(px(4.0)).text_xs().text_color(p.danger).child(
+                            format!("{} account(s) failed last sync", self.sync_errors.len()),
+                        ));
+                }
                 acc_list = acc_list.child(
-                    div().pt(px(6.0)).child(self.button(
-                        "acct-new",
-                        "Add account",
-                        BtnStyle::Normal,
-                        true,
-                        cx,
-                        |app, _cx| app.new_account_form(),
-                    )),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .pt(px(4.0))
+                        .child(self.button(
+                            "acct-retry-failed",
+                            "Retry failed accounts",
+                            BtnStyle::Normal,
+                            !self.sync_errors.is_empty() && self.pending.is_none(),
+                            cx,
+                            |app, cx| app.retry_failed_accounts(cx),
+                        ))
+                        .child(self.button(
+                            "acct-sync-details",
+                            "Sync details",
+                            BtnStyle::Quiet,
+                            true,
+                            cx,
+                            |app, _cx| {
+                                app.show_sync_details = true;
+                            },
+                        )),
                 );
 
                 // Right column: compact account form.
@@ -2176,7 +2640,20 @@ impl DesignApp {
                             .pl(px(132.0))
                             .text_xs()
                             .text_color(p.muted)
-                            .child("This field only names the environment variable (or .env entry) holding the password. The password itself is never stored in accounts.json."),
+                            .child("This field only names the environment variable (or .env entry) holding the password. The password itself is never stored in accounts.json. If Thunderbird is signed in on this PC, its saved passwords and OAuth refresh tokens are imported automatically into encrypted .env/oauth.json."),
+                    )
+                    .child(self.field_row(
+                        "Set app password:",
+                        FieldId::AcctPassword,
+                        "acct-password",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .pl(px(132.0))
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Masked field saved only to the encrypted <profile>/.env under the env var above (or a derived PW_<ACCOUNT>_MAIL name). Never written to accounts.json."),
                     )
                     .child(self.field_row(
                         "OAuth client ID:",
@@ -2238,6 +2715,29 @@ impl DesignApp {
                                 |app, cx| app.start_oauth_signin(cx),
                             ))
                             .child(self.button(
+                                "acct-test-login",
+                                "Test login",
+                                BtnStyle::Normal,
+                                self.pending.is_none(),
+                                cx,
+                                |app, cx| {
+                                    if let Some(id) = app.account_edit_id.clone() {
+                                        app.test_account_login(&id, cx);
+                                    } else {
+                                        app.account_form.error =
+                                            "Save the account before testing login.".into();
+                                    }
+                                },
+                            ))
+                            .child(self.button(
+                                "acct-tb-signins",
+                                "Import Thunderbird sign-ins",
+                                BtnStyle::Normal,
+                                self.pending.is_none(),
+                                cx,
+                                |app, cx| app.import_thunderbird_credentials(cx),
+                            ))
+                            .child(self.button(
                                 "acct-gmail",
                                 "Add Gmail (one click)",
                                 BtnStyle::Normal,
@@ -2258,8 +2758,41 @@ impl DesignApp {
                         div()
                             .text_xs()
                             .text_color(p.muted)
-                            .child("The password is read from the named env var at sync/send time and is not written to accounts.json. Tokens live in <profile>/oauth.json."),
+                            .child("The password is read from the named env var at sync/send time and is not written to accounts.json. OAuth tokens live in the encrypted <profile>/oauth.json."),
                     );
+                let oauth_provider = form_oauth_provider(&self.account_form);
+                let (oauth_ready, oauth_steps) =
+                    rustbird_app::accounts::oauth_guide(&self.profile_dir, oauth_provider);
+                form = form.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .rounded_md()
+                        .bg(p.soft)
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if oauth_ready { p.accent } else { p.fg })
+                                .child(format!(
+                                    "{} OAuth setup: {}",
+                                    oauth_provider.label(),
+                                    if oauth_ready {
+                                        "client configured - ready to sign in"
+                                    } else {
+                                        "client ID not detected yet"
+                                    }
+                                )),
+                        )
+                        .children(
+                            oauth_steps
+                                .into_iter()
+                                .map(|step| div().text_xs().text_color(p.muted).child(step)),
+                        ),
+                );
                 content = content.child(
                     div()
                         .flex()
@@ -2297,12 +2830,7 @@ impl DesignApp {
                             .text_color(p.fg)
                             .child("Settings"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(current.label()),
-                    ),
+                    .child(div().text_xs().text_color(p.muted).child(current.label())),
             )
             .child(
                 div()

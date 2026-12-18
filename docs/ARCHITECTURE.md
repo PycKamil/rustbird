@@ -104,7 +104,13 @@ logic through `rustbird-media` instead of maintaining duplicate copies.
   the same `rustbird-app` and `rustbird-media` layers.
 - Both apps read the same profile directory (`accounts.json`, `settings.json`,
   `Mail/`, `gloda.sqlite3`, calendars, address book, templates, signatures),
-  so switching apps never converts or duplicates mail.
+  so switching apps never converts or duplicates mail. Shared logic lives in
+  `rustbird-app` (accounts/OAuth/auth-state/test-login, sync events including
+  per-account errors, backup/re-key, Thunderbird import, compose recipient
+  splitting/validation) and `rustbird-media` (HTML/remote images/PDF/
+  signatures), avoiding duplicated compose/account implementations.
+- CI runs formatting, Clippy with `-D warnings`, and the full workspace test
+  suite on Windows, macOS and Linux (`.github/workflows/ci.yml`).
 
 ## Testing
 

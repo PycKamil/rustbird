@@ -199,8 +199,10 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   (Type / Draw / Import), Thunderbird saved-signature import, add-text
   and date stamps, rendered page preview, drag/resize/arrow-nudge
   placement, and rotation-aware stamping that saves an edited copy.
-- Settings is a full main pane (Appearance, accounts, sync, profile
-  import/export, backup). Backups export either standalone (key embedded)
+- Settings is a full main pane (Appearance, accounts, sync, storage,
+  profile import/export, backup), with Reset layout / Reset columns controls
+  and persistence of pane/column widths, selected account/folder/message,
+  sorting, threaded collapse state, scroll positions and window size/position. Backups export either standalone (key embedded)
   or with a separate key file; exports are opaque binary with no
   identifying header/extension and Save As suggests a random alphanumeric
   name of random length so a found file does not reveal what it is. Stored
@@ -208,21 +210,42 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   switched in Storage to Parquet (compressed), SQLite (fast database),
   CAS + lossless recompression (content-addressed, deduplicated compressed
   blobs), Message files (one .eml per message) or Mbox (Thunderbird-compatible
-  single file per folder), and is encrypted at rest with a per-profile
-  key generated on first launch (AES-256-GCM, AES-128-GCM or None selectable
-  in Storage); the padlock button beside Move To rolls the key and re-encrypts
-  every folder with a fresh key. Mbox import/export remains available for migration. On first
+  single file per folder), encrypted at rest with AES-256-GCM (or AES-128-GCM /
+  None selectable in Storage). Keys use envelope encryption: a rotatable master
+  key wraps a data-encryption key, so the padlock beside Move To rotates the
+  master key near-instantly without rewriting mail; Storage also offers a full
+  re-encrypt/repair pass with live per-folder progress, last-rotation metadata,
+  explicit recovery-key export and key-file ACLs. Saved profile data (accounts,
+  settings, contacts, calendars, signatures, searches, tags, filters, OAuth
+  tokens, `.env` credentials and compose autosaves) is encrypted with the same
+  data key; legacy plaintext profiles are upgraded transparently. The Gloda
+  index stores only encrypted metadata blobs and irreversible hashed search
+  tokens. Mbox import/export remains available for migration. On first
   run, Thunderbird
   mbox folders, accounts/identities/signatures, and saved PDF signatures
   are migrated automatically; Settings -> Backup also has an explicit
   **Import Thunderbird** button for re-importing accounts, mail folders
   and saved PDF signatures from detected or chosen Thunderbird profiles.
 - Compose dialog: From picker (including custom sender address), To/Cc/Bcc
-  recipient chips with validation, formatting toolbar (bold, italic,
-  underline, strike, lists, quote, preview), attachments via file picker,
-  Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
+  recipient chips with validation, contact autocomplete, full-address
+  tooltips, arrow-key chip navigation, Backspace removal and pasted-list
+  splitting; formatting toolbar (bold, italic, underline, strike, lists,
+  quote, links, indent/outdent, undo/redo with live active states,
+  side-by-side/full preview); attachments via picker, drag-and-drop and
+  clipboard paste with image previews and duplicate detection; encrypted
+  autosaved drafts restored across restarts plus a save/discard prompt on
+  close; Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
 - Account Settings dialog (add/remove accounts, same env-var password
-  rule), Address Book dialog (search/add/import/export vCard).
+  rule, masked app-password field written only to encrypted `.env`, Test
+  login, per-account OK/Password missing/App password/OAuth badges, OAuth
+  setup guide, per-account sync errors with Retry failed accounts and a
+  sync-details view; **automatically adopts signed-in Thunderbird saved
+  passwords and OAuth refresh tokens** by decrypting Thunderbird's local
+  `key4.db`/`logins.json` when the profile has an empty Primary Password,
+  with an explicit **Import Thunderbird sign-ins** button in Accounts;
+  error indicators are clickable and jump to the affected account instead
+  of oversized hover tooltips), Address Book dialog
+  (search/add/import/export vCard).
 - Calendar view (full window): Day / Week / Month layouts with
   colour-coded events from every visible calendar, an all-day lane,
   overlapping events side by side, and a now-line; sidebar with a mini
@@ -304,12 +327,13 @@ $RUSTBIRD_HOME/
   searches.json      saved searches / virtual folders (GUI)
   spam.json          junk-filter training counts (tokens)
   tags.json          tag definitions: name, color, IMAP keyword (default: Thunderbird's five)
-  gloda.sqlite3      full-text search index (reconciled in background; fast all-account search)
+  gloda.sqlite3      search index (encrypted content/metadata blobs, no plaintext terms; reconciled in background)
   Calendars/<id>.ics   local calendars (iCalendar, one file per calendar)
   sync/<acct>-imap.json, <acct>-pop3.json, <acct>-condstore.json   server UID/UIDL/modseq maps
   Mail/
-    .rustbird-key        per-profile at-rest encryption key (auto-generated)
-    message-tags.json    tag keywords per message key (follow moves)
+    .rustbird-key        v2 key file: master key + wrapped data key (auto-generated; 0600/ACL restricted)
+    .rustbird-rotation.json   last key rotation metadata
+    message-tags.json    encrypted tag keywords per message key (follow moves)
     Inbox.parquet        local Inbox; .Sent.parquet/.Drafts.parquet/... for specials (or .sqlite/.mbox/.cas/.maildir by chosen format)
     .A.B.C.parquet       nested local folder A/B/C
     .<prefix>.Inbox.parquet   per-account folder namespace, e.g. acc-me/Inbox
@@ -325,7 +349,16 @@ mbox folders.
 
 ## Security notes
 
-- Passwords are **never written to the profile**: accounts reference
+- Saved profile data is encrypted at rest with the profile data key; the
+  `Mail/.rustbird-key` master key is the recovery secret - losing it makes
+  encrypted mail and saved profile data unrecoverable, so export an offline
+  recovery key from Settings -> Storage. Login passwords remain env/keychain
+  references and the masked "Set app password" field writes only to the
+  encrypted `<profile>/.env` (mode 0600 / restricted ACL), never accounts.json.
+  Backups carry independent random backup keys; rotating the store key does
+  not invalidate old backups, and Settings -> Backup offers Re-key saved
+  backup for decryptable exports.
+- Passwords are **never written to plaintext accounts.json**: accounts reference
   them by environment-variable name (`--password-env VAR`, checked
   first) or by OS keychain item name (`--password-keychain ACCT`
   in the CLI, keychain fields in GUI Account Settings; service
@@ -337,6 +370,15 @@ mbox folders.
   greeting via `rustls` (IMAP CAPABILITY / POP3 STLS / SMTP EHLO
   checks; refuses to downgrade when not advertised).
 - No message encryption/signing (OpenPGP/S-MIME) yet — see PARITY.md.
+- **Thunderbird sign-in import:** When Thunderbird is signed in on the same
+  machine, Rustbird can decrypt the profile's saved IMAP/POP3/SMTP passwords
+  and OAuth refresh tokens (Google/Microsoft) and install them into the
+  encrypted `.env`/`oauth.json` (never `accounts.json`). Imported OAuth
+  tokens are refreshed using Thunderbird's public open-source client
+  identifiers so existing Thunderbird sessions keep working; you can still
+  sign in with your own OAuth client in Account Settings. Profiles with a
+  Thunderbird Primary Password cannot be auto-decrypted and report that
+  clearly.
 - **OAuth2 (Gmail/Google Workspace):** Rustbird ships **no** OAuth client.
   Register your own Google Cloud OAuth client (type **Desktop app**:
   console.cloud.google.com → APIs & Services → Credentials → Create OAuth

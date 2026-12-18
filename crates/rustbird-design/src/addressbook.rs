@@ -84,8 +84,10 @@ impl DesignApp {
                     move |app, _cx| {
                         app.contact_edit_id = Some(edit_contact.id.clone());
                         app.contact_name = edit_contact.name.clone();
-                        app.contact_email = edit_contact.emails.first().cloned().unwrap_or_default();
-                        app.contact_phone = edit_contact.phones.first().cloned().unwrap_or_default();
+                        app.contact_email =
+                            edit_contact.emails.first().cloned().unwrap_or_default();
+                        app.contact_phone =
+                            edit_contact.phones.first().cloned().unwrap_or_default();
                         app.set_status("Editing contact");
                     },
                 ))
@@ -193,12 +195,12 @@ impl DesignApp {
                             .child(format!("{} contact(s)", self.address_book.contacts.len())),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .w(px(240.0))
-                            .flex_none()
-                            .child(self.text_input(FieldId::AddrSearch, "addr-search", false, cx)),
-                    )
+                    .child(div().w(px(240.0)).flex_none().child(self.text_input(
+                        FieldId::AddrSearch,
+                        "addr-search",
+                        false,
+                        cx,
+                    )))
                     .child(self.small_button(
                         "addr-import",
                         "Import vCard",
@@ -303,42 +305,31 @@ impl DesignApp {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.text_input(
-                                        FieldId::ContactName,
-                                        "contact-name",
-                                        false,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.text_input(
-                                        FieldId::ContactEmail,
-                                        "contact-email",
-                                        false,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.text_input(
-                                        FieldId::ContactPhone,
-                                        "contact-phone",
-                                        false,
-                                        cx,
-                                    )),
-                            )
+                            .child(div().flex_1().min_w_0().child(self.text_input(
+                                FieldId::ContactName,
+                                "contact-name",
+                                false,
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w_0().child(self.text_input(
+                                FieldId::ContactEmail,
+                                "contact-email",
+                                false,
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w_0().child(self.text_input(
+                                FieldId::ContactPhone,
+                                "contact-phone",
+                                false,
+                                cx,
+                            )))
                             .child(self.button(
                                 "contact-add",
-                                if self.contact_edit_id.is_some() { "Save" } else { "Add" },
+                                if self.contact_edit_id.is_some() {
+                                    "Save"
+                                } else {
+                                    "Add"
+                                },
                                 BtnStyle::Primary,
                                 true,
                                 cx,

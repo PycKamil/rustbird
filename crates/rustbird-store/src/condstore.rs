@@ -256,7 +256,12 @@ pub fn merge_server_keywords(local: &[String], base: &[String], server: &[String
 
 /// Apply one server FETCH's keywords to the local message `key` and
 /// return the new baseline for its UID.
-fn pull_keywords(store: &Store, key: &str, base: Option<&Vec<String>>, raw: &[String]) -> Vec<String> {
+fn pull_keywords(
+    store: &Store,
+    key: &str,
+    base: Option<&Vec<String>>,
+    raw: &[String],
+) -> Vec<String> {
     let server = tags::normalize_tags(&tags::tag_keywords(raw.iter().map(|s| s.as_str())));
     let local = store.tags_of(key);
     let merged = merge_server_keywords(&local, base.map(|b| b.as_slice()).unwrap_or(&[]), &server);
@@ -324,7 +329,9 @@ pub fn push_folder_keywords(
     // Group by identical (adds, removes) keyword diff.
     let mut groups: HashMap<(Vec<String>, Vec<String>), Vec<u32>> = HashMap::new();
     for (uid, key) in &known {
-        let Some(base) = baseline.get(uid) else { continue };
+        let Some(base) = baseline.get(uid) else {
+            continue;
+        };
         let local_tags = tag_map.get(key).cloned().unwrap_or_default();
         let adds: Vec<String> = local_tags
             .iter()
@@ -789,8 +796,12 @@ pub fn sync_folder(
                                     uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned()
                                 {
                                     let _ = store.set_flags(local, &key, fm.flags);
-                                    let kw =
-                                        pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
+                                    let kw = pull_keywords(
+                                        store,
+                                        &key,
+                                        synced_kw.get(&uid),
+                                        &fm.keywords,
+                                    );
                                     synced_kw.insert(uid, kw);
                                     changed += 1;
                                 }
@@ -1247,8 +1258,17 @@ mod tests {
         let push = |client: &mut ImapClient,
                     state: &mut CondstoreState,
                     info: &rustbird_proto::SelectInfo| {
-            push_folder_keywords(&store, client, "INBOX", "Inbox", &uidmap, state, info, &[101])
-                .unwrap()
+            push_folder_keywords(
+                &store,
+                client,
+                "INBOX",
+                "Inbox",
+                &uidmap,
+                state,
+                info,
+                &[101],
+            )
+            .unwrap()
         };
         // Bootstrap: server $label1 merges in ($Forwarded is not a
         // tag), local `todo` is pushed, nothing is removed.
@@ -1261,7 +1281,11 @@ mod tests {
         {
             let lines = stored.lock().unwrap();
             assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(lines[0].contains("UID STORE 101 +FLAGS.SILENT (todo)"), "{}", lines[0]);
+            assert!(
+                lines[0].contains("UID STORE 101 +FLAGS.SILENT (todo)"),
+                "{}",
+                lines[0]
+            );
         }
         // Unchanged: no STORE.
         assert_eq!(push(&mut client, &mut state, &info), 0);

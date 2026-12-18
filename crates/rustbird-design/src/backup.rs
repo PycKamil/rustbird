@@ -69,5 +69,3 @@ pub fn user(s: &Option<ServerConfig>) -> String {
 pub fn sec(s: &Option<ServerConfig>, default: Security) -> Security {
     s.as_ref().map(|c| c.security).unwrap_or(default)
 }
-
-

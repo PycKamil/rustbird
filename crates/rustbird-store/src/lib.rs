@@ -24,6 +24,7 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
+use rustbird_core::secure;
 use rustbird_core::*;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
@@ -94,6 +95,116 @@ const ROTATION_MARKER_FILE: &str = ".rustbird-rotating";
 const ROTATION_BACKUP_TAG: &str = ".rotold-";
 const RAW_MAGIC: &[u8] = b"RBENC1\0";
 const RAW_MAGIC_AES128: &[u8] = b"RBENC2\0";
+const ROTATION_META_FILE: &str = ".rustbird-rotation.json";
+
+fn encryption_mode_label(mode: EncryptionMode) -> &'static str {
+    match mode {
+        EncryptionMode::None => "None (plain text)",
+        EncryptionMode::Aes128Gcm => "AES-128-GCM",
+        EncryptionMode::Aes256Gcm => "AES-256-GCM",
+    }
+}
+
+/// Details of the most recent key rotation, persisted in the store root.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RotationMeta {
+    pub last_rotated: i64,
+    pub mode: String,
+    /// "envelope" (rewrap DEK only) or "rewrite" (re-encrypt every folder).
+    pub kind: String,
+    pub folders: usize,
+    pub messages: usize,
+    pub bytes: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RotationProgressInner {
+    rewrite: bool,
+    total_folders: usize,
+    done_folders: usize,
+    total_messages: usize,
+    done_messages: usize,
+    total_bytes: u64,
+    done_bytes: u64,
+    current_folder: String,
+    stage: String,
+    started: Option<std::time::Instant>,
+    finished: bool,
+    error: Option<String>,
+}
+
+/// Live progress of a key rotation or full re-encryption pass, safe to
+/// share across the UI and worker thread.
+#[derive(Clone, Debug, Default)]
+pub struct KeyRotationProgress {
+    inner: Arc<Mutex<RotationProgressInner>>,
+}
+
+impl KeyRotationProgress {
+    fn new(rewrite: bool, total_folders: usize, total_messages: usize, total_bytes: u64) -> Self {
+        let p = Self::default();
+        {
+            let mut g = p.inner.lock().unwrap_or_else(|x| x.into_inner());
+            g.rewrite = rewrite;
+            g.total_folders = total_folders;
+            g.total_messages = total_messages;
+            g.total_bytes = total_bytes;
+            g.started = Some(std::time::Instant::now());
+            g.stage = if rewrite {
+                "Starting full rewrite".into()
+            } else {
+                "Rewrapping data key".into()
+            };
+        }
+        p
+    }
+    pub fn snapshot(&self) -> KeyRotationProgressSnapshot {
+        let g = self.inner.lock().unwrap_or_else(|x| x.into_inner());
+        let elapsed = g
+            .started
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        KeyRotationProgressSnapshot {
+            rewrite: g.rewrite,
+            total_folders: g.total_folders,
+            done_folders: g.done_folders,
+            total_messages: g.total_messages,
+            done_messages: g.done_messages,
+            total_bytes: g.total_bytes,
+            done_bytes: g.done_bytes,
+            current_folder: g.current_folder.clone(),
+            stage: g.stage.clone(),
+            elapsed_ms: elapsed,
+            finished: g.finished,
+            error: g.error.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct KeyRotationProgressSnapshot {
+    pub rewrite: bool,
+    pub total_folders: usize,
+    pub done_folders: usize,
+    pub total_messages: usize,
+    pub done_messages: usize,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    pub current_folder: String,
+    pub stage: String,
+    pub elapsed_ms: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+/// Scope of stored mail for confirmation dialogs.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EncryptionScope {
+    pub folders: usize,
+    pub messages: usize,
+    pub bytes: u64,
+}
 
 /// On-disk layout used for folder files. Existing folders in another
 /// format remain readable and are converted lazily on the next write.
@@ -199,7 +310,7 @@ fn generate_store_key() -> StoreResult<[u8; 32]> {
     Ok(key)
 }
 
-fn write_store_key_file(root: &Path, key: &[u8; 32]) -> StoreResult<()> {
+fn write_store_key_file(root: &Path, master: &[u8; 32], dek: &[u8; 32]) -> StoreResult<()> {
     std::fs::create_dir_all(root)?;
     let path = root.join(STORE_KEY_FILE);
     let tmp = root.join(format!(".rustbird-key.tmp-{}", unique_name()));
@@ -212,18 +323,14 @@ fn write_store_key_file(root: &Path, key: &[u8; 32]) -> StoreResult<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(hex_encode(key).as_bytes())?;
+        f.write_all(secure::encode_key_file(master, dek).as_bytes())?;
         f.sync_all()?;
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(StoreError::Io(e));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    secure::restrict_file_permissions(&path);
     Ok(())
 }
 
@@ -236,22 +343,23 @@ fn remove_disk_path(path: &Path) {
 }
 
 /// Finish or roll back an interrupted key rotation left by a crash. The
-/// marker records the key being rolled to: if the main key file already
-/// contains it the new folders are live and old backups are discarded;
-/// otherwise the backups are restored under the old key.
+/// marker records the key file being rolled to: if the live key file already
+/// contains that data key the new folders are live and old backups are
+/// discarded; otherwise the backups are restored under the old key.
 fn recover_interrupted_rotation(root: &Path) {
     let marker = root.join(ROTATION_MARKER_FILE);
-    let Ok(text) = std::fs::read_to_string(&marker) else {
+    let Ok(bytes) = std::fs::read(&marker) else {
         return;
     };
-    let Some(new_key) = hex_decode_32(&text) else {
+    let Some((_, new_dek)) = secure::decode_key_file(&bytes) else {
         let _ = std::fs::remove_file(&marker);
         return;
     };
-    let current = std::fs::read_to_string(root.join(STORE_KEY_FILE))
+    let current_dek = std::fs::read(root.join(STORE_KEY_FILE))
         .ok()
-        .and_then(|t| hex_decode_32(&t));
-    let completed = current == Some(new_key);
+        .and_then(|b| secure::decode_key_file(&b))
+        .map(|(_, dek)| dek);
+    let completed = current_dek == Some(new_dek);
     if let Ok(rd) = std::fs::read_dir(root) {
         let entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         for path in entries {
@@ -277,44 +385,30 @@ fn recover_interrupted_rotation(root: &Path) {
     let _ = std::fs::remove_file(&marker);
 }
 
-fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
-    let text = text.trim();
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = (text.as_bytes()[i * 2] as char).to_digit(16)?;
-        let lo = (text.as_bytes()[i * 2 + 1] as char).to_digit(16)?;
-        *slot = (hi * 16 + lo) as u8;
-    }
-    Some(out)
-}
-
-fn load_or_create_key(root: &Path) -> [u8; 32] {
+fn load_or_create_keys(root: &Path) -> ([u8; 32], [u8; 32]) {
     let path = root.join(STORE_KEY_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            if let Some(key) = hex_decode_32(&text) {
-                return key;
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let Some((master, dek)) = secure::decode_key_file(&bytes) else {
+                panic!(
+                    "mail store key file {} is invalid (expected a v2 key file or 64 hex characters); refusing to overwrite it",
+                    path.display()
+                );
+            };
+            let is_v2 = std::str::from_utf8(&bytes)
+                .map(|t| t.trim_start().starts_with("v2 "))
+                .unwrap_or(false);
+            if !is_v2 {
+                // Legacy single-key profile: keep the same data key (so
+                // existing rows stay readable) and wrap it with the legacy
+                // key as master in the v2 format.
+                let _ = write_store_key_file(root, &master, &dek);
             }
-            panic!(
-                "mail store key file {} is invalid (expected 64 hex characters); refusing to overwrite it",
-                path.display()
-            );
+            return (master, dek);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!(
-            "cannot read mail store key file {}: {}",
-            path.display(),
-            e
-        ),
+        Err(e) => panic!("cannot read mail store key file {}: {}", path.display(), e),
     }
-    use ring::rand::{SecureRandom, SystemRandom};
-    let mut key = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut key)
-        .expect("OS secure random generator unavailable; refusing to create a weak mail store key");
     std::fs::create_dir_all(root).unwrap_or_else(|e| {
         panic!(
             "cannot create mail store directory {}: {}",
@@ -322,37 +416,23 @@ fn load_or_create_key(root: &Path) -> [u8; 32] {
             e
         )
     });
-    let tmp = root.join(format!(".rustbird-key.tmp-{}", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp)
-            .unwrap_or_else(|e| panic!("cannot create temporary key file {}: {}", tmp.display(), e));
-        f.write_all(hex_encode(&key).as_bytes())
-            .and_then(|_| f.sync_all())
-            .unwrap_or_else(|e| panic!("cannot write mail store key: {}", e));
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Some(existing) = hex_decode_32(&text) {
-                return existing;
+    let master = generate_store_key()
+        .unwrap_or_else(|e| panic!("cannot generate mail store master key: {}", e));
+    let dek = generate_store_key()
+        .unwrap_or_else(|e| panic!("cannot generate mail store data key: {}", e));
+    if let Err(e) = write_store_key_file(root, &master, &dek) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(pair) = secure::decode_key_file(&bytes) {
+                return pair;
             }
         }
-        panic!("cannot install mail store key file {}: {}", path.display(), e);
+        panic!(
+            "cannot install mail store key file {}: {}",
+            path.display(),
+            e
+        );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    key
+    (master, dek)
 }
 
 fn seal_raw(
@@ -386,7 +466,9 @@ fn encrypt_raw_mode(key: &[u8; 32], mode: EncryptionMode, plain: &[u8]) -> Store
     use ring::aead;
     match mode {
         EncryptionMode::None => Ok(plain.to_vec()),
-        EncryptionMode::Aes128Gcm => seal_raw(&aead::AES_128_GCM, &key[..16], RAW_MAGIC_AES128, plain),
+        EncryptionMode::Aes128Gcm => {
+            seal_raw(&aead::AES_128_GCM, &key[..16], RAW_MAGIC_AES128, plain)
+        }
         EncryptionMode::Aes256Gcm => seal_raw(&aead::AES_256_GCM, key, RAW_MAGIC, plain),
     }
 }
@@ -427,6 +509,16 @@ pub(crate) struct StoredMessage {
     pub(crate) raw: Vec<u8>,
 }
 
+type DuckMeta = (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<i64>,
+);
+type FolderSearchResult = StoreResult<(Vec<MessageMeta>, bool)>;
+
 fn write_parquet(
     path: &Path,
     rows: &[StoredMessage],
@@ -457,14 +549,7 @@ fn write_parquet(
         if !rows.is_empty() {
             // Parse headers once for the optional DuckDB metadata columns;
             // each column below reuses the precomputed values.
-            let duck_meta: Option<(
-                Vec<String>,
-                Vec<String>,
-                Vec<String>,
-                Vec<String>,
-                Vec<String>,
-                Vec<i64>,
-            )> = if duckdb {
+            let duck_meta: Option<DuckMeta> = if duckdb {
                 let mut subjects = Vec::with_capacity(rows.len());
                 let mut froms = Vec::with_capacity(rows.len());
                 let mut tos = Vec::with_capacity(rows.len());
@@ -472,8 +557,7 @@ fn write_parquet(
                 let mut mids = Vec::with_capacity(rows.len());
                 let mut dates = Vec::with_capacity(rows.len());
                 for r in rows {
-                    let head_end =
-                        rustbird_mime::header_block_end(&r.raw).min(r.raw.len());
+                    let head_end = rustbird_mime::header_block_end(&r.raw).min(r.raw.len());
                     let m = rustbird_mime::parse_message_meta(&r.raw[..head_end]);
                     subjects.push(m.subject.clone());
                     froms.push(format_addresses(&m.from));
@@ -499,9 +583,7 @@ fn write_parquet(
                             ColumnWriter::ByteArrayColumnWriter(w) => {
                                 w.write_batch(&vals, None, None).map_err(pq_err)?;
                             }
-                            _ => {
-                                return Err(StoreError::Invalid("parquet key column type".into()))
-                            }
+                            _ => return Err(StoreError::Invalid("parquet key column type".into())),
                         }
                     }
                     1 => {
@@ -545,14 +627,11 @@ fn write_parquet(
                             ColumnWriter::ByteArrayColumnWriter(w) => {
                                 w.write_batch(&vals, None, None).map_err(pq_err)?;
                             }
-                            _ => {
-                                return Err(StoreError::Invalid("parquet raw column type".into()))
-                            }
+                            _ => return Err(StoreError::Invalid("parquet raw column type".into())),
                         }
                     }
                     4..=8 => {
-                        let Some((subjects, froms, tos, ccs, mids, _)) = duck_meta.as_ref()
-                        else {
+                        let Some((subjects, froms, tos, ccs, mids, _)) = duck_meta.as_ref() else {
                             return Err(StoreError::Invalid(
                                 "parquet duckdb metadata missing".into(),
                             ));
@@ -581,9 +660,7 @@ fn write_parquet(
                     }
                     _ => {
                         let Some((_, _, _, _, _, dates)) = duck_meta.as_ref() else {
-                            return Err(StoreError::Invalid(
-                                "parquet duckdb date missing".into(),
-                            ));
+                            return Err(StoreError::Invalid("parquet duckdb date missing".into()));
                         };
                         match col.untyped() {
                             ColumnWriter::Int64ColumnWriter(w) => {
@@ -635,10 +712,8 @@ fn read_parquet(
                 }
                 ("flags", Field::Str(s)) => flags_txt = s.clone(),
                 ("date", Field::Long(v)) => date = *v,
-                ("raw", Field::Bytes(b)) => {
-                    if with_raw {
-                        raw = decrypt_raw(store_key, b.data())?;
-                    }
+                ("raw", Field::Bytes(b)) if with_raw => {
+                    raw = decrypt_raw(store_key, b.data())?;
                 }
                 _ => {}
             }
@@ -712,9 +787,8 @@ fn format_write_sqlite(
         )?;
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO messages(key, flags, date, raw) VALUES(?1, ?2, ?3, ?4)",
-            )?;
+            let mut stmt =
+                tx.prepare("INSERT INTO messages(key, flags, date, raw) VALUES(?1, ?2, ?3, ?4)")?;
             for row in rows {
                 let stored = match key {
                     Some((k, mode)) => encrypt_raw_mode(k, mode, &row.raw)?,
@@ -825,7 +899,9 @@ fn format_write_folder(
     rows: &[StoredMessage],
     key: Option<(&[u8; 32], EncryptionMode)>,
 ) -> StoreResult<()> {
-    let parent = path.parent().ok_or_else(|| StoreError::Invalid("bad folder path".into()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| StoreError::Invalid("bad folder path".into()))?;
     std::fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
@@ -843,7 +919,11 @@ fn format_write_folder(
                 None => row.raw.clone(),
             };
             let flags = row.flags.to_maildir();
-            let flags = if flags.is_empty() { "_" } else { flags.as_str() };
+            let flags = if flags.is_empty() {
+                "_"
+            } else {
+                flags.as_str()
+            };
             let name = format!(
                 "{}.{}.{}.eml",
                 hex_encode(row.key.as_bytes()),
@@ -1037,7 +1117,9 @@ fn format_write_mbox(
         // the (possibly binary) stored payload. With plaintext storage the
         // resulting file is a standard Thunderbird-readable mbox; with
         // encryption enabled the payload is authenticated ciphertext.
-        out.extend_from_slice(format!("X-Rustbird-Key: {}\n", hex_encode(row.key.as_bytes())).as_bytes());
+        out.extend_from_slice(
+            format!("X-Rustbird-Key: {}\n", hex_encode(row.key.as_bytes())).as_bytes(),
+        );
         out.extend_from_slice(format!("X-Rustbird-Flags: {}\n", row.flags.to_maildir()).as_bytes());
         out.extend_from_slice(format!("X-Rustbird-Date: {}\n", row.date).as_bytes());
         out.extend_from_slice(format!("X-Rustbird-Length: {}\n", stored.len()).as_bytes());
@@ -1080,8 +1162,7 @@ fn sha256_32(data: &[u8]) -> [u8; 32] {
 }
 
 fn cas_pack_blob(raw: &[u8], key: Option<(&[u8; 32], EncryptionMode)>) -> StoreResult<Vec<u8>> {
-    let mut encoder =
-        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
     encoder.write_all(raw)?;
     let compressed = encoder.finish()?;
     match key {
@@ -1420,11 +1501,7 @@ fn thunderbird_email_prefixes(profile: &Path) -> HashMap<String, String> {
         let Some(rel) = thunderbird_pref_string(&text, &format!("{}.directory-rel", base)) else {
             continue;
         };
-        let Some(dir) = rel
-            .rsplit(['/', '\\'])
-            .next()
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(dir) = rel.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) else {
             continue;
         };
         let email = thunderbird_pref_string(&text, &format!("{}.userName", base))
@@ -1468,10 +1545,7 @@ fn thunderbird_folder_name(
                 if had_suffix {
                     // `Sent-ruleta@example.com`: Thunderbird's per-identity
                     // copy of a special folder belongs to that account.
-                    if let Some(email) = leaf
-                        .strip_prefix(base)
-                        .and_then(|r| r.strip_prefix('-'))
-                    {
+                    if let Some(email) = leaf.strip_prefix(base).and_then(|r| r.strip_prefix('-')) {
                         if let Some(account_prefix) = email_prefixes.get(&email.to_lowercase()) {
                             return format!("{}/{}", account_prefix, special);
                         }
@@ -1495,6 +1569,9 @@ fn thunderbird_folder_name(
 pub struct KeyRotation {
     pub folders: usize,
     pub messages: usize,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    pub envelope_only: bool,
 }
 
 #[derive(Debug)]
@@ -1521,6 +1598,7 @@ struct TagCache {
 pub struct Store {
     root: PathBuf,
     cache: Arc<Mutex<HashMap<String, CachedFolder>>>,
+    master_key: Arc<RwLock<[u8; 32]>>,
     key: Arc<RwLock<[u8; 32]>>,
     io_lock: Arc<RwLock<()>>,
     encrypt_mode: Arc<AtomicU8>,
@@ -1537,10 +1615,11 @@ impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         recover_interrupted_rotation(&root);
-        let key = load_or_create_key(&root);
+        let (master, key) = load_or_create_keys(&root);
         Store {
             root,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            master_key: Arc::new(RwLock::new(master)),
             key: Arc::new(RwLock::new(key)),
             io_lock: Arc::new(RwLock::new(())),
             encrypt_mode: Arc::new(AtomicU8::new(EncryptionMode::Aes256Gcm.code())),
@@ -1593,6 +1672,51 @@ impl Store {
     }
     pub fn key_path(&self) -> PathBuf {
         self.root.join(STORE_KEY_FILE)
+    }
+
+    /// Export the recoverable key material (master key + wrapped data key).
+    /// Losing both this file and `Mail/.rustbird-key` makes encrypted mail
+    /// and profile data unrecoverable.
+    pub fn export_recovery_key(&self) -> String {
+        let master = *self.master_key.read().unwrap_or_else(|p| p.into_inner());
+        let dek = self.current_key();
+        secure::encode_key_file(&master, &dek)
+    }
+
+    /// Details of the last key rotation, if any.
+    pub fn last_rotation(&self) -> Option<RotationMeta> {
+        let bytes = std::fs::read(self.root.join(ROTATION_META_FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn write_rotation_meta(&self, meta: &RotationMeta) -> StoreResult<()> {
+        std::fs::create_dir_all(&self.root)?;
+        write_atomic(
+            &self.root.join(ROTATION_META_FILE),
+            &serde_json::to_vec_pretty(meta).unwrap_or_default(),
+        )?;
+        Ok(())
+    }
+
+    /// Count folders, messages and raw message bytes to show before a
+    /// rewrite. Reads and decrypts the folders; call off the UI thread.
+    pub fn encryption_scope(&self) -> StoreResult<EncryptionScope> {
+        let folders = self.list_folders()?;
+        let mut scope = EncryptionScope {
+            folders: folders.len(),
+            ..Default::default()
+        };
+        for folder in &folders {
+            let (format, path) = match self.resolve_folder(folder) {
+                Ok(v) => v,
+                Err(StoreError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let rows = self.read_rows_format(format, &path, true)?;
+            scope.messages += rows.len();
+            scope.bytes += rows.iter().map(|r| r.raw.len() as u64).sum::<u64>();
+        }
+        Ok(scope)
     }
 
     fn folder_stem(clean: &str) -> String {
@@ -1750,8 +1874,9 @@ impl Store {
     }
 
     pub(crate) fn read_rows(&self, folder: &str) -> StoreResult<Vec<StoredMessage>> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
-        self.read_rows_format(format, &path, true)
+        self.read_rows_format_locked(format, &path, true)
     }
 
     /// Cheap folder fingerprint (file length + mtime, or content hash for
@@ -1834,54 +1959,156 @@ impl Store {
         self.write_rows_locked(folder, rows)
     }
 
-    /// Generate a fresh store key and re-encrypt every message row in every
-    /// folder under the current storage format and encryption mode. The old
-    /// folder files are kept beside the new ones until the key file is
-    /// swapped; failures roll back, and [`recover_interrupted_rotation`]
-    /// finishes or rolls back a rotation interrupted by a crash.
+    /// Roll the profile key using envelope encryption: a fresh master key
+    /// wraps the existing data-encryption key (DEK), so no message bodies
+    /// are rewritten and rotation is effectively instant.
     pub fn rotate_key(&self) -> StoreResult<KeyRotation> {
+        self.rotate_key_with_progress(false, None)
+    }
+
+    /// Full re-encryption/repair path: generate a fresh master and DEK and
+    /// rewrite every folder under the current storage format/encryption
+    /// mode. Crash-safe via a marker and per-folder backup files.
+    pub fn rotate_key_rewrite(&self) -> StoreResult<KeyRotation> {
+        self.rotate_key_with_progress(true, None)
+    }
+
+    /// Envelope rotation (`rewrite = false`) or full rewrite (`true`) with
+    /// live progress updates. Envelope rotation atomically swaps the key
+    /// file; full rewrite keeps backups until the new key file is installed
+    /// and [`recover_interrupted_rotation`] finishes/rolls back a crash.
+    pub fn rotate_key_with_progress(
+        &self,
+        rewrite: bool,
+        progress: Option<Arc<KeyRotationProgress>>,
+    ) -> StoreResult<KeyRotation> {
+        let start = std::time::Instant::now();
         let folders = self.list_folders()?;
         let _guard = self.io_lock.write().unwrap_or_else(|p| p.into_inner());
-        let new_key = generate_store_key()?;
         let mode = self.encryption_mode();
+        let new_master = generate_store_key()?;
+        let old_dek = self.current_key();
+        let prog = progress.unwrap_or_else(|| Arc::new(KeyRotationProgress::default()));
+        if !rewrite {
+            if prog.snapshot().total_folders == 0 {
+                let fresh = KeyRotationProgress::new(false, folders.len(), 0, 0);
+                *prog.inner.lock().unwrap_or_else(|p| p.into_inner()) = fresh
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+            }
+            write_store_key_file(&self.root, &new_master, &old_dek)?;
+            {
+                let mut master = self.master_key.write().unwrap_or_else(|p| p.into_inner());
+                *master = new_master;
+            }
+            let duration_ms = start.elapsed().as_millis() as u64;
+            let meta = RotationMeta {
+                last_rotated: rustbird_mime::now_unix(),
+                mode: encryption_mode_label(mode).to_string(),
+                kind: "envelope".to_string(),
+                folders: folders.len(),
+                messages: 0,
+                bytes: 0,
+                duration_ms,
+            };
+            let _ = self.write_rotation_meta(&meta);
+            {
+                let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+                g.total_folders = folders.len();
+                g.done_folders = folders.len();
+                g.stage = "Done".to_string();
+                g.finished = true;
+            }
+            return Ok(KeyRotation {
+                folders: folders.len(),
+                messages: 0,
+                bytes: 0,
+                duration_ms,
+                envelope_only: true,
+            });
+        }
+
+        let new_dek = generate_store_key()?;
         let marker = self.root.join(ROTATION_MARKER_FILE);
         std::fs::create_dir_all(&self.root)?;
-        write_atomic(&marker, hex_encode(&new_key).as_bytes())?;
+        write_atomic(
+            &marker,
+            secure::encode_key_file(&new_master, &new_dek).as_bytes(),
+        )?;
+        {
+            let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.rewrite = true;
+            g.total_folders = folders.len();
+            g.stage = "Re-encrypting folders".to_string();
+            if g.started.is_none() {
+                g.started = Some(std::time::Instant::now());
+            }
+        }
         let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut messages = 0usize;
+        let mut bytes = 0u64;
         let mut rotated_folders = 0usize;
         let result: StoreResult<()> = (|| {
             for folder in &folders {
+                {
+                    let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.current_folder = folder.clone();
+                }
                 let (format, path) = match self.resolve_folder(folder) {
                     Ok(v) => v,
                     Err(StoreError::NotFound(_)) => continue,
                     Err(e) => return Err(e),
                 };
                 let rows = self.read_rows_format_locked(format, &path, true)?;
+                let folder_bytes: u64 = rows.iter().map(|r| r.raw.len() as u64).sum();
                 messages += rows.len();
+                bytes += folder_bytes;
                 let base = path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "folder".into());
-                let backup = path.with_file_name(format!("{}{}{}", base, ROTATION_BACKUP_TAG, unique_name()));
+                let backup = path.with_file_name(format!(
+                    "{}{}{}",
+                    base,
+                    ROTATION_BACKUP_TAG,
+                    unique_name()
+                ));
                 remove_disk_path(&backup);
                 std::fs::rename(&path, &backup)?;
                 backups.push((path.clone(), backup.clone()));
                 let wk = match mode {
                     EncryptionMode::None => None,
-                    mode => Some((&new_key, mode)),
+                    mode => Some((&new_dek, mode)),
                 };
                 self.write_rows_format_at(format, &path, &rows, wk)?;
                 rotated_folders += 1;
+                {
+                    let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.done_folders = rotated_folders;
+                    g.total_messages += rows.len();
+                    g.done_messages = messages;
+                    g.total_bytes += folder_bytes;
+                    g.done_bytes = bytes;
+                }
             }
-            write_store_key_file(&self.root, &new_key)?;
+            {
+                let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+                g.stage = "Swapping key file".to_string();
+            }
+            write_store_key_file(&self.root, &new_master, &new_dek)?;
             Ok(())
         })();
         match result {
             Ok(()) => {
                 {
+                    let mut master = self.master_key.write().unwrap_or_else(|p| p.into_inner());
+                    *master = new_master;
+                }
+                {
                     let mut key = self.key.write().unwrap_or_else(|p| p.into_inner());
-                    *key = new_key;
+                    *key = new_dek;
                 }
                 self.invalidate_all_cache();
                 for (_, backup) in &backups {
@@ -1898,9 +2125,28 @@ impl Store {
                     let _ = std::fs::remove_file(p);
                 }
                 let _ = std::fs::remove_file(&marker);
+                let duration_ms = start.elapsed().as_millis() as u64;
+                let meta = RotationMeta {
+                    last_rotated: rustbird_mime::now_unix(),
+                    mode: encryption_mode_label(mode).to_string(),
+                    kind: "rewrite".to_string(),
+                    folders: rotated_folders,
+                    messages,
+                    bytes,
+                    duration_ms,
+                };
+                let _ = self.write_rotation_meta(&meta);
+                {
+                    let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.stage = "Done".to_string();
+                    g.finished = true;
+                }
                 Ok(KeyRotation {
                     folders: rotated_folders,
                     messages,
+                    bytes,
+                    duration_ms,
+                    envelope_only: false,
                 })
             }
             Err(e) => {
@@ -1912,6 +2158,11 @@ impl Store {
                 }
                 self.invalidate_all_cache();
                 let _ = std::fs::remove_file(&marker);
+                {
+                    let mut g = prog.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.error = Some(e.to_string());
+                    g.finished = true;
+                }
                 Err(e)
             }
         }
@@ -1981,18 +2232,26 @@ impl Store {
         let stamp = self.tag_file_stamp();
         let mut c = self.tags.lock().unwrap_or_else(|p| p.into_inner());
         if !c.loaded || c.stamp != stamp {
-            c.map = Arc::new(Self::read_tag_file(&self.tags_path()));
+            c.map = Arc::new(self.read_tag_file_encrypted());
             c.stamp = stamp;
             c.loaded = true;
         }
         (Arc::clone(&c.map), c.stamp)
     }
 
-    fn read_tag_file(path: &Path) -> TagMap {
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    fn read_tag_file_encrypted(&self) -> TagMap {
+        let path = self.tags_path();
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            return TagMap::default();
+        };
+        if secure::is_vault_data(&bytes) {
+            if let Ok(plain) = secure::open_vault(&self.current_key(), &bytes) {
+                bytes = plain;
+            } else {
+                return TagMap::default();
+            }
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
     /// Every message key with tags, mapped to its keywords.
@@ -2011,12 +2270,14 @@ impl Store {
     fn update_tag_map(&self, f: impl FnOnce(&mut TagMap) -> bool) -> StoreResult<()> {
         let mut c = self.tags.lock().unwrap_or_else(|p| p.into_inner());
         let path = self.tags_path();
-        let mut map = Self::read_tag_file(&path);
+        let mut map = self.read_tag_file_encrypted();
         if !f(&mut map) {
             return Ok(());
         }
         std::fs::create_dir_all(&self.root)?;
-        write_atomic(&path, &serde_json::to_vec(&map).unwrap())?;
+        let plain = serde_json::to_vec(&map).unwrap();
+        let sealed = secure::seal_vault(&self.current_key(), &plain)?;
+        write_atomic(&path, &sealed)?;
         c.map = Arc::new(map);
         c.stamp = self.tag_file_stamp();
         c.loaded = true;
@@ -2143,7 +2404,7 @@ impl Store {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let (key, flags) = match name.find(|c| c == ':' || c == ';') {
+                    let (key, flags) = match name.find([':', ';']) {
                         Some(i) => {
                             let info = &name[i + 1..];
                             let letters = info.split(',').nth(1).unwrap_or(info);
@@ -2552,6 +2813,7 @@ impl Store {
     }
 
     fn load_metas(&self, folder: &str) -> StoreResult<Arc<Vec<MessageMeta>>> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
         let fp = Self::fingerprint_path(&path, format)
             .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
@@ -2565,11 +2827,8 @@ impl Store {
             self.put_cached_metas(folder, fp, tag_stamp, Arc::clone(&arc));
             return Ok(arc);
         }
-        let rows = self.read_rows(folder)?;
-        let mut out: Vec<MessageMeta> = rows
-            .iter()
-            .map(|r| self.meta_for_row(folder, r))
-            .collect();
+        let rows = self.read_rows_format_locked(format, &path, true)?;
+        let mut out: Vec<MessageMeta> = rows.iter().map(|r| self.meta_for_row(folder, r)).collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
         let arc = Arc::new(Self::with_tags(&out, &tag_map));
         self.put_cached_metas(folder, fp, tag_stamp, Arc::clone(&arc));
@@ -2748,6 +3007,7 @@ impl Store {
                 if gloda.is_fresh(self, folder) {
                     let tag_map = self.tag_map();
                     if let Some(res) = gloda.search_folder(
+                        self,
                         folder,
                         q,
                         &tag_map,
@@ -2828,7 +3088,7 @@ impl Store {
             .clamp(1, 4)
             .min(folders.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let collected: Mutex<Vec<StoreResult<(Vec<MessageMeta>, bool)>>> =
+        let collected: Mutex<Vec<FolderSearchResult>> =
             Mutex::new(Vec::with_capacity(folders.len()));
         let mut truncated = false;
         if workers <= 1 {
@@ -2887,14 +3147,14 @@ impl Store {
             });
         }
         let mut out: Vec<MessageMeta> = Vec::new();
-        for res in collected
+        for (mut metas, hit) in collected
             .into_inner()
             .unwrap_or_else(|p| p.into_inner())
+            .into_iter()
+            .flatten()
         {
-            if let Ok((mut metas, hit)) = res {
-                truncated |= hit;
-                out.append(&mut metas);
-            }
+            truncated |= hit;
+            out.append(&mut metas);
         }
         if cancel.load(Ordering::Relaxed) {
             truncated = true;
@@ -3170,7 +3430,6 @@ impl Store {
     pub fn add_flags(&self, folder: &str, id: &str, mask: Flags) -> StoreResult<Flags> {
         self.update_flags(folder, id, |f| f.insert(mask))
     }
-
 }
 
 // ---------------------------------------------------------------- mbox
@@ -3492,17 +3751,40 @@ mod tests {
         let root = temp_root("tags");
         let s = Store::new(&root);
         s.init().unwrap();
-        let a = s.add_message("Inbox", &raw("alpha", "a@x.org"), Flags::SEEN).unwrap();
-        let b = s.add_message("Inbox", &raw("beta", "b@x.org"), Flags::SEEN).unwrap();
+        let a = s
+            .add_message("Inbox", &raw("alpha", "a@x.org"), Flags::SEEN)
+            .unwrap();
+        let b = s
+            .add_message("Inbox", &raw("beta", "b@x.org"), Flags::SEEN)
+            .unwrap();
         // Warm the listing cache, then change only tags.
-        assert!(s.list_messages("Inbox").unwrap().iter().all(|m| m.tags.is_empty()));
-        assert_eq!(s.set_tags(&a, &["work", "$label1", "WORK", "bad tag"]).unwrap(), vec!["$label1", "work"]);
+        assert!(s
+            .list_messages("Inbox")
+            .unwrap()
+            .iter()
+            .all(|m| m.tags.is_empty()));
+        assert_eq!(
+            s.set_tags(&a, &["work", "$label1", "WORK", "bad tag"])
+                .unwrap(),
+            vec!["$label1", "work"]
+        );
         let l = s.list_messages("Inbox").unwrap();
-        assert_eq!(l.iter().find(|m| m.id == a).unwrap().tags, vec!["$label1", "work"]);
+        assert_eq!(
+            l.iter().find(|m| m.id == a).unwrap().tags,
+            vec!["$label1", "work"]
+        );
         // Another Store on the same root (CLI vs GUI) sees the change.
         let other = Store::new(&root);
         assert!(other.toggle_tag(&b, "todo").unwrap());
-        assert_eq!(s.list_messages("Inbox").unwrap().iter().find(|m| m.id == b).unwrap().tags, vec!["todo"]);
+        assert_eq!(
+            s.list_messages("Inbox")
+                .unwrap()
+                .iter()
+                .find(|m| m.id == b)
+                .unwrap()
+                .tags,
+            vec!["todo"]
+        );
         assert!(!other.toggle_tag(&b, "TODO").unwrap());
         assert!(s.tags_of(&b).is_empty());
         // Search: tag terms, also combined with others.
@@ -3512,8 +3794,14 @@ mod tests {
         assert!(s.search_all(&q).unwrap().is_empty());
         // Tags follow a move (keys are stable) and appear on read.
         s.move_message("Inbox", &a, "Archive").unwrap();
-        assert_eq!(s.read_message("Archive", &a).unwrap().tags, vec!["$label1", "work"]);
-        assert_eq!(s.list_messages("Archive").unwrap()[0].tags, vec!["$label1", "work"]);
+        assert_eq!(
+            s.read_message("Archive", &a).unwrap().tags,
+            vec!["$label1", "work"]
+        );
+        assert_eq!(
+            s.list_messages("Archive").unwrap()[0].tags,
+            vec!["$label1", "work"]
+        );
         // Expunge forgets them.
         s.expunge_message("Archive", &a).unwrap();
         assert!(!s.tag_map().contains_key(&a));
@@ -3525,7 +3813,13 @@ mod tests {
         let root = temp_root("filtertags");
         let s = Store::new(&root);
         s.init().unwrap();
-        let a = s.add_message("Inbox", &raw("invoice 7", "billing@x.org"), Flags::default()).unwrap();
+        let a = s
+            .add_message(
+                "Inbox",
+                &raw("invoice 7", "billing@x.org"),
+                Flags::default(),
+            )
+            .unwrap();
         let rules = vec![filters::FilterRule {
             name: "bills".into(),
             enabled: true,
@@ -3573,7 +3867,7 @@ mod tests {
         let root = temp_root("lifecycle");
         let s = Store::new(&root);
         s.init().unwrap();
-        assert!(s.list_folders().unwrap().contains(&"Inbox".to_string()));
+        assert!(s.list_folders().unwrap().iter().any(|i| i == "Inbox"));
         let k1 = s
             .add_message(
                 "Inbox",
@@ -3616,6 +3910,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
     fn filters_flag_and_file_messages() {
         use filters::{parse_action, parse_condition, FilterRule};
         let root = temp_root("filters");
@@ -3867,7 +4162,10 @@ mod tests {
         assert_eq!(list[0].id, "123.1_q0.rustbird");
         assert_eq!(list[0].subject, "legacy one");
         assert!(list[0].flags.contains(Flags::SEEN));
-        assert_eq!(s.read_raw("Sent", "123.1_q0.rustbird").unwrap(), raw("legacy one", "alice@example.com"));
+        assert_eq!(
+            s.read_raw("Sent", "123.1_q0.rustbird").unwrap(),
+            raw("legacy one", "alice@example.com")
+        );
         // A second init sees the Parquet file and does not duplicate.
         s.init().unwrap();
         assert_eq!(s.list_messages("Sent").unwrap().len(), 1);
@@ -3875,30 +4173,128 @@ mod tests {
     }
 
     #[test]
-    fn store_key_is_256bit_hex_and_stable() {
+    fn store_key_file_is_versioned_envelope_and_stable() {
         let root = temp_root("keygen");
         let s = Store::new(&root);
         let text = std::fs::read_to_string(s.key_path()).unwrap();
-        assert_eq!(text.len(), 64, "key must be 32 bytes / 64 hex chars");
-        assert!(text.chars().all(|c| c.is_ascii_hexdigit()));
-        let bytes: Vec<u8> = (0..32)
-            .map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
-            .collect();
-        // Not a degenerate/all-zero/low-entropy key.
-        assert!(bytes.iter().any(|b| *b != bytes[0]));
-        let first = bytes.clone();
+        assert!(
+            text.starts_with("v2 "),
+            "key file must use envelope format: {text}"
+        );
+        let (master, dek) = secure::decode_key_file(text.as_bytes()).unwrap();
+        assert_ne!(master, dek, "master and data keys must be independent");
+        assert!(master.iter().any(|b| *b != master[0]));
+        assert!(dek.iter().any(|b| *b != dek[0]));
+        let (master2, dek2) =
+            secure::decode_key_file(&std::fs::read(s.key_path()).unwrap()).unwrap();
+        assert_eq!(master, master2);
+        assert_eq!(dek, dek2);
         let s2 = Store::new(&root);
-        let text2 = std::fs::read_to_string(s2.key_path()).unwrap();
-        let bytes2: Vec<u8> = (0..32)
-            .map(|i| u8::from_str_radix(&text2[i * 2..i * 2 + 2], 16).unwrap())
-            .collect();
-        assert_eq!(first, bytes2);
+        let (m3, d3) = secure::decode_key_file(&std::fs::read(s2.key_path()).unwrap()).unwrap();
+        assert_eq!(master, m3);
+        assert_eq!(dek, d3);
+        let exported = s.export_recovery_key();
+        let (em, ed) = secure::decode_key_file(exported.as_bytes()).unwrap();
+        assert_eq!((em, ed), (master, dek));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn rotate_key_reencrypts_every_folder_and_format() {
-        let root = temp_root("rotate-key");
+    fn legacy_single_key_file_upgrades_to_envelope_with_same_data_key() {
+        let root = temp_root("legacy-key");
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = [0x5au8; 32];
+        std::fs::write(root.join(STORE_KEY_FILE), hex_encode(&legacy)).unwrap();
+        let s = Store::new(&root);
+        let text = std::fs::read_to_string(s.key_path()).unwrap();
+        assert!(text.starts_with("v2 "));
+        let (master, dek) = secure::decode_key_file(text.as_bytes()).unwrap();
+        assert_eq!(dek, legacy);
+        assert_eq!(master, legacy);
+        s.init().unwrap();
+        let raw_msg = raw("legacy key mail", "alice@example.com");
+        let k = s.add_message("Inbox", &raw_msg, Flags::SEEN).unwrap();
+        let s2 = Store::new(&root);
+        assert_eq!(s2.read_raw("Inbox", &k).unwrap(), raw_msg);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotate_key_rewraps_data_key_without_rewriting_folders() {
+        let root = temp_root("rotate-envelope");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let mut expected: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let cases: [(StorageFormat, &str, &str); 6] = [
+            (StorageFormat::Parquet, "Inbox", "parquet secret"),
+            (StorageFormat::Folder, "Files", "files secret"),
+            (StorageFormat::Mbox, "Mbox", "mbox secret"),
+            (StorageFormat::Sqlite, "Sqlite", "sqlite secret"),
+            (StorageFormat::ParquetDuckDb, "Duck", "duck secret"),
+            (StorageFormat::Cas, "Cas", "cas secret"),
+        ];
+        for (format, folder, subject) in cases {
+            s.set_storage_format(format);
+            if !s.folder_exists(folder) {
+                s.create_folder(folder).unwrap();
+            }
+            let raw_msg = raw(subject, "alice@example.com");
+            let key = s.add_message(folder, &raw_msg, Flags::SEEN).unwrap();
+            expected.push((folder.to_string(), key, raw_msg));
+        }
+        let old_text = std::fs::read(s.key_path()).unwrap();
+        let (old_master, old_dek) = secure::decode_key_file(&old_text).unwrap();
+        let dir_bytes = |p: PathBuf| -> Vec<u8> {
+            if p.is_dir() {
+                let mut names: Vec<_> = std::fs::read_dir(&p)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .map(|e| std::fs::read(e.path()).unwrap())
+                    .collect();
+                names.sort();
+                names.concat()
+            } else {
+                std::fs::read(p).unwrap_or_default()
+            }
+        };
+        let names = [
+            "Inbox.parquet",
+            ".Files.maildir",
+            ".Mbox.mbox",
+            ".Sqlite.sqlite",
+            ".Duck.parquet",
+            ".Cas.cas",
+        ];
+        let before: Vec<Vec<u8>> = names.iter().map(|n| dir_bytes(root.join(n))).collect();
+        let result = s.rotate_key().unwrap();
+        assert!(result.envelope_only);
+        assert!(result.folders >= 6, "{result:?}");
+        assert!(result.duration_ms < 1000, "envelope rotation must be fast");
+        let new_text = std::fs::read(s.key_path()).unwrap();
+        let (new_master, new_dek) = secure::decode_key_file(&new_text).unwrap();
+        assert_ne!(old_master, new_master, "master key must roll");
+        assert_eq!(old_dek, new_dek, "data key must be preserved");
+        let after: Vec<Vec<u8>> = names.iter().map(|n| dir_bytes(root.join(n))).collect();
+        for (i, (a, b)) in before.iter().zip(after.iter()).enumerate() {
+            assert_eq!(
+                a, b,
+                "folder {i} must not be rewritten during envelope rotation"
+            );
+        }
+        let s2 = Store::new(&root);
+        for (folder, key, raw_msg) in &expected {
+            assert_eq!(&s2.read_raw(folder, key).unwrap(), raw_msg, "{folder}");
+        }
+        let meta = s2.last_rotation().unwrap();
+        assert_eq!(meta.kind, "envelope");
+        assert_eq!(meta.mode, "AES-256-GCM");
+        assert!(meta.last_rotated > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rotate_key_rewrite_reencrypts_every_folder_and_format() {
+        let root = temp_root("rotate-rewrite");
         let s = Store::new(&root);
         s.init().unwrap();
         let mut expected: Vec<(String, String, Vec<u8>)> = Vec::new();
@@ -3920,18 +4316,17 @@ mod tests {
             expected.push((folder.to_string(), key, raw_msg));
         }
         s.set_storage_format(StorageFormat::Parquet);
-        let old_key = std::fs::read(s.key_path()).unwrap();
-        let old_files: Vec<Vec<u8>> = [
+        let old_key_file = std::fs::read(s.key_path()).unwrap();
+        let (old_master, old_dek) = secure::decode_key_file(&old_key_file).unwrap();
+        let names = [
             "Inbox.parquet",
             ".Files.maildir",
             ".Mbox.mbox",
             ".Sqlite.sqlite",
             ".Duck.parquet",
             ".Cas.cas",
-        ]
-        .iter()
-        .map(|name| {
-            let p = root.join(name);
+        ];
+        let dir_bytes = |p: PathBuf| -> Vec<u8> {
             if p.is_dir() {
                 let mut names: Vec<_> = std::fs::read_dir(&p)
                     .unwrap()
@@ -3943,47 +4338,30 @@ mod tests {
             } else {
                 std::fs::read(p).unwrap_or_default()
             }
-        })
-        .collect();
-        let result = s.rotate_key().unwrap();
-        assert!(result.folders >= 5, "{result:?}");
-        assert!(result.messages >= 5, "{result:?}");
-        let new_key = std::fs::read(s.key_path()).unwrap();
-        assert_ne!(old_key, new_key, "key file must roll");
-        assert_eq!(new_key.len(), 64);
+        };
+        let old_files: Vec<Vec<u8>> = names.iter().map(|n| dir_bytes(root.join(n))).collect();
+        let progress = Arc::new(KeyRotationProgress::default());
+        let result = s
+            .rotate_key_with_progress(true, Some(progress.clone()))
+            .unwrap();
+        assert!(!result.envelope_only);
+        assert!(result.folders >= 6, "{result:?}");
+        assert_eq!(result.messages, 6);
+        assert!(result.bytes > 0);
+        let snap = progress.snapshot();
+        assert!(snap.finished && snap.error.is_none());
+        assert_eq!(snap.done_folders, snap.total_folders);
+        let new_key_file = std::fs::read(s.key_path()).unwrap();
+        let (new_master, new_dek) = secure::decode_key_file(&new_key_file).unwrap();
+        assert_ne!(old_master, new_master);
+        assert_ne!(old_dek, new_dek);
         for (folder, key, raw_msg) in &expected {
             assert_eq!(&s.read_raw(folder, key).unwrap(), raw_msg, "{folder}");
         }
-        // Every on-disk folder representation changed.
-        let new_files: Vec<Vec<u8>> = [
-            "Inbox.parquet",
-            ".Files.maildir",
-            ".Mbox.mbox",
-            ".Sqlite.sqlite",
-            ".Duck.parquet",
-            ".Cas.cas",
-        ]
-        .iter()
-        .map(|name| {
-            let p = root.join(name);
-            if p.is_dir() {
-                let mut names: Vec<_> = std::fs::read_dir(&p)
-                    .unwrap()
-                    .filter_map(|e| e.ok())
-                    .map(|e| std::fs::read(e.path()).unwrap())
-                    .collect();
-                names.sort();
-                names.concat()
-            } else {
-                std::fs::read(p).unwrap_or_default()
-            }
-        })
-        .collect();
+        let new_files: Vec<Vec<u8>> = names.iter().map(|n| dir_bytes(root.join(n))).collect();
         for (i, (old, new)) in old_files.iter().zip(new_files.iter()).enumerate() {
             assert_ne!(old, new, "folder {i} was not re-encrypted");
         }
-        // A fresh Store can read the rotated store; no temporary backups
-        // or rotation marker remain.
         let s2 = Store::new(&root);
         for (folder, key, raw_msg) in &expected {
             assert_eq!(&s2.read_raw(folder, key).unwrap(), raw_msg, "{folder}");
@@ -3996,6 +4374,85 @@ mod tests {
             .filter(|n| n.contains(ROTATION_BACKUP_TAG))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+        let meta = s2.last_rotation().unwrap();
+        assert_eq!(meta.kind, "rewrite");
+        assert_eq!(meta.messages, 6);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_rotation_rolls_back_or_finishes() {
+        // Crashed before the key swap: backups are restored.
+        let root = temp_root("rotation-rollback");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let msg = raw("rollback mail", "alice@example.com");
+        let k = s.add_message("Inbox", &msg, Flags::SEEN).unwrap();
+        let live = root.join("Inbox.parquet");
+        let backup = root.join(format!("Inbox.parquet{}{}", ROTATION_BACKUP_TAG, "123"));
+        std::fs::copy(&live, &backup).unwrap();
+        std::fs::write(&live, b"broken").unwrap();
+        let other_master = generate_store_key().unwrap();
+        let other_dek = generate_store_key().unwrap();
+        std::fs::write(
+            root.join(ROTATION_MARKER_FILE),
+            secure::encode_key_file(&other_master, &other_dek),
+        )
+        .unwrap();
+        let s2 = Store::new(&root);
+        assert_eq!(s2.read_raw("Inbox", &k).unwrap(), msg);
+        assert!(!backup.exists());
+        assert!(!root.join(ROTATION_MARKER_FILE).exists());
+
+        // Crashed after the key swap: backups are discarded.
+        let backup2 = root.join(format!("Inbox.parquet{}{}", ROTATION_BACKUP_TAG, "456"));
+        std::fs::write(&backup2, b"old copy").unwrap();
+        std::fs::write(
+            root.join(ROTATION_MARKER_FILE),
+            std::fs::read(s2.key_path()).unwrap(),
+        )
+        .unwrap();
+        let s3 = Store::new(&root);
+        assert_eq!(s3.read_raw("Inbox", &k).unwrap(), msg);
+        assert!(!backup2.exists());
+        assert!(!root.join(ROTATION_MARKER_FILE).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_reads_while_rewriting_stay_consistent() {
+        let root = temp_root("rotation-concurrent");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let mut keys = Vec::new();
+        for i in 0..30 {
+            let msg = raw(&format!("concurrent {i}"), "alice@example.com");
+            keys.push((s.add_message("Inbox", &msg, Flags::SEEN).unwrap(), msg));
+        }
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let store = s.clone();
+                let keys = keys.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let list = store.list_messages("Inbox").unwrap();
+                        assert_eq!(list.len(), 30);
+                        for (k, msg) in &keys {
+                            assert_eq!(&store.read_raw("Inbox", k).unwrap(), msg);
+                        }
+                    }
+                })
+            })
+            .collect();
+        let rot = s.rotate_key_rewrite().unwrap();
+        assert_eq!(rot.messages, 30);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let fresh = Store::new(&root);
+        for (k, msg) in &keys {
+            assert_eq!(&fresh.read_raw("Inbox", k).unwrap(), msg);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4128,8 +4585,14 @@ mod tests {
     fn thunderbird_identity_suffix_folders_map_to_specials() {
         let seg = |s: &str| vec![s.to_string()];
         let mut prefixes = HashMap::new();
-        prefixes.insert("ruleta.mail@gmail.com".to_string(), "imap_gmail_com".to_string());
-        prefixes.insert("ruleta.m@outlook.com".to_string(), "outlook_office365_com".to_string());
+        prefixes.insert(
+            "ruleta.mail@gmail.com".to_string(),
+            "imap_gmail_com".to_string(),
+        );
+        prefixes.insert(
+            "ruleta.m@outlook.com".to_string(),
+            "outlook_office365_com".to_string(),
+        );
         assert_eq!(
             thunderbird_folder_name(
                 "Local Folders",
@@ -4228,10 +4691,9 @@ mod tests {
         assert_eq!(s.list_messages("imap_gmail_com/Drafts").unwrap().len(), 1);
         // Unrelated legacy folders are left alone.
         assert_eq!(s.list_messages("Drafts").unwrap().len(), 1);
-        let saved: ThunderbirdState = serde_json::from_slice(
-            &std::fs::read(root.join(THUNDERBIRD_STATE_FILE)).unwrap(),
-        )
-        .unwrap();
+        let saved: ThunderbirdState =
+            serde_json::from_slice(&std::fs::read(root.join(THUNDERBIRD_STATE_FILE)).unwrap())
+                .unwrap();
         assert_eq!(saved.files[&key].folder, "imap_gmail_com/Drafts");
         assert_eq!(saved.files[&key].offset, mbox.len() as u64);
         let _ = std::fs::remove_dir_all(&root);
@@ -4249,17 +4711,18 @@ mod tests {
         std::fs::create_dir_all(local_inbox.parent().unwrap()).unwrap();
         let mbox = b"From alice@example.com Fri Nov 21 15:55:06 1997\r\nFrom: alice@example.com\r\nSubject: tb one\r\n\r\nhello\r\n\r\nFrom bob@example.com Fri Nov 21 15:55:06 1997\r\nFrom: bob@example.com\r\nSubject: tb two\r\n\r\nworld\r\n";
         std::fs::write(&local_inbox, mbox).unwrap();
-        let local_2023 = profile
-            .join("Mail")
-            .join("Local Folders")
-            .join("2023");
+        let local_2023 = profile.join("Mail").join("Local Folders").join("2023");
         std::fs::write(
             &local_2023,
             b"From carol@example.com Fri Nov 21 15:55:06 1997\r\nFrom: carol@example.com\r\nSubject: year\r\n\r\nbody\r\n",
         )
         .unwrap();
         // Thunderbird summary file must be skipped.
-        std::fs::write(profile.join("Mail").join("Local Folders").join("Inbox.msf"), b"junk").unwrap();
+        std::fs::write(
+            profile.join("Mail").join("Local Folders").join("Inbox.msf"),
+            b"junk",
+        )
+        .unwrap();
         let imap_dir = profile.join("ImapMail").join("imap.example.com");
         std::fs::create_dir_all(&imap_dir).unwrap();
         std::fs::write(
@@ -4344,7 +4807,9 @@ mod tests {
         assert!(!root.join("Inbox.parquet").exists());
         assert!(root.join("Inbox.maildir").is_dir());
         assert_eq!(s.list_messages("Inbox").unwrap().len(), 1);
-        assert!(s.list_messages("Inbox").unwrap()[0].flags.contains(Flags::SEEN));
+        assert!(s.list_messages("Inbox").unwrap()[0]
+            .flags
+            .contains(Flags::SEEN));
         assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
 
         let second = raw("folder body", "bob@example.com");
@@ -4354,15 +4819,27 @@ mod tests {
 
         s.set_storage_format(StorageFormat::Mbox);
         assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
-        s.add_message("Inbox", &raw("mbox body", "carol@example.com"), Flags::DRAFT)
-            .unwrap();
+        s.add_message(
+            "Inbox",
+            &raw("mbox body", "carol@example.com"),
+            Flags::DRAFT,
+        )
+        .unwrap();
         assert!(!root.join("Inbox.maildir").exists());
         assert!(root.join("Inbox.mbox").is_file());
         assert_eq!(s.list_messages("Inbox").unwrap().len(), 3);
         assert_eq!(s.read_raw("Inbox", &k2).unwrap(), second);
-        assert!(s.list_messages("Inbox").unwrap().iter().any(|m| m.flags.contains(Flags::DRAFT)));
+        assert!(s
+            .list_messages("Inbox")
+            .unwrap()
+            .iter()
+            .any(|m| m.flags.contains(Flags::DRAFT)));
         s.create_folder("Projects/2026").unwrap();
-        assert!(s.list_folders().unwrap().contains(&"Projects/2026".to_string()));
+        assert!(s
+            .list_folders()
+            .unwrap()
+            .iter()
+            .any(|i| i == "Projects/2026"));
         assert!(root.join(".Projects.2026.mbox").is_file());
 
         // Mbox rows are encrypted at rest when encryption is enabled, and
@@ -4404,16 +4881,28 @@ mod tests {
         assert_eq!(s.read_raw("Inbox", &k2).unwrap(), second);
         let metas = s.list_messages("Inbox").unwrap();
         assert_eq!(metas.len(), 2);
-        assert!(metas.iter().any(|m| m.id == k1 && m.flags.contains(Flags::SEEN)));
-        assert!(metas.iter().any(|m| m.id == k2 && m.flags.contains(Flags::DRAFT)));
+        assert!(metas
+            .iter()
+            .any(|m| m.id == k1 && m.flags.contains(Flags::SEEN)));
+        assert!(metas
+            .iter()
+            .any(|m| m.id == k2 && m.flags.contains(Flags::DRAFT)));
         s.create_folder("Projects/SQLite").unwrap();
         assert!(root.join(".Projects.SQLite.sqlite").is_file());
-        assert!(s.list_folders().unwrap().contains(&"Projects/SQLite".to_string()));
+        assert!(s
+            .list_folders()
+            .unwrap()
+            .iter()
+            .any(|i| i == "Projects/SQLite"));
         s.delete_folder("Projects/SQLite").unwrap();
         assert!(!root.join(".Projects.SQLite.sqlite").exists());
         s.set_storage_format(StorageFormat::Parquet);
-        s.add_message("Inbox", &raw("back to parquet", "carol@example.com"), Flags::default())
-            .unwrap();
+        s.add_message(
+            "Inbox",
+            &raw("back to parquet", "carol@example.com"),
+            Flags::default(),
+        )
+        .unwrap();
         assert!(root.join("Inbox.parquet").is_file());
         assert!(!root.join("Inbox.sqlite").exists());
         assert_eq!(s.read_raw("Inbox", &k1).unwrap(), first);
@@ -4449,15 +4938,23 @@ mod tests {
         assert_eq!(s.read_raw("Inbox", &k2).unwrap(), msg);
         let metas = s.list_messages("Inbox").unwrap();
         assert_eq!(metas.len(), 2);
-        assert!(metas.iter().any(|m| m.id == k1 && m.flags.contains(Flags::SEEN)));
-        assert!(metas.iter().any(|m| m.id == k2 && m.flags.contains(Flags::FLAGGED)));
+        assert!(metas
+            .iter()
+            .any(|m| m.id == k1 && m.flags.contains(Flags::SEEN)));
+        assert!(metas
+            .iter()
+            .any(|m| m.id == k2 && m.flags.contains(Flags::FLAGGED)));
         // CAS blobs are encrypted at rest too.
         let bytes = std::fs::read(&cas_path).unwrap();
         assert!(!bytes.windows(18).any(|w| w == b"repeated lossless "));
         // Switching formats keeps all rows readable and converts on next save.
         s.set_storage_format(StorageFormat::ParquetDuckDb);
-        s.add_message("Inbox", &raw("cas converted", "bob@example.com"), Flags::default())
-            .unwrap();
+        s.add_message(
+            "Inbox",
+            &raw("cas converted", "bob@example.com"),
+            Flags::default(),
+        )
+        .unwrap();
         assert!(!cas_path.exists());
         assert!(root.join("Inbox.parquet").is_file());
         assert_eq!(s.read_raw("Inbox", &k1).unwrap(), msg);
@@ -4509,7 +5006,9 @@ mod tests {
         let raw_msg = raw("DuckDB subject line", "alice@example.com");
         let k = s.add_message("Inbox", &raw_msg, Flags::SEEN).unwrap();
         assert_eq!(s.read_raw("Inbox", &k).unwrap(), raw_msg);
-        assert!(s.list_messages("Inbox").unwrap()[0].flags.contains(Flags::SEEN));
+        assert!(s.list_messages("Inbox").unwrap()[0]
+            .flags
+            .contains(Flags::SEEN));
         let file = std::fs::File::open(root.join("Inbox.parquet")).unwrap();
         let reader = SerializedFileReader::new(file).unwrap();
         let mut saw_subject = false;
@@ -4518,7 +5017,8 @@ mod tests {
             for (name, field) in row.unwrap().get_column_iter() {
                 if name == "subject" {
                     if let Field::Bytes(b) = field {
-                        saw_subject = String::from_utf8_lossy(b.data()).contains("DuckDB subject line");
+                        saw_subject =
+                            String::from_utf8_lossy(b.data()).contains("DuckDB subject line");
                     }
                 }
                 if name == "from_addr" {
@@ -4529,6 +5029,42 @@ mod tests {
             }
         }
         assert!(saw_subject && saw_from);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn gloda_index_contains_no_plaintext_mail_content() {
+        let root = temp_root("gloda-private");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let raw_msg = raw("very secret subject", "alice@example.com");
+        let body_marker = b"confidential payload xyzzy";
+        let mut full = raw_msg.clone();
+        full.extend_from_slice(body_marker);
+        let k = s.add_message("Inbox", &full, Flags::SEEN).unwrap();
+        s.reconcile_gloda().unwrap();
+        let hits = s
+            .search_folder("Inbox", &SearchQuery::parse("confidential xyzzy"))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, k);
+        let db = root.join("gloda.sqlite3");
+        let mut bytes = std::fs::read(&db).unwrap();
+        for ext in ["sqlite3-wal", "sqlite3-shm"] {
+            if let Ok(extra) = std::fs::read(db.with_extension(ext)) {
+                bytes.extend_from_slice(&extra);
+            }
+        }
+        for needle in [
+            b"very secret subject".as_slice(),
+            b"confidential payload xyzzy".as_slice(),
+            b"alice@example.com".as_slice(),
+        ] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "gloda index leaked plaintext: {:?}",
+                String::from_utf8_lossy(needle)
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

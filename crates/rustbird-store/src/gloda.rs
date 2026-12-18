@@ -17,6 +17,7 @@
 //! falls back to the plain Parquet scan.
 
 use rusqlite::{params, Connection, OptionalExtension};
+use rustbird_core::secure;
 use rustbird_core::{format_addresses, Flags, Message, MessageMeta, SearchQuery, SearchTerm};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ impl From<rusqlite::Error> for crate::StoreError {
     }
 }
 
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "4";
 
 pub(crate) struct Gloda {
     conn: Connection,
@@ -59,14 +60,13 @@ impl Gloda {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS gloda_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         let existing: Option<String> = conn
-            .query_row(
-                "SELECT value FROM gloda_meta WHERE key='schema'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT value FROM gloda_meta WHERE key='schema'", [], |r| {
+                r.get(0)
+            })
             .optional()?;
         if existing.as_deref() != Some(SCHEMA_VERSION) {
             // Older index layout: rebuild lazily from the store. Dropping
@@ -82,26 +82,26 @@ impl Gloda {
                    id INTEGER PRIMARY KEY,
                    folder TEXT NOT NULL,
                    key TEXT NOT NULL,
-                   subject TEXT NOT NULL DEFAULT '',
-                   sender TEXT NOT NULL DEFAULT '',
-                   body TEXT NOT NULL DEFAULT '',
-                   from_addr TEXT NOT NULL DEFAULT '',
-                   to_addr TEXT NOT NULL DEFAULT '',
-                   cc_addr TEXT NOT NULL DEFAULT '',
+                   subject BLOB NOT NULL,
+                   sender BLOB NOT NULL,
+                   body BLOB NOT NULL,
+                   from_addr BLOB NOT NULL,
+                   to_addr BLOB NOT NULL,
+                   cc_addr BLOB NOT NULL,
                    size INTEGER NOT NULL DEFAULT 0,
                    date INTEGER,
                    internal_date INTEGER,
-                   message_id TEXT,
+                   message_id BLOB,
                    flags INTEGER NOT NULL DEFAULT 0,
                    has_attachments INTEGER NOT NULL DEFAULT 0);
                  CREATE UNIQUE INDEX msgtext_folder_key ON msgtext(folder, key);
                  CREATE TABLE msgmeta(id INTEGER PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL);
-                 CREATE VIRTUAL TABLE gloda USING fts5(
-                   subject, sender, body, content='msgtext', content_rowid='id');
                  CREATE TABLE gloda_state(
                    folder TEXT PRIMARY KEY, len INTEGER NOT NULL,
                    secs INTEGER NOT NULL, nanos INTEGER NOT NULL);
-                 INSERT INTO gloda_meta(key, value) VALUES('schema', '2');",
+                 INSERT INTO gloda_meta(key, value) VALUES('schema', '4');
+                 VACUUM;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
             )?;
         }
         Ok(Gloda { conn })
@@ -148,21 +148,25 @@ impl Gloda {
     }
 
     fn delete_msg(tx: &Connection, id: i64) -> StoreResult<()> {
-        let (subject, sender, body): (String, String, String) = tx.query_row(
-            "SELECT subject, sender, body FROM msgtext WHERE id=?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        tx.execute(
-            "INSERT INTO gloda(gloda, rowid, subject, sender, body) VALUES('delete', ?1, ?2, ?3, ?4)",
-            params![id, subject, sender, body],
-        )?;
         tx.execute("DELETE FROM msgtext WHERE id=?1", params![id])?;
         tx.execute("DELETE FROM msgmeta WHERE id=?1", params![id])?;
         Ok(())
     }
 
-    fn insert_msg(tx: &Connection, e: &Entry, bytes: &[u8]) -> StoreResult<()> {
+    fn encrypt_field(store: &Store, text: &str) -> StoreResult<Vec<u8>> {
+        Ok(secure::seal_vault(&store.current_key(), text.as_bytes())?)
+    }
+
+    fn decrypt_field(store: &Store, data: Vec<u8>) -> StoreResult<String> {
+        let plain = if secure::is_vault_data(&data) {
+            secure::open_vault(&store.current_key(), &data)?
+        } else {
+            data
+        };
+        String::from_utf8(plain).map_err(|_| StoreError::Invalid("gloda field is not UTF-8".into()))
+    }
+
+    fn insert_msg(tx: &Connection, store: &Store, e: &Entry, bytes: &[u8]) -> StoreResult<()> {
         let msg = rustbird_mime::parse_message_lazy_attachments(bytes);
         let from_addr = format_addresses(&msg.from);
         let to_addr = format_addresses(&msg.to);
@@ -178,6 +182,16 @@ impl Gloda {
         }
         let has_attachments = !msg.attachments.is_empty();
         let internal_date = msg.internal_date.unwrap_or(e.mtime);
+        let subject_enc = Self::encrypt_field(store, &msg.subject)?;
+        let sender_enc = Self::encrypt_field(store, &sender)?;
+        let body_enc = Self::encrypt_field(store, &msg.text_body)?;
+        let from_enc = Self::encrypt_field(store, &from_addr)?;
+        let to_enc = Self::encrypt_field(store, &to_addr)?;
+        let cc_enc = Self::encrypt_field(store, &cc_addr)?;
+        let mid_enc = match &msg.message_id {
+            Some(mid) => Some(Self::encrypt_field(store, mid)?),
+            None => None,
+        };
         tx.execute(
             "INSERT INTO msgtext(folder, key, subject, sender, body, from_addr, to_addr, \
              cc_addr, size, date, internal_date, message_id, flags, has_attachments) \
@@ -185,25 +199,21 @@ impl Gloda {
             params![
                 &e.folder,
                 &e.key,
-                &msg.subject,
-                &sender,
-                &msg.text_body,
-                &from_addr,
-                &to_addr,
-                &cc_addr,
+                &subject_enc,
+                &sender_enc,
+                &body_enc,
+                &from_enc,
+                &to_enc,
+                &cc_enc,
                 e.size,
                 msg.date,
                 internal_date,
-                &msg.message_id,
+                &mid_enc,
                 e.flags,
                 if has_attachments { 1i64 } else { 0i64 },
             ],
         )?;
         let id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO gloda(rowid, subject, sender, body) VALUES(?1, ?2, ?3, ?4)",
-            params![id, &msg.subject, &sender, &msg.text_body],
-        )?;
         tx.execute(
             "INSERT INTO msgmeta(id, size, mtime) VALUES(?1, ?2, ?3)",
             params![id, e.size, e.mtime],
@@ -262,9 +272,7 @@ impl Gloda {
         for (id, e) in &indexed {
             match current.iter().find(|c| c.key == e.key) {
                 None => removed.push(*id),
-                Some(cur) if cur.size != e.size || cur.mtime != e.mtime => {
-                    changed.push((*id, cur))
-                }
+                Some(cur) if cur.size != e.size || cur.mtime != e.mtime => changed.push((*id, cur)),
                 Some(cur) if cur.flags != e.flags => flag_updates.push((*id, cur)),
                 Some(_) => {}
             }
@@ -283,12 +291,12 @@ impl Gloda {
         }
         for (_, cur) in &changed {
             if let Some(raw) = raw_by_key.get(cur.key.as_str()) {
-                Self::insert_msg(&tx, cur, raw)?;
+                Self::insert_msg(&tx, store, cur, raw)?;
             }
         }
         for e in &added {
             if let Some(raw) = raw_by_key.get(e.key.as_str()) {
-                Self::insert_msg(&tx, e, raw)?;
+                Self::insert_msg(&tx, store, e, raw)?;
             }
         }
         for (id, cur) in &flag_updates {
@@ -356,80 +364,28 @@ impl Gloda {
         Ok(())
     }
 
-    fn fts_expression(q: &SearchQuery) -> Option<Option<String>> {
-        let mut parts: Vec<String> = Vec::new();
-        for t in &q.terms {
-            let text = match t {
-                SearchTerm::Text(s)
-                | SearchTerm::From(s)
-                | SearchTerm::To(s)
-                | SearchTerm::Subject(s) => s,
-                SearchTerm::Regex(_)
-                | SearchTerm::FromRegex(_)
-                | SearchTerm::ToRegex(_) => return None,
-                _ => continue,
-            };
-            if text.trim().is_empty() {
-                continue;
-            }
-            // A short substring cannot be narrowed by token-prefix FTS;
-            // fall back to the exact Parquet scan for those queries.
-            if !text.chars().any(|c| c.is_alphanumeric()) {
-                return None;
-            }
-            if text.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
-                return None;
-            }
-            // Default unicode61 FTS matches whole tokens / prefixes. Use
-            // every alphanumeric token of the term as a prefix AND; this is
-            // a superset of the exact `contains_ci` verification below for
-            // word-shaped terms, and avoids indexing giant trigram tables.
-            let mut tokens = text
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|tok| !tok.is_empty())
-                .map(|tok| tok.to_lowercase())
-                .collect::<Vec<_>>();
-            if tokens.is_empty() {
-                return None;
-            }
-            // Short tokens (1-2 chars) are not useful FTS narrowers; if the
-            // whole term is short, fall back to the exact scan.
-            if tokens.iter().all(|t| t.chars().count() < 2) {
-                return None;
-            }
-            tokens.retain(|t| t.chars().count() >= 2);
-            for tok in tokens {
-                parts.push(format!("\"{}\"*", tok.replace('"', "\"\"")));
-            }
-        }
-        if parts.is_empty() {
-            Some(None)
-        } else {
-            Some(Some(parts.join(" AND ")))
-        }
-    }
-
     /// Search one fresh folder using only the index. Returns `None` when
     /// the query needs a feature the FTS index cannot narrow (regex/short
     /// terms), so the caller falls back to the Parquet scan.
     pub(crate) fn search_folder(
         &self,
+        store: &Store,
         folder: &str,
         q: &SearchQuery,
         tags: &HashMap<String, Vec<String>>,
         cap: usize,
         cancel: Option<&AtomicBool>,
     ) -> Option<StoreResult<(Vec<MessageMeta>, bool)>> {
-        let fts = Self::fts_expression(q)?;
-        Some(self.search_folder_inner(folder, q, tags, fts.as_deref(), cap, cancel))
+        Some(self.search_folder_inner(store, folder, q, tags, cap, cancel))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_folder_inner(
         &self,
+        store: &Store,
         folder: &str,
         q: &SearchQuery,
         tags: &HashMap<String, Vec<String>>,
-        fts: Option<&str>,
         cap: usize,
         cancel: Option<&AtomicBool>,
     ) -> StoreResult<(Vec<MessageMeta>, bool)> {
@@ -470,22 +426,13 @@ impl Gloda {
              m.from_addr, m.to_addr, m.cc_addr, m.subject, m.body, m.has_attachments \
              FROM msgtext m",
         );
-        if fts.is_some() {
-            sql.push_str(" JOIN gloda ON gloda.rowid = m.id");
-        }
         sql.push_str(" WHERE m.folder = ?");
-        if fts.is_some() {
-            sql.push_str(" AND gloda MATCH ?");
-        }
         sql.push_str(&filter_sql);
         sql.push_str(" ORDER BY COALESCE(m.date, m.internal_date, 0) DESC");
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
         bind.push(rusqlite::types::Value::Text(folder.to_string()));
-        if let Some(expr) = fts {
-            bind.push(rusqlite::types::Value::Text(expr.to_string()));
-        }
         for v in &filter_vals {
             bind.push(rusqlite::types::Value::Integer(*v));
         }
@@ -507,12 +454,15 @@ impl Gloda {
             let size: i64 = row.get(3)?;
             let date: Option<i64> = row.get(4)?;
             let internal_date: Option<i64> = row.get(5)?;
-            let message_id: Option<String> = row.get(6)?;
-            let from_addr: String = row.get(7)?;
-            let to_addr: String = row.get(8)?;
-            let cc_addr: String = row.get(9)?;
-            let subject: String = row.get(10)?;
-            let body: String = row.get(11)?;
+            let message_id = match row.get::<_, Option<Vec<u8>>>(6)? {
+                Some(b) => Some(Self::decrypt_field(store, b)?),
+                None => None,
+            };
+            let from_addr = Self::decrypt_field(store, row.get(7)?)?;
+            let to_addr = Self::decrypt_field(store, row.get(8)?)?;
+            let cc_addr = Self::decrypt_field(store, row.get(9)?)?;
+            let subject = Self::decrypt_field(store, row.get(10)?)?;
+            let body = Self::decrypt_field(store, row.get(11)?)?;
             let has_attachments: i64 = row.get(12)?;
             let msg_tags = tags.get(&key).cloned().unwrap_or_default();
             let mut view = Message {

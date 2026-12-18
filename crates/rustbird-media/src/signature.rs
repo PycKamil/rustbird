@@ -18,8 +18,6 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustbird_core::write_atomic;
-
 const LIBRARY_JSON: &str = "signatures.json";
 const LIBRARY_DIR: &str = "signatures";
 
@@ -127,9 +125,7 @@ pub fn decode_pdfjs_signature_raw(data: &[u8]) -> Result<SignatureDrawing, Strin
             let v = match buf_bytes {
                 1 => data[p] as i8 as i64,
                 2 => i16::from_le_bytes([data[p], data[p + 1]]) as i64,
-                _ => {
-                    i32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as i64
-                }
+                _ => i32::from_le_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]) as i64,
             };
             diffs.push(v);
         }
@@ -142,7 +138,7 @@ pub fn decode_pdfjs_signature_raw(data: &[u8]) -> Result<SignatureDrawing, Strin
             coords.push(prev + diffs[j]);
         }
         let mut pts = Vec::with_capacity(coords.len() / 2);
-        for pair in coords.chunks_exact(2) {
+        for pair in coords.as_chunks::<2>().0 {
             pts.push((pair[0] as f32, pair[1] as f32));
         }
         paths.push(pts);
@@ -197,9 +193,10 @@ fn trim_and_encode(img: image::RgbaImage, pad: u32) -> Result<Vec<u8>, String> {
 /// Rasterize a decoded drawing: contour drawings are filled closed paths,
 /// ink drawings are stroked polylines (round caps/joins).
 pub fn drawing_to_png(drawing: &SignatureDrawing) -> Result<Vec<u8>, String> {
-    let w = drawing.width.max(1) as u32;
-    let h = drawing.height.max(1) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| "pixmap allocation failed".to_string())?;
+    let w = drawing.width.max(1);
+    let h = drawing.height.max(1);
+    let mut pixmap =
+        tiny_skia::Pixmap::new(w, h).ok_or_else(|| "pixmap allocation failed".to_string())?;
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
@@ -255,26 +252,21 @@ pub fn drawing_to_png(drawing: &SignatureDrawing) -> Result<Vec<u8>, String> {
                 pb.line_to(x, y);
             }
             if let Some(p) = pb.finish() {
-                pixmap.stroke_path(
-                    &p,
-                    &paint,
-                    &stroke,
-                    tiny_skia::Transform::identity(),
-                    None,
-                );
+                pixmap.stroke_path(&p, &paint, &stroke, tiny_skia::Transform::identity(), None);
             }
         }
     }
     let data = pixmap.data();
     let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for (i, px) in data.chunks_exact(4).enumerate() {
+    for (i, px) in data.as_chunks::<4>().0.iter().enumerate() {
         let a = px[3];
         rgba[i * 4] = 0;
         rgba[i * 4 + 1] = 0;
         rgba[i * 4 + 2] = 0;
         rgba[i * 4 + 3] = a;
     }
-    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "image allocation failed".to_string())?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "image allocation failed".to_string())?;
     trim_and_encode(img, 8)
 }
 
@@ -332,7 +324,9 @@ fn signature_font_candidates() -> Vec<PathBuf> {
 
 /// Find a readable TTF/OTF font for typed signatures.
 pub fn find_signature_font() -> Option<PathBuf> {
-    signature_font_candidates().into_iter().find(|p| p.is_file())
+    signature_font_candidates()
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 /// Render typed text into a trimmed transparent-black-ink PNG.
@@ -344,7 +338,8 @@ pub fn render_typed_signature(text: &str) -> Result<Vec<u8>, String> {
     let path = find_signature_font().ok_or_else(|| {
         "No signature font found (set RUSTBIRD_SIGNATURE_FONT to a TTF/OTF file)".to_string()
     })?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read font {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("Cannot read font {}: {e}", path.display()))?;
     let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
         .map_err(|e| format!("Cannot parse font {}: {e}", path.display()))?;
     let px = 96.0f32;
@@ -412,7 +407,8 @@ pub fn rasterize_strokes(
     let scale = 2.0f32;
     let w = ((canvas_w * scale).ceil() as u32).max(1);
     let h = ((canvas_h * scale).ceil() as u32).max(1);
-    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or_else(|| "pixmap allocation failed".to_string())?;
+    let mut pixmap =
+        tiny_skia::Pixmap::new(w, h).ok_or_else(|| "pixmap allocation failed".to_string())?;
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(0, 0, 0, 255);
     paint.anti_alias = true;
@@ -428,11 +424,9 @@ pub fn rasterize_strokes(
             continue;
         }
         if s.len() == 1 {
-            if let Some(c) = tiny_skia::PathBuilder::from_circle(
-                s[0].0 * scale,
-                s[0].1 * scale,
-                1.5 * scale,
-            ) {
+            if let Some(c) =
+                tiny_skia::PathBuilder::from_circle(s[0].0 * scale, s[0].1 * scale, 1.5 * scale)
+            {
                 pixmap.fill_path(
                     &c,
                     &paint,
@@ -459,10 +453,11 @@ pub fn rasterize_strokes(
     }
     let data = pixmap.data();
     let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for (i, px) in data.chunks_exact(4).enumerate() {
+    for (i, px) in data.as_chunks::<4>().0.iter().enumerate() {
         rgba[i * 4 + 3] = px[3];
     }
-    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "image allocation failed".to_string())?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| "image allocation failed".to_string())?;
     trim_and_encode(img, 12)
 }
 
@@ -476,10 +471,7 @@ pub fn import_signature_image(path: &Path) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 {
         return Err("image is empty".into());
     }
-    let transparent_pixels = img
-        .pixels()
-        .filter(|p| p[3] < 250)
-        .count();
+    let transparent_pixels = img.pixels().filter(|p| p[3] < 250).count();
     let has_transparency = transparent_pixels > 0;
     // Estimate the paper brightness from the image border so off-white
     // scans (rather than just #ffffff) are removed cleanly.
@@ -539,7 +531,9 @@ pub fn import_signature_image(path: &Path) -> Result<Vec<u8>, String> {
     }
     // Keep very wide uploads reasonable while preserving aspect.
     if out.width() > 1200 {
-        let nh = ((out.height() as f32) * 1200.0 / out.width() as f32).round().max(1.0) as u32;
+        let nh = ((out.height() as f32) * 1200.0 / out.width() as f32)
+            .round()
+            .max(1.0) as u32;
         out = image::imageops::resize(&out, 1200, nh, image::imageops::FilterType::Lanczos3);
     }
     trim_and_encode(out, 8)
@@ -570,7 +564,7 @@ pub fn signature_path(profile_dir: &Path, sig: &SavedSignature) -> PathBuf {
 
 pub fn load_signatures(profile_dir: &Path) -> Vec<SavedSignature> {
     let p = signatures_path(profile_dir);
-    let Ok(bytes) = std::fs::read(&p) else {
+    let Ok(bytes) = rustbird_core::secure::read_profile_bytes(profile_dir, &p) else {
         return Vec::new();
     };
     serde_json::from_slice::<Vec<SavedSignature>>(&bytes).unwrap_or_default()
@@ -579,7 +573,13 @@ pub fn load_signatures(profile_dir: &Path) -> Vec<SavedSignature> {
 pub fn save_signatures(profile_dir: &Path, sigs: &[SavedSignature]) -> Result<(), String> {
     std::fs::create_dir_all(profile_dir).map_err(|e| e.to_string())?;
     let data = serde_json::to_vec_pretty(sigs).map_err(|e| e.to_string())?;
-    write_atomic(&signatures_path(profile_dir), &data).map_err(|e| e.to_string())
+    rustbird_core::secure::write_profile_bytes(
+        profile_dir,
+        &signatures_path(profile_dir),
+        &data,
+        true,
+    )
+    .map_err(|e| e.to_string())
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -624,7 +624,8 @@ pub fn add_signature(
     let id = new_signature_id(source);
     let file = format!("{id}.png");
     let path = signatures_dir(profile_dir).join(&file);
-    std::fs::write(&path, png).map_err(|e| e.to_string())?;
+    rustbird_core::secure::write_profile_bytes(profile_dir, &path, png, true)
+        .map_err(|e| e.to_string())?;
     let clean_name = name.trim();
     let sig = SavedSignature {
         id,
@@ -744,13 +745,16 @@ pub fn parse_thunderbird_signature_blob(blob: &[u8]) -> Option<ThunderbirdSignat
                 }
             }
             if i - start >= 40 {
-                candidates.push((i - start, String::from_utf8_lossy(&blob[start..i]).into_owned()));
+                candidates.push((
+                    i - start,
+                    String::from_utf8_lossy(&blob[start..i]).into_owned(),
+                ));
             }
         } else {
             i += 1;
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     for (_, cand) in candidates {
         if let Ok(drawing) = decode_pdfjs_signature(&cand) {
             return Some(ThunderbirdSignature {
@@ -781,20 +785,14 @@ pub fn read_thunderbird_signature_blobs(tb_profile_dir: &Path) -> Vec<Vec<u8>> {
     let mut dbs: Vec<PathBuf> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().and_then(|e| e.to_str()) == Some("sqlite")
-        })
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("sqlite"))
         .collect();
     dbs.sort();
     let mut out = Vec::new();
     for db in dbs {
         let n = TB_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "rustbird-tb-idb-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rustbird-tb-idb-{}-{}", std::process::id(), n));
         if std::fs::create_dir_all(&tmp_dir).is_err() {
             continue;
         }
@@ -859,10 +857,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Import saved PDF signatures from the given Thunderbird profile roots.
 /// Returns the number of newly added signatures.
-pub fn import_thunderbird_signatures_from_roots(
-    profile_dir: &Path,
-    roots: &[PathBuf],
-) -> usize {
+pub fn import_thunderbird_signatures_from_roots(profile_dir: &Path, roots: &[PathBuf]) -> usize {
     let mut added = 0usize;
     for root in roots {
         for blob in read_thunderbird_signature_blobs(root) {
@@ -964,7 +959,10 @@ mod tests {
         blob.extend_from_slice(FIXTURE_B64.as_bytes());
         blob.extend_from_slice(&[0x00, 0x00, 0x00]);
         let parsed = parse_thunderbird_signature_blob(&blob).unwrap();
-        assert_eq!(parsed.uuid.as_deref(), Some("bcdcc928-c670-4782-9c86-226f23c09bb1"));
+        assert_eq!(
+            parsed.uuid.as_deref(),
+            Some("bcdcc928-c670-4782-9c86-226f23c09bb1")
+        );
         assert_eq!(parsed.name, "Signature");
         assert_eq!((parsed.drawing.width, parsed.drawing.height), (488, 329));
         // Unrelated bytes do not parse.
@@ -1030,7 +1028,10 @@ mod tests {
         let added = import_thunderbird_signatures_from_roots(&dir, &roots);
         eprintln!("roots={} blobs={} added={}", roots.len(), blobs, added);
         if blobs > 0 {
-            assert!(added > 0, "found {blobs} Thunderbird signature blob(s) but imported none");
+            assert!(
+                added > 0,
+                "found {blobs} Thunderbird signature blob(s) but imported none"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

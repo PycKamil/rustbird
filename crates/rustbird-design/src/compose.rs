@@ -6,9 +6,11 @@
 //! recipient parsing). The window itself lives in main.rs; everything
 //! testable without a display is here.
 
+use rustbird_app::compose::valid_email_addr;
+pub use rustbird_app::compose::{parse_recipient, parse_recipient_list};
 use rustbird_core::*;
 use rustbird_store::Store;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A compose attachment held by reference, never by copied bytes:
@@ -54,6 +56,41 @@ impl ComposeAttachment {
         }
     }
 
+    /// Best-effort MIME type from the filename/extension.
+    pub fn content_type(&self) -> String {
+        let name = self.filename().unwrap_or("").to_ascii_lowercase();
+        if name.ends_with(".png") {
+            "image/png".into()
+        } else if name.ends_with(".jpg") || name.ends_with(".jpeg") {
+            "image/jpeg".into()
+        } else if name.ends_with(".gif") {
+            "image/gif".into()
+        } else if name.ends_with(".webp") {
+            "image/webp".into()
+        } else if name.ends_with(".bmp") {
+            "image/bmp".into()
+        } else if name.ends_with(".pdf") {
+            "application/pdf".into()
+        } else if name.ends_with(".txt") {
+            "text/plain".into()
+        } else if name.ends_with(".html") || name.ends_with(".htm") {
+            "text/html".into()
+        } else {
+            "application/octet-stream".into()
+        }
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.content_type().starts_with("image/")
+    }
+
+    pub fn file_path(&self) -> Option<&PathBuf> {
+        match self {
+            ComposeAttachment::File { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
     /// Materialize bytes for `build_message` (send/draft time only).
     pub fn resolve(&self, store: &Store) -> Result<Attachment, String> {
         match self {
@@ -86,23 +123,6 @@ pub const CUSTOM_FROM_INVALID: &str =
     "Enter a valid sender address (for example, Name <you@example.com>).";
 pub const CUSTOM_FROM_WARNING: &str =
     "Custom sender addresses may be rejected by your mail server, as Thunderbird warns.";
-pub const RECIPIENT_INVALID: &str =
-    "Enter a valid email address (for example, name@example.com).";
-
-fn valid_email_addr(email: &str) -> bool {
-    let email = email.trim();
-    let Some((local, domain)) = email.split_once('@') else {
-        return false;
-    };
-    !(local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || email.chars().any(|c| c.is_whitespace())
-        || email.starts_with('.')
-        || email.ends_with('.')
-        || domain.starts_with('.')
-        || domain.ends_with('.'))
-}
 
 /// Parse a Thunderbird-style custom From value (`address` or
 /// `Display Name <address>`) into exactly one mailbox.
@@ -128,56 +148,6 @@ pub fn parse_custom_sender(text: &str) -> Result<MailAddress, String> {
     Ok(a)
 }
 
-/// Parse one recipient (`address`, `Name <address>` or `Name address`).
-pub fn parse_recipient(text: &str) -> Result<MailAddress, String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
-        return Err(RECIPIENT_INVALID.into());
-    }
-    // Reject junk after a bare address, which `parse_address_list` would
-    // otherwise silently drop.
-    if !trimmed.contains('<') {
-        let toks: Vec<&str> = trimmed.split_whitespace().collect();
-        let Some(pos) = toks.iter().rposition(|t| t.contains('@')) else {
-            return Err(RECIPIENT_INVALID.into());
-        };
-        if pos + 1 != toks.len() {
-            return Err(RECIPIENT_INVALID.into());
-        }
-    }
-    let addrs = rustbird_mime::parse_address_list(trimmed);
-    if addrs.len() != 1 {
-        return Err(RECIPIENT_INVALID.into());
-    }
-    let a = addrs.into_iter().next().unwrap();
-    if !valid_email_addr(&a.email) {
-        return Err(RECIPIENT_INVALID.into());
-    }
-    if a.name
-        .as_deref()
-        .is_some_and(|n| n.contains('\r') || n.contains('\n'))
-    {
-        return Err(RECIPIENT_INVALID.into());
-    }
-    Ok(a)
-}
-
-/// Parse a comma/semicolon separated recipient list used by To/Cc/Bcc.
-pub fn parse_recipient_list(text: &str) -> Result<Vec<MailAddress>, String> {
-    let mut out = Vec::new();
-    for chunk in text.split(|c| c == ',' || c == ';') {
-        let chunk = chunk.trim();
-        if chunk.is_empty() {
-            continue;
-        }
-        out.push(parse_recipient(chunk)?);
-    }
-    if out.is_empty() {
-        return Err(RECIPIENT_INVALID.into());
-    }
-    Ok(out)
-}
-
 // ---------------------------------------------------------- body formatting
 
 /// Formatting operations offered by the compose toolbar. The body editor
@@ -194,6 +164,9 @@ pub enum BodyFormat {
     BulletList,
     NumberedList,
     Quote,
+    Link,
+    Indent,
+    Outdent,
     Clear,
 }
 
@@ -211,7 +184,11 @@ fn selection(text: &str, range: std::ops::Range<usize>) -> (usize, usize) {
     (start, end)
 }
 
-fn wrap_inline(text: &str, sel: std::ops::Range<usize>, marker: &str) -> (String, std::ops::Range<usize>) {
+fn wrap_inline(
+    text: &str,
+    sel: std::ops::Range<usize>,
+    marker: &str,
+) -> (String, std::ops::Range<usize>) {
     let (start, end) = selection(text, sel);
     let m = marker.len();
     let selected = &text[start..end];
@@ -324,8 +301,7 @@ fn apply_line_format(
         let cursor = start + prefix.len();
         return (out, cursor..cursor);
     }
-    let all =
-        |f: fn(&str) -> bool| !nonempty.is_empty() && nonempty.iter().all(|(_, r)| f(r));
+    let all = |f: fn(&str) -> bool| !nonempty.is_empty() && nonempty.iter().all(|(_, r)| f(r));
     let remove = match kind {
         0 => all(has_bullet_prefix),
         1 => all(has_ordered_prefix),
@@ -351,13 +327,22 @@ fn apply_line_format(
                 if remove {
                     out_lines.push(format!("{}{}", indent, strip_list_prefix(rest)));
                 } else {
-                    out_lines.push(format!("{}{}. {}", indent, counter, strip_list_prefix(rest)));
+                    out_lines.push(format!(
+                        "{}{}. {}",
+                        indent,
+                        counter,
+                        strip_list_prefix(rest)
+                    ));
                     counter += 1;
                 }
             }
             _ => {
                 if remove {
-                    out_lines.push(format!("{}{}", indent, rest.strip_prefix("> ").unwrap_or(rest)));
+                    out_lines.push(format!(
+                        "{}{}",
+                        indent,
+                        rest.strip_prefix("> ").unwrap_or(rest)
+                    ));
                 } else {
                     out_lines.push(format!("{}> {}", indent, rest));
                 }
@@ -381,8 +366,7 @@ pub fn strip_inline_markers(text: &str) -> String {
         let rest = &text[i..];
         let mut handled = false;
         for marker in ["**", "__", "~~", "*"] {
-            if rest.starts_with(marker) {
-                let after = &rest[marker.len()..];
+            if let Some(after) = rest.strip_prefix(marker) {
                 if let Some(end) = after.find(marker) {
                     if end > 0 {
                         let inner = &after[..end];
@@ -444,14 +428,34 @@ fn inline_html(text: &str) -> String {
     while i < text.len() {
         let rest = &text[i..];
         let mut handled = false;
+        if let Some(after) = rest.strip_prefix('[') {
+            if let Some(close_bracket) = after.find("](") {
+                let label = &after[..close_bracket];
+                let after_url = &after[close_bracket + 2..];
+                if let Some(close_paren) = after_url.find(')') {
+                    let url = &after_url[..close_paren];
+                    let safe = url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("mailto:");
+                    if safe {
+                        out.push_str("<a href=\"");
+                        out.push_str(&escape_html(url));
+                        out.push_str("\">");
+                        out.push_str(&inline_html(label));
+                        out.push_str("</a>");
+                        i += 1 + close_bracket + 2 + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
         for (marker, open, close) in [
             ("**", "<strong>", "</strong>"),
             ("__", "<u>", "</u>"),
             ("~~", "<s>", "</s>"),
             ("*", "<em>", "</em>"),
         ] {
-            if rest.starts_with(marker) {
-                let after = &rest[marker.len()..];
+            if let Some(after) = rest.strip_prefix(marker) {
                 if let Some(end) = after.find(marker) {
                     if end > 0 {
                         let inner = &after[..end];
@@ -572,6 +576,54 @@ pub fn body_to_plain(body: &str) -> String {
         .join("\n")
 }
 
+fn apply_indent(
+    text: &str,
+    sel: std::ops::Range<usize>,
+    outdent: bool,
+) -> (String, std::ops::Range<usize>) {
+    let (start, end) = line_bounds(text, sel);
+    let block = &text[start..end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        if outdent {
+            let trimmed = line
+                .strip_prefix("  ")
+                .or_else(|| line.strip_prefix('\t'))
+                .or_else(|| line.strip_prefix(' '))
+                .unwrap_or(line);
+            out_lines.push(trimmed.to_string());
+        } else if line.trim().is_empty() {
+            out_lines.push((*line).to_string());
+        } else {
+            out_lines.push(format!("  {}", line));
+        }
+    }
+    let new_block = out_lines.join("\n");
+    let mut out = String::with_capacity(text.len() - block.len() + new_block.len());
+    out.push_str(&text[..start]);
+    out.push_str(&new_block);
+    out.push_str(&text[end..]);
+    (out, start..(start + new_block.len()))
+}
+
+fn apply_link(text: &str, sel: std::ops::Range<usize>) -> (String, std::ops::Range<usize>) {
+    let (start, end) = selection(text, sel);
+    let label = if start == end {
+        "link text".to_string()
+    } else {
+        text[start..end].to_string()
+    };
+    let insertion = format!("[{}](https://)", label);
+    let mut out = String::with_capacity(text.len() + insertion.len());
+    out.push_str(&text[..start]);
+    out.push_str(&insertion);
+    out.push_str(&text[end..]);
+    // Select the placeholder URL so the user can type over it immediately.
+    let url_start = start + 1 + label.len() + 2;
+    (out, url_start..(url_start + 8))
+}
+
 /// Apply a formatting command to `text` and the current selection.
 pub fn apply_body_format(
     text: &str,
@@ -586,6 +638,9 @@ pub fn apply_body_format(
         BodyFormat::BulletList => apply_line_format(text, sel, 0),
         BodyFormat::NumberedList => apply_line_format(text, sel, 1),
         BodyFormat::Quote => apply_line_format(text, sel, 2),
+        BodyFormat::Link => apply_link(text, sel),
+        BodyFormat::Indent => apply_indent(text, sel, false),
+        BodyFormat::Outdent => apply_indent(text, sel, true),
         BodyFormat::Clear => {
             let (start, end) = line_bounds(text, sel);
             let block = &text[start..end];
@@ -601,6 +656,128 @@ pub fn apply_body_format(
             let new_end = start + cleared.len();
             (out, start..new_end)
         }
+    }
+}
+
+/// Formatting active at the cursor/selection, used to highlight toolbar
+/// buttons live while typing.
+pub fn active_formats(text: &str, sel: std::ops::Range<usize>) -> Vec<BodyFormat> {
+    let (start, end) = selection(text, sel);
+    let mut active = Vec::new();
+    for (fmt, marker) in [
+        (BodyFormat::Bold, "**"),
+        (BodyFormat::Underline, "__"),
+        (BodyFormat::Strike, "~~"),
+        (BodyFormat::Italic, "*"),
+    ] {
+        let m = marker.len();
+        let before = &text[..start];
+        let after = &text[end..];
+        let boundary = before.ends_with(marker) && after.starts_with(marker);
+        let inside = before.rfind(marker).is_some_and(|pos| {
+            let tail = &before[pos + m..];
+            tail.find(marker).is_none() && after.find(marker).is_some()
+        });
+        let selection_markers = end >= start + 2 * m
+            && text[start..].starts_with(marker)
+            && text[..end].ends_with(marker);
+        if boundary || inside || selection_markers {
+            active.push(fmt);
+        }
+    }
+    let (line_start, _) = line_bounds(text, start..start);
+    let line = text[line_start..].split('\n').next().unwrap_or("");
+    let (_, rest) = split_indent(line);
+    if has_bullet_prefix(rest) {
+        active.push(BodyFormat::BulletList);
+    }
+    if has_ordered_prefix(rest) {
+        active.push(BodyFormat::NumberedList);
+    }
+    if rest.starts_with("> ") {
+        active.push(BodyFormat::Quote);
+    }
+    active
+}
+
+pub fn autosave_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("compose-autosave.json")
+}
+
+/// Serializable autosave of an in-progress compose window, encrypted at
+/// rest with the profile key and restored on restart.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct DraftFile {
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub from_custom: bool,
+    #[serde(default)]
+    pub custom_from: String,
+    #[serde(default)]
+    pub to: String,
+    #[serde(default)]
+    pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
+    #[serde(default)]
+    pub show_bcc: bool,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub attachment_paths: Vec<String>,
+}
+
+impl DraftFile {
+    pub fn from_state(state: &ComposeState, profile_dir: &Path) -> Self {
+        let attachment_paths = state
+            .attachments
+            .iter()
+            .filter_map(|a| {
+                a.file_path().map(|p| {
+                    let p = p.strip_prefix(profile_dir).unwrap_or(p);
+                    p.to_string_lossy().into_owned()
+                })
+            })
+            .collect();
+        DraftFile {
+            account_id: state.account_id.clone(),
+            from_custom: state.from_custom,
+            custom_from: state.custom_from.clone(),
+            to: state.to.clone(),
+            cc: state.cc.clone(),
+            bcc: state.bcc.clone(),
+            show_bcc: state.show_bcc,
+            subject: state.subject.clone(),
+            body: state.body.clone(),
+            attachment_paths,
+        }
+    }
+
+    pub fn into_state(self, profile_dir: &Path) -> ComposeState {
+        let mut state = ComposeState::new(self.account_id);
+        state.from_custom = self.from_custom;
+        state.custom_from = self.custom_from;
+        state.to = self.to;
+        state.cc = self.cc;
+        state.bcc = self.bcc;
+        state.show_bcc = self.show_bcc;
+        state.subject = self.subject;
+        state.body = self.body;
+        for raw in self.attachment_paths {
+            let p = PathBuf::from(&raw);
+            let p = if p.is_absolute() {
+                p
+            } else {
+                profile_dir.join(p)
+            };
+            if p.is_file() {
+                let _ = state.add_file_attachment(p);
+            }
+        }
+        state
     }
 }
 
@@ -713,8 +890,67 @@ impl ComposeState {
             signature: account.signature.clone(),
         })
     }
-}
 
+    /// Add a file attachment, rejecting duplicates (same path or identical
+    /// filename + size) and folders with a friendly message.
+    pub fn add_file_attachment(&mut self, path: PathBuf) -> Result<(), String> {
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("Cannot attach {}: {}", path.display(), e))?;
+        if meta.is_dir() {
+            return Err(format!("Cannot attach folder {}", path.display()));
+        }
+        let duplicate = self.attachments.iter().any(|a| match a {
+            ComposeAttachment::File {
+                path: existing,
+                size,
+            } => {
+                existing == &path
+                    || (*size == meta.len() && existing.file_name() == path.file_name())
+            }
+            ComposeAttachment::Stored { filename, size, .. } => {
+                *size == meta.len()
+                    && filename.as_deref() == path.file_name().and_then(|s| s.to_str())
+            }
+            ComposeAttachment::Memory(m) => {
+                m.size() == meta.len()
+                    && m.filename.as_deref() == path.file_name().and_then(|s| s.to_str())
+            }
+        });
+        if duplicate {
+            return Err(format!(
+                "{} is already attached",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("That file")
+            ));
+        }
+        self.attachments.push(ComposeAttachment::from_path(path));
+        Ok(())
+    }
+
+    pub fn save_autosave(&self, profile_dir: &Path) -> Result<(), String> {
+        let draft = DraftFile::from_state(self, profile_dir);
+        let json = serde_json::to_vec_pretty(&draft).map_err(|e| e.to_string())?;
+        rustbird_core::secure::write_profile_bytes(
+            profile_dir,
+            &autosave_path(profile_dir),
+            &json,
+            true,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn load_autosave(profile_dir: &Path) -> Option<DraftFile> {
+        let bytes =
+            rustbird_core::secure::read_profile_bytes(profile_dir, &autosave_path(profile_dir))
+                .ok()?;
+        serde_json::from_slice::<DraftFile>(&bytes).ok()
+    }
+
+    pub fn clear_autosave(profile_dir: &Path) {
+        let _ = std::fs::remove_file(autosave_path(profile_dir));
+    }
+}
 fn quote_body(msg: &Message) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -938,9 +1174,12 @@ mod tests {
         assert_eq!(msg.from.email, "custom@example.com");
         let raw = rustbird_mime::build_message(&msg);
         let text = String::from_utf8_lossy(&raw);
-        assert!(text.contains("From: Custom Name <custom@example.com>"), "{text}");
+        assert!(
+            text.contains("From: Custom Name <custom@example.com>"),
+            "{text}"
+        );
         // The selected account still signs the message.
-        assert_eq!(msg.message_id.as_deref().is_some(), true);
+        assert!(msg.message_id.as_deref().is_some());
 
         s.custom_from = "Other <other@example.com>, extra@example.com".into();
         assert!(s.custom_from_error().is_some());
@@ -983,16 +1222,23 @@ mod tests {
         let (out, _) = apply_body_format("hi", 0..2, BodyFormat::Italic);
         assert_eq!(out, "*hi*");
 
-        let body = "**Bold** and *italic* with __underline__ and ~~strike~~\n\n- one\n- two\n\n> quoted";
+        let body =
+            "**Bold** and *italic* with __underline__ and ~~strike~~\n\n- one\n- two\n\n> quoted";
         let html = body_to_html(body);
         assert!(html.contains("<strong>Bold</strong>"), "{html}");
         assert!(html.contains("<em>italic</em>"), "{html}");
         assert!(html.contains("<u>underline</u>"), "{html}");
         assert!(html.contains("<s>strike</s>"), "{html}");
         assert!(html.contains("<ul><li>one</li><li>two</li></ul>"), "{html}");
-        assert!(html.contains("<blockquote><p>quoted</p></blockquote>"), "{html}");
+        assert!(
+            html.contains("<blockquote><p>quoted</p></blockquote>"),
+            "{html}"
+        );
         let plain = body_to_plain(body);
-        assert!(plain.contains("Bold and italic with underline and strike"), "{plain}");
+        assert!(
+            plain.contains("Bold and italic with underline and strike"),
+            "{plain}"
+        );
         assert!(plain.contains("> quoted"), "{plain}");
     }
 
@@ -1026,5 +1272,64 @@ mod tests {
         assert!(text.contains("multipart/alternative"), "{text}");
         assert!(text.contains("text/plain"), "{text}");
         assert!(text.contains("text/html"), "{text}");
+    }
+    #[test]
+    fn pasted_recipient_lists_and_quoted_names() {
+        let list =
+            parse_recipient_list("a@x.com, \"Doe, Jane\" <jane@y.com>; b@z.com\nc@w.com").unwrap();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[1].email, "jane@y.com");
+        assert_eq!(list[1].name.as_deref(), Some("Doe, Jane"));
+        let bare = parse_recipient_list("one@x.com two@y.com\nthree@z.com").unwrap();
+        assert_eq!(bare.len(), 3);
+        assert!(parse_recipient_list("bad-address").is_err());
+    }
+
+    #[test]
+    fn active_formatting_and_link_indent_helpers() {
+        let text = "hello **bold** world";
+        let _sel = 9..9; // inside **bold** (after "**bol"? index check approximate)
+        let pos = text.find("bold").unwrap() + 1;
+        let active = active_formats(text, pos..pos);
+        assert!(active.contains(&BodyFormat::Bold));
+        let (out, sel) = apply_body_format("click here", 6..10, BodyFormat::Link);
+        assert_eq!(out, "click [here](https://)");
+        assert_eq!(&out[sel], "https://");
+        let (out, _) = apply_body_format("one\ntwo", 0..7, BodyFormat::Indent);
+        assert_eq!(out, "  one\n  two");
+        let (out, _) = apply_body_format(&out, 0..11, BodyFormat::Outdent);
+        assert_eq!(out, "one\ntwo");
+        assert!(body_to_html("see [site](https://example.com)")
+            .contains("href=\"https://example.com\""));
+    }
+
+    #[test]
+    fn autosave_roundtrip_and_duplicate_attachment_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("rustbird-compose-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Mail")).unwrap();
+        let keyfile = rustbird_core::secure::encode_key_file(&[3u8; 32], &[4u8; 32]);
+        std::fs::write(dir.join("Mail").join(".rustbird-key"), keyfile).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let mut st = ComposeState::new("acct".into());
+        st.subject = "Draft subject".into();
+        st.body = "Draft body".into();
+        st.add_file_attachment(file.clone()).unwrap();
+        assert!(
+            st.add_file_attachment(file.clone()).is_err(),
+            "duplicate must be rejected"
+        );
+        st.save_autosave(&dir).unwrap();
+        let bytes = std::fs::read(dir.join("compose-autosave.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("Draft body"));
+        let restored = ComposeState::load_autosave(&dir).unwrap().into_state(&dir);
+        assert_eq!(restored.subject, "Draft subject");
+        assert_eq!(restored.body, "Draft body");
+        assert_eq!(restored.attachments.len(), 1);
+        ComposeState::clear_autosave(&dir);
+        assert!(!dir.join("compose-autosave.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

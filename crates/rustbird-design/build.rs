@@ -12,10 +12,7 @@ fn main() {
     {
         if std::env::var("TARGET").unwrap_or_default().contains("gnu") {
             let has_windres = std::env::var_os("PATH")
-                .map(|p| {
-                    std::env::split_paths(&p)
-                        .any(|d| d.join("windres.exe").is_file())
-                })
+                .map(|p| std::env::split_paths(&p).any(|d| d.join("windres.exe").is_file()))
                 .unwrap_or(false);
             if !has_windres {
                 for dir in [r"C:\msys64\mingw64\bin", r"C:\msys64\ucrt64\bin"] {

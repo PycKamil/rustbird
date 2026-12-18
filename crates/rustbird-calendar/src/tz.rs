@@ -411,7 +411,10 @@ fn parse_posix_tz(s: &str) -> Option<PosixTz> {
     let std_west = parse_posix_offset(b, &mut i)?;
     let std_east = -std_west;
     if i >= b.len() {
-        return Some(PosixTz { std_east, dst: None });
+        return Some(PosixTz {
+            std_east,
+            dst: None,
+        });
     }
     parse_posix_name(b, &mut i)?;
     let dst_east = if i < b.len() && b[i] != b',' {
@@ -420,7 +423,10 @@ fn parse_posix_tz(s: &str) -> Option<PosixTz> {
         std_east + 3600
     };
     if b.get(i) != Some(&b',') {
-        return Some(PosixTz { std_east, dst: None });
+        return Some(PosixTz {
+            std_east,
+            dst: None,
+        });
     }
     i += 1;
     let (start_rule, start_time) = parse_posix_rule(b, &mut i)?;
@@ -460,9 +466,7 @@ fn posix_rule_day(year: i64, rule: &PosixRule) -> i64 {
         PosixRule::Month(month, week, weekday) => {
             let first = rustbird_core::days_from_civil(year, *month, 1);
             let first_wday = (first + 4).rem_euclid(7);
-            let mut day = 1
-                + (*weekday as i64 - first_wday).rem_euclid(7)
-                + (*week as i64 - 1) * 7;
+            let mut day = 1 + (*weekday as i64 - first_wday).rem_euclid(7) + (*week as i64 - 1) * 7;
             let dim = days_in_month(year, *month);
             while day > dim {
                 day -= 7;
@@ -486,7 +490,8 @@ fn posix_offset_at(tz: &PosixTz, utc_ts: i64) -> Option<i32> {
     };
     // Approximate the local year and gather transitions around it so
     // southern-hemisphere seasons and year boundaries work.
-    let approx_year = rustbird_core::civil_from_days((utc_ts + tz.std_east as i64).div_euclid(86400)).0;
+    let approx_year =
+        rustbird_core::civil_from_days((utc_ts + tz.std_east as i64).div_euclid(86400)).0;
     let mut events: Vec<(i64, bool)> = Vec::with_capacity(6);
     for year in approx_year - 1..=approx_year + 1 {
         let start_local = posix_rule_day(year, start_rule) * 86400 + *start_time as i64;

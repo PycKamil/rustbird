@@ -43,6 +43,7 @@ pub fn send_message(
     msg: &ComposeMessage,
     raw: &[u8],
 ) -> AppResult<Sent> {
+    crate::backup::load_profile_env(profile_dir);
     let Some(smtp) = &account.smtp else {
         return Err(AppError::Msg(
             "account has no SMTP server configured".into(),

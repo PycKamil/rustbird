@@ -17,6 +17,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub mod filters;
+pub mod secure;
 pub mod spam;
 pub mod tags;
 pub mod threads;
@@ -240,26 +241,45 @@ pub fn special_folder(name: &str) -> Option<SpecialFolder> {
     let n = name.trim().to_lowercase();
     let leaf = n.rsplit('/').next().unwrap_or(&n);
     Some(match leaf {
-        "inbox" | "caixa de entrada" | "entrada" | "boîte de réception" | "posteingang"
+        "inbox"
+        | "caixa de entrada"
+        | "entrada"
+        | "boîte de réception"
+        | "posteingang"
         | "posta in arrivo" => SpecialFolder::Inbox,
-        "sent" | "sent items" | "sent mail" | "sent messages" | "correio enviado"
-        | "enviados" | "elementos enviados" | "messages envoyés" | "gesendet"
-        | "posta inviata" | "verzonden" => SpecialFolder::Sent,
+        "sent" | "sent items" | "sent mail" | "sent messages" | "correio enviado" | "enviados"
+        | "elementos enviados" | "messages envoyés" | "gesendet" | "posta inviata"
+        | "verzonden" => SpecialFolder::Sent,
         "drafts" | "draft" | "rascunhos" | "rascunho" | "borradores" | "brouillons"
         | "entwürfe" | "bozze" | "concepten" => SpecialFolder::Drafts,
-        "trash" | "deleted" | "deleted messages" | "deleted items" | "bin"
-        | "caixote do lixo" | "lixo" | "eliminados" | "papelera" | "corbeille"
-        | "éléments supprimés" | "papierkorb" | "gelöschte elemente" | "cestino"
+        "trash"
+        | "deleted"
+        | "deleted messages"
+        | "deleted items"
+        | "bin"
+        | "caixote do lixo"
+        | "lixo"
+        | "eliminados"
+        | "papelera"
+        | "corbeille"
+        | "éléments supprimés"
+        | "papierkorb"
+        | "gelöschte elemente"
+        | "cestino"
         | "prullenbak" => SpecialFolder::Trash,
-        "archive" | "archives" | "arquivo" | "arquivados" | "archivo" | "archivés"
-        | "archiv" | "archivio" | "archief" => SpecialFolder::Archive,
+        "archive" | "archives" | "arquivo" | "arquivados" | "archivo" | "archivés" | "archiv"
+        | "archivio" | "archief" => SpecialFolder::Archive,
         "junk" | "spam" | "correio não solicitado" | "indésirables" | "spamverdacht" => {
             SpecialFolder::Junk
         }
-        "outbox" | "unsent messages" | "caixa de saída" | "mensagens não enviadas"
-        | "bandeja de salida" | "boîte d'envoi" | "postausgang" | "posta in uscita" => {
-            SpecialFolder::Outbox
-        }
+        "outbox"
+        | "unsent messages"
+        | "caixa de saída"
+        | "mensagens não enviadas"
+        | "bandeja de salida"
+        | "boîte d'envoi"
+        | "postausgang"
+        | "posta in uscita" => SpecialFolder::Outbox,
         _ => return None,
     })
 }
@@ -515,8 +535,7 @@ impl OAuthProvider {
     /// IMAP/POP/SMTP hosts), defaulting to Google.
     pub fn for_host(host: &str) -> OAuthProvider {
         let h = host.trim().to_ascii_lowercase();
-        if h.ends_with("office365.com") || h.ends_with("outlook.com") || h.ends_with("office.com")
-        {
+        if h.ends_with("office365.com") || h.ends_with("outlook.com") || h.ends_with("office.com") {
             OAuthProvider::Microsoft
         } else {
             OAuthProvider::Google
@@ -934,7 +953,7 @@ impl Profile {
     }
     pub fn load(dir: &Path) -> Profile {
         let p = Self::accounts_path(dir);
-        let mut profile: Profile = match std::fs::read(&p) {
+        let mut profile: Profile = match secure::read_profile_bytes(dir, &p) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             Err(_) => Profile::default(),
         };
@@ -979,9 +998,11 @@ impl Profile {
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_atomic(
+        secure::write_profile_bytes(
+            dir,
             &Self::accounts_path(dir),
             &serde_json::to_vec_pretty(self).unwrap(),
+            true,
         )
     }
     pub fn account(&self, id_or_email: &str) -> Option<&Account> {
@@ -1146,10 +1167,7 @@ fn regex_match(pattern: &str, text: &str) -> bool {
 
 fn addr_contains_regex(addrs: &[MailAddress], pattern: &str) -> bool {
     addrs.iter().any(|a| {
-        regex_match(pattern, &a.email)
-            || a.name
-                .as_deref()
-                .is_some_and(|n| regex_match(pattern, n))
+        regex_match(pattern, &a.email) || a.name.as_deref().is_some_and(|n| regex_match(pattern, n))
     })
 }
 
@@ -1317,9 +1335,7 @@ impl SearchQuery {
             SearchTerm::To(s) => contains_ci(&m.to, s),
             SearchTerm::Subject(s) => contains_ci(&m.subject, s),
             SearchTerm::Regex(p) => {
-                regex_match(p, &m.subject)
-                    || regex_match(p, &m.from)
-                    || regex_match(p, &m.to)
+                regex_match(p, &m.subject) || regex_match(p, &m.from) || regex_match(p, &m.to)
             }
             SearchTerm::FromRegex(p) => regex_match(p, &m.from),
             SearchTerm::ToRegex(p) => regex_match(p, &m.to),
@@ -1458,16 +1474,18 @@ fn vcard_escape(s: &str) -> String {
 
 impl AddressBook {
     pub fn load(dir: &Path) -> AddressBook {
-        match std::fs::read(dir.join("addressbook.json")) {
+        match secure::read_profile_bytes(dir, &dir.join("addressbook.json")) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
             Err(_) => AddressBook::default(),
         }
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_atomic(
+        secure::write_profile_bytes(
+            dir,
             &dir.join("addressbook.json"),
             &serde_json::to_vec_pretty(self).unwrap(),
+            true,
         )
     }
     /// Insert or merge by case-insensitive email; falls back to name match.
@@ -1599,7 +1617,7 @@ pub struct Template {
 }
 
 pub fn load_templates(dir: &Path) -> Vec<Template> {
-    match std::fs::read(dir.join("templates.json")) {
+    match secure::read_profile_bytes(dir, &dir.join("templates.json")) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => Vec::new(),
     }
@@ -1607,9 +1625,11 @@ pub fn load_templates(dir: &Path) -> Vec<Template> {
 
 pub fn save_templates(dir: &Path, templates: &[Template]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    write_atomic(
+    secure::write_profile_bytes(
+        dir,
         &dir.join("templates.json"),
         &serde_json::to_vec_pretty(&templates).unwrap(),
+        true,
     )
 }
 
@@ -1634,7 +1654,7 @@ pub struct SavedSearches {
 
 impl SavedSearches {
     pub fn load(dir: &Path) -> SavedSearches {
-        match std::fs::read(dir.join("searches.json")) {
+        match secure::read_profile_bytes(dir, &dir.join("searches.json")) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
             Err(_) => SavedSearches::default(),
         }
@@ -1642,9 +1662,11 @@ impl SavedSearches {
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_atomic(
+        secure::write_profile_bytes(
+            dir,
             &dir.join("searches.json"),
             &serde_json::to_vec_pretty(self).unwrap(),
+            true,
         )
     }
 
@@ -1741,9 +1763,14 @@ mod tests {
             ..Default::default()
         };
         assert!(q.matches_meta(&m));
-        assert!(!SearchQuery::parse("tag:later").resolve_tags(&TagSet::default()).matches_meta(&m));
+        assert!(!SearchQuery::parse("tag:later")
+            .resolve_tags(&TagSet::default())
+            .matches_meta(&m));
         // A bare `tag:` is plain text, not an empty tag term.
-        assert_eq!(SearchQuery::parse("tag:").terms, vec![SearchTerm::Text("tag:".into())]);
+        assert_eq!(
+            SearchQuery::parse("tag:").terms,
+            vec![SearchTerm::Text("tag:".into())]
+        );
     }
 
     #[test]
@@ -1889,10 +1916,7 @@ mod tests {
             Some(SpecialFolder::Sent)
         );
         assert_eq!(special_folder("Spam"), Some(SpecialFolder::Junk));
-        assert_eq!(
-            special_folder("Correio enviado"),
-            Some(SpecialFolder::Sent)
-        );
+        assert_eq!(special_folder("Correio enviado"), Some(SpecialFolder::Sent));
         assert_eq!(
             special_folder("[Gmail]/Caixote do Lixo"),
             Some(SpecialFolder::Trash)

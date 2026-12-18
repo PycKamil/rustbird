@@ -916,10 +916,7 @@ fn build_ics_full(name: &str, events: &[CalendarEvent], tasks: &[CalendarTask]) 
         }
         if let Some(due) = t.due {
             if t.all_day {
-                lines.push(format!(
-                    "DUE;VALUE=DATE:{}",
-                    format_dt_value(due, true)
-                ));
+                lines.push(format!("DUE;VALUE=DATE:{}", format_dt_value(due, true)));
             } else {
                 lines.push(format!("DUE:{}", format_dt_value(due, false)));
             }
@@ -978,12 +975,14 @@ pub fn slugify(name: &str) -> String {
 
 /// One `.ics` file per calendar in `<profile_dir>/Calendars/`.
 pub struct CalendarStore {
+    profile_dir: PathBuf,
     dir: PathBuf,
 }
 
 impl CalendarStore {
     pub fn new(profile_dir: &Path) -> CalendarStore {
         CalendarStore {
+            profile_dir: profile_dir.to_path_buf(),
             dir: profile_dir.join("Calendars"),
         }
     }
@@ -995,19 +994,23 @@ impl CalendarStore {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().map(|e| e == "ics").unwrap_or(false) {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        if let Ok(parsed) = parse_ics(&text) {
-                            let id = path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "calendar".into());
-                            let name = parsed.name.clone().unwrap_or_else(|| id.clone());
-                            out.push(StoredCalendar {
-                                id,
-                                name,
-                                events: parsed.events,
-                                tasks: parsed.tasks,
-                            });
+                    if let Ok(bytes) =
+                        rustbird_core::secure::read_profile_bytes(&self.profile_dir, &path)
+                    {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            if let Ok(parsed) = parse_ics(&text) {
+                                let id = path
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "calendar".into());
+                                let name = parsed.name.clone().unwrap_or_else(|| id.clone());
+                                out.push(StoredCalendar {
+                                    id,
+                                    name,
+                                    events: parsed.events,
+                                    tasks: parsed.tasks,
+                                });
+                            }
                         }
                     }
                 }
@@ -1057,9 +1060,12 @@ impl CalendarStore {
 
     pub fn save(&self, cal: &StoredCalendar) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        std::fs::write(
-            self.path_for(&cal.id),
-            build_ics_full(&cal.name, &cal.events, &cal.tasks),
+        let text = build_ics_full(&cal.name, &cal.events, &cal.tasks);
+        rustbird_core::secure::write_profile_bytes(
+            &self.profile_dir,
+            &self.path_for(&cal.id),
+            text.as_bytes(),
+            true,
         )
         .map_err(|e| e.to_string())
     }

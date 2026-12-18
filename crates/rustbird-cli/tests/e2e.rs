@@ -214,10 +214,14 @@ fn full_cli_journey() {
             "RUSTBIRD_TEST_PW",
         ],
     );
-    // Password must never land in accounts.json.
-    let accounts = std::fs::read_to_string(prof.join("accounts.json")).unwrap();
+    // Password must never land in accounts.json (which is encrypted at rest).
+    let accounts_bytes =
+        rustbird_core::secure::read_profile_bytes(&prof, &prof.join("accounts.json")).unwrap();
+    let accounts = String::from_utf8(accounts_bytes).unwrap();
     assert!(!accounts.contains("hunter2"));
     assert!(accounts.contains("RUSTBIRD_TEST_PW"));
+    let raw_accounts = std::fs::read(prof.join("accounts.json")).unwrap();
+    assert!(!raw_accounts.windows(7).any(|w| w == b"hunter2"));
 
     // Draft compose + list
     let out = run_ok(
@@ -575,9 +579,9 @@ fn relogin_does_not_duplicate_mail() {
     );
     server2.join().unwrap();
 
-    let accounts: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(prof.join("accounts.json")).unwrap())
-            .unwrap();
+    let accounts_bytes =
+        rustbird_core::secure::read_profile_bytes(&prof, &prof.join("accounts.json")).unwrap();
+    let accounts: serde_json::Value = serde_json::from_slice(&accounts_bytes).unwrap();
     let list = accounts["accounts"].as_array().unwrap();
     assert_eq!(
         list.len(),

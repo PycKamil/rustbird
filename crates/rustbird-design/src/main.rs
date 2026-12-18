@@ -30,8 +30,8 @@ use gpui::{
     AnimationExt as _, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, ParentElement, PathBuilder, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, TaskExt, Window,
-    WindowBounds, WindowOptions,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, TaskExt, Window, WindowBounds,
+    WindowOptions,
 };
 use gpui_kit::assets::IconName as KitIcon;
 use gpui_kit::component::{
@@ -48,7 +48,7 @@ use rustbird_app::sync::{CalendarSync, SyncEvent, SyncOptions};
 use rustbird_calendar::{CalendarStore, StoredCalendar};
 use rustbird_core::*;
 use rustbird_media::{html_view, pdf, remote_images, signature};
-use rustbird_store::{Store, ThunderbirdMigration};
+use rustbird_store::{EncryptionScope, Store, ThunderbirdMigration};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -85,7 +85,11 @@ pub fn list_source_folders(store: &Store, sources: &[String]) -> Vec<MessageMeta
     out
 }
 
-pub fn search_source_folders(store: &Store, sources: &[String], q: &SearchQuery) -> Vec<MessageMeta> {
+pub fn search_source_folders(
+    store: &Store,
+    sources: &[String],
+    q: &SearchQuery,
+) -> Vec<MessageMeta> {
     let mut out = Vec::new();
     for src in sources {
         out.extend(store.search_folder(src, q).unwrap_or_default());
@@ -109,15 +113,12 @@ pub fn search_source_folders_cancellable(
             truncated = true;
             break;
         }
-        match store.search_folder_cancellable(src, q, cancel) {
-            Ok(mut metas) => {
-                if out.len() + metas.len() > cap {
-                    truncated = true;
-                    metas.truncate(cap.saturating_sub(out.len()));
-                }
-                out.extend(metas);
+        if let Ok(mut metas) = store.search_folder_cancellable(src, q, cancel) {
+            if out.len() + metas.len() > cap {
+                truncated = true;
+                metas.truncate(cap.saturating_sub(out.len()));
             }
-            Err(_) => {}
+            out.extend(metas);
         }
     }
     out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
@@ -168,7 +169,11 @@ pub fn run_async_dialog<T, V>(
     })
     .detach();
 }
-pub fn spawn_startup_load(store: Store, profile_dir: PathBuf, folder: String) -> Receiver<StartupData> {
+pub fn spawn_startup_load(
+    store: Store,
+    profile_dir: PathBuf,
+    folder: String,
+) -> Receiver<StartupData> {
     let (tx, rx) = channel();
     thread::spawn(move || {
         let migration = store.migrate_thunderbird().unwrap_or_default();
@@ -242,6 +247,10 @@ pub struct PendingResult {
     pub text: String,
     pub new_mail: Vec<(String, usize)>,
     pub notify: bool,
+    pub sync_account: Option<String>,
+    pub sync_errors: Vec<(String, String)>,
+    pub attempted_accounts: Vec<String>,
+    pub details: Vec<String>,
 }
 
 pub struct ReadingCache {
@@ -266,14 +275,40 @@ pub struct RemoteImagesState {
 
 pub type LoadedMessage = (String, String, Result<Message, String>);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum SortKey {
+    #[default]
     Date,
     From,
     Subject,
     Size,
     Read,
     Star,
+}
+
+impl SortKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SortKey::Date => "date",
+            SortKey::From => "from",
+            SortKey::Subject => "subject",
+            SortKey::Size => "size",
+            SortKey::Read => "read",
+            SortKey::Star => "star",
+        }
+    }
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> SortKey {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "from" => SortKey::From,
+            "subject" => SortKey::Subject,
+            "size" => SortKey::Size,
+            "read" => SortKey::Read,
+            "star" => SortKey::Star,
+            _ => SortKey::Date,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,11 +395,7 @@ fn pdf_preview_size(ed: &PdfEditorState) -> (f32, f32) {
 
 /// Fit a normalized placement rectangle to the signature's aspect ratio,
 /// keeping its center and width where possible.
-fn pdf_fit_placement(
-    rect: [f32; 4],
-    sig_dims: (u32, u32),
-    geom: &pdf::PageGeometry,
-) -> [f32; 4] {
+fn pdf_fit_placement(rect: [f32; 4], sig_dims: (u32, u32), geom: &pdf::PageGeometry) -> [f32; 4] {
     let (sw, sh) = sig_dims;
     if sw == 0 || sh == 0 {
         return rect;
@@ -467,6 +498,7 @@ pub struct DesignApp {
     pub show_about: bool,
     pub backup_key_popup: Option<String>,
     pub backup_import_pending: Option<PathBuf>,
+    pub backup_rekey_path: Option<PathBuf>,
     pub backup_key: String,
     pub mcp_server: Option<rustbird_mcp::HttpServer>,
     /// Saved PDF signature library (`<profile>/signatures.json`).
@@ -513,6 +545,17 @@ pub struct DesignApp {
     pub quick_content_ids: HashSet<String>,
     pub quick_loading: bool,
     pub gloda_reconciling: Arc<AtomicBool>,
+    pub sync_errors: HashMap<String, String>,
+    pub sync_details: Vec<String>,
+    pub last_account_test: HashMap<String, String>,
+    pub show_sync_details: bool,
+    pub show_key_rotation: bool,
+    pub key_scope: Option<EncryptionScope>,
+    pub key_scope_rx: Option<Receiver<EncryptionScope>>,
+    pub rotation_progress: Option<Arc<rustbird_store::KeyRotationProgress>>,
+    pub key_export_note: Option<String>,
+    pub startup_notice: Option<String>,
+    pub layout_dirty: bool,
     pub idle_rx: Option<Receiver<()>>,
     pub startup_rx: Option<Receiver<StartupData>>,
     pub message_rx: Option<Receiver<LoadedMessage>>,
@@ -557,19 +600,46 @@ impl DesignApp {
         cx: &mut Context<Self>,
         startup_rx: Option<Receiver<StartupData>>,
     ) -> DesignApp {
+        let store = Store::new(profile_dir.join("Mail"));
         load_profile_env(&profile_dir);
+        rustbird_core::secure::encrypt_known_profile_files(&profile_dir);
         let settings = GuiSettings::load(&profile_dir);
+        let initial_sort = SortKey::from_str(&settings.sort_key);
+        let initial_folder = if settings.selected_folder.trim().is_empty() {
+            FOLDER_INBOX.to_string()
+        } else {
+            settings.selected_folder.clone()
+        };
+        let initial_account = settings.selected_account_id.clone();
+        let initial_threaded = settings.threaded;
+        let initial_sort_asc = settings.sort_asc;
+        let initial_collapsed_threads: HashSet<String> =
+            settings.collapsed_threads.iter().cloned().collect();
+        let initial_collapsed_accounts: HashSet<String> =
+            settings.collapsed_accounts.iter().cloned().collect();
         let folder_width = settings.folder_width.clamp(160.0, 420.0);
         let list_width = settings.list_width.clamp(260.0, 760.0);
         let col_from = settings.col_from.clamp(40.0, 600.0);
         let col_subject = settings.col_subject.clamp(40.0, 600.0);
         let col_date = settings.col_date.clamp(40.0, 600.0);
         let col_size = settings.col_size.clamp(40.0, 600.0);
-        let store = Store::new(profile_dir.join("Mail"));
         store.set_encryption_mode(settings.encryption_mode());
         store.set_storage_format(settings.storage_format);
         let _ = store.init();
-        let profile = Profile::load(&profile_dir);
+        let mut profile = Profile::load(&profile_dir);
+        let cred_report = rustbird_app::thunderbird_creds::auto_import_missing_credentials(
+            &profile_dir,
+            &mut profile,
+        );
+        let startup_notice = if cred_report.accounts_updated > 0 {
+            load_profile_env(&profile_dir);
+            Some(format!(
+                "Imported Thunderbird sign-ins: {}",
+                cred_report.summary()
+            ))
+        } else {
+            None
+        };
         let saved_searches = SavedSearches::load(&profile_dir);
         let address_book = AddressBook::load(&profile_dir);
         let calendars = {
@@ -590,9 +660,9 @@ impl DesignApp {
             profile,
             address_book,
             folders: Vec::new(),
-            selected_folder: FOLDER_INBOX.to_string(),
-            selected_account: None,
-            collapsed_accounts: HashSet::new(),
+            selected_folder: initial_folder,
+            selected_account: initial_account,
+            collapsed_accounts: initial_collapsed_accounts,
             saved_searches,
             selected_search: None,
             metas: Vec::new(),
@@ -603,10 +673,10 @@ impl DesignApp {
             filter_unread: false,
             filter_starred: false,
             filter_attachments: false,
-            sort_key: SortKey::Date,
-            sort_asc: false,
-            threaded: false,
-            collapsed_threads: HashSet::new(),
+            sort_key: initial_sort,
+            sort_asc: initial_sort_asc,
+            threaded: initial_threaded,
+            collapsed_threads: initial_collapsed_threads,
             status: "Loading…".to_string(),
             hovered_link: None,
             view: AppView::Mail,
@@ -630,6 +700,7 @@ impl DesignApp {
             show_about: false,
             backup_key_popup: None,
             backup_import_pending: None,
+            backup_rekey_path: None,
             backup_key: String::new(),
             mcp_server: None,
             signatures,
@@ -674,6 +745,17 @@ impl DesignApp {
             quick_content_ids: HashSet::new(),
             quick_loading: false,
             gloda_reconciling: Arc::new(AtomicBool::new(false)),
+            sync_errors: HashMap::new(),
+            sync_details: Vec::new(),
+            last_account_test: HashMap::new(),
+            show_sync_details: false,
+            show_key_rotation: false,
+            key_scope: None,
+            key_scope_rx: None,
+            rotation_progress: None,
+            key_export_note: None,
+            startup_notice,
+            layout_dirty: false,
             idle_rx: None,
             startup_rx: None,
             message_rx: None,
@@ -704,6 +786,33 @@ impl DesignApp {
             cal_scroll: ScrollHandle::new(),
             cal_scroll_pending: std::cell::Cell::new(true),
         };
+        // Restore saved scroll offsets for the mail panes.
+        if let Some(saved) = app.settings.window_bounds {
+            let _ = saved;
+        }
+        if app.settings.folder_scroll_y != 0.0 {
+            app.folder_scroll
+                .set_offset(point(px(0.0), px(app.settings.folder_scroll_y)));
+        }
+        if app.settings.list_scroll_y != 0.0 {
+            app.list_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(app.settings.list_scroll_y)));
+        }
+        if app.settings.cal_scroll_y != 0.0 {
+            app.cal_scroll
+                .set_offset(point(px(0.0), px(app.settings.cal_scroll_y)));
+        }
+        if app.settings.overlay_scroll_y != 0.0 {
+            app.overlay_scroll
+                .set_offset(point(px(0.0), px(app.settings.overlay_scroll_y)));
+        }
+        if app.settings.account_scroll_y != 0.0 {
+            app.account_scroll
+                .set_offset(point(px(0.0), px(app.settings.account_scroll_y)));
+        }
         app.start_startup_load(cx, startup_rx);
         app.restart_sync_timer(cx);
         app.start_compose_watcher(cx);
@@ -713,7 +822,11 @@ impl DesignApp {
         app
     }
 
-    pub fn start_startup_load(&mut self, cx: &mut Context<Self>, rx: Option<Receiver<StartupData>>) {
+    pub fn start_startup_load(
+        &mut self,
+        cx: &mut Context<Self>,
+        rx: Option<Receiver<StartupData>>,
+    ) {
         self.startup_rx = Some(rx.unwrap_or_else(|| {
             spawn_startup_load(
                 self.store.clone(),
@@ -729,12 +842,16 @@ impl DesignApp {
         if self.idle_rx.is_some() || !self.settings.idle_watch_enabled {
             return;
         }
-        if !self.profile.accounts.iter().any(|a| a.imap.is_some()) {
+        load_profile_env(&self.profile_dir);
+        let mut profile = self.profile.clone();
+        profile.accounts.retain(|a| {
+            a.imap.is_some() && rustbird_app::accounts::has_usable_credentials(&self.profile_dir, a)
+        });
+        if profile.accounts.is_empty() {
             return;
         }
         let (tx, rx) = channel();
         let dir = self.profile_dir.clone();
-        let profile = self.profile.clone();
         thread::spawn(move || rustbird_app::sync::watch_imap(&dir, &profile, tx));
         self.idle_rx = Some(rx);
     }
@@ -762,31 +879,33 @@ impl DesignApp {
     pub fn start_compose_watcher(&mut self, cx: &mut Context<Self>) {
         let dirty = self.compose_dirty.clone();
         let status = self.compose_status.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(400))
-                    .await;
-                let alive = this
-                    .update(cx, |app, cx| {
-                        if let Ok(mut slot) = status.lock() {
-                            if let Some(s) = slot.take() {
-                                app.set_status(s);
-                                cx.notify();
-                            }
-                        }
-                        if dirty.swap(false, Ordering::SeqCst) {
-                            app.profile = Profile::load(&app.profile_dir);
-                            app.refresh_folders();
-                            app.refresh_messages();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let alive = this
+                .update(cx, |app, cx| {
+                    if let Ok(mut slot) = status.lock() {
+                        if let Some(s) = slot.take() {
+                            app.set_status(s);
                             cx.notify();
                         }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    break;
-                }
+                    }
+                    if dirty.swap(false, Ordering::SeqCst) {
+                        app.profile = Profile::load(&app.profile_dir);
+                        app.refresh_folders();
+                        app.refresh_messages();
+                        cx.notify();
+                    }
+                    if app.capture_view_state() || app.layout_dirty {
+                        app.layout_dirty = false;
+                        app.settings.save(&app.profile_dir);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
             }
         })
         .detach();
@@ -799,25 +918,23 @@ impl DesignApp {
         if minutes == 0 {
             return;
         }
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(u64::from(minutes) * 60))
-                    .await;
-                let alive = this
-                    .update(cx, |app, cx| {
-                        if app.sync_timer_gen != gen {
-                            return false;
-                        }
-                        if app.pending.is_none() && !app.profile.accounts.is_empty() {
-                            app.start_sync(cx, true);
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !alive {
-                    break;
-                }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(u64::from(minutes) * 60))
+                .await;
+            let alive = this
+                .update(cx, |app, cx| {
+                    if app.sync_timer_gen != gen {
+                        return false;
+                    }
+                    if app.pending.is_none() && !app.profile.accounts.is_empty() {
+                        app.start_sync(cx, true);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
             }
         })
         .detach();
@@ -839,16 +956,98 @@ impl DesignApp {
         self.applied_mode = None;
     }
 
+    /// Capture live pane/column widths, selection, sort/thread state and
+    /// scroll offsets into settings. Returns true when anything changed.
+    pub fn capture_view_state(&mut self) -> bool {
+        let mut changed = false;
+        let mut set_f32 = |slot: &mut f32, value: f32| {
+            if (*slot - value).abs() > 0.5 {
+                *slot = value;
+                changed = true;
+            }
+        };
+        set_f32(&mut self.settings.folder_width, self.folder_width);
+        set_f32(&mut self.settings.list_width, self.list_width);
+        set_f32(&mut self.settings.col_from, self.col_from);
+        set_f32(&mut self.settings.col_subject, self.col_subject);
+        set_f32(&mut self.settings.col_date, self.col_date);
+        set_f32(&mut self.settings.col_size, self.col_size);
+        let folder_scroll = self.folder_scroll.offset().y.as_f32();
+        set_f32(&mut self.settings.folder_scroll_y, folder_scroll);
+        let list_scroll = self.list_scroll.0.borrow().base_handle.offset().y.as_f32();
+        set_f32(&mut self.settings.list_scroll_y, list_scroll);
+        let reading_scroll = self.reading_scroll.offset().y.as_f32();
+        set_f32(&mut self.settings.reading_scroll_y, reading_scroll);
+        let cal_scroll = self.cal_scroll.offset().y.as_f32();
+        set_f32(&mut self.settings.cal_scroll_y, cal_scroll);
+        let overlay_scroll = self.overlay_scroll.offset().y.as_f32();
+        set_f32(&mut self.settings.overlay_scroll_y, overlay_scroll);
+        let account_scroll = self.account_scroll.offset().y.as_f32();
+        set_f32(&mut self.settings.account_scroll_y, account_scroll);
+        let sort = self.sort_key.as_str().to_string();
+        if self.settings.sort_key != sort {
+            self.settings.sort_key = sort;
+            changed = true;
+        }
+        if self.settings.sort_asc != self.sort_asc {
+            self.settings.sort_asc = self.sort_asc;
+            changed = true;
+        }
+        if self.settings.threaded != self.threaded {
+            self.settings.threaded = self.threaded;
+            changed = true;
+        }
+        let collapsed_threads: Vec<String> = self.collapsed_threads.iter().cloned().collect();
+        if self.settings.collapsed_threads != collapsed_threads {
+            self.settings.collapsed_threads = collapsed_threads;
+            changed = true;
+        }
+        let collapsed_accounts: Vec<String> = self.collapsed_accounts.iter().cloned().collect();
+        if self.settings.collapsed_accounts != collapsed_accounts {
+            self.settings.collapsed_accounts = collapsed_accounts;
+            changed = true;
+        }
+        if self.settings.selected_account_id != self.selected_account {
+            self.settings.selected_account_id = self.selected_account.clone();
+            changed = true;
+        }
+        if self.settings.selected_folder != self.selected_folder {
+            self.settings.selected_folder = self.selected_folder.clone();
+            changed = true;
+        }
+        if self.settings.selected_message_id != self.selected_id {
+            self.settings.selected_message_id = self.selected_id.clone();
+            changed = true;
+        }
+        changed
+    }
+
     /// Mirror the current pane/column widths into settings and save them so
     /// mail layout changes survive tab switches and app restarts.
     pub fn persist_layout(&mut self) {
-        self.settings.folder_width = self.folder_width;
-        self.settings.list_width = self.list_width;
-        self.settings.col_from = self.col_from;
-        self.settings.col_subject = self.col_subject;
-        self.settings.col_date = self.col_date;
-        self.settings.col_size = self.col_size;
+        self.capture_view_state();
+        self.layout_dirty = false;
         self.settings.save(&self.profile_dir);
+    }
+
+    pub fn reset_layout(&mut self, columns_only: bool) {
+        if columns_only {
+            self.settings.reset_columns();
+        } else {
+            self.settings.reset_layout();
+        }
+        self.folder_width = self.settings.folder_width.clamp(160.0, 420.0);
+        self.list_width = self.settings.list_width.clamp(260.0, 760.0);
+        self.col_from = self.settings.col_from;
+        self.col_subject = self.settings.col_subject;
+        self.col_date = self.settings.col_date;
+        self.col_size = self.settings.col_size;
+        self.persist_layout();
+        self.set_status(if columns_only {
+            "Column widths reset"
+        } else {
+            "Mail layout reset"
+        });
     }
 
     pub fn set_status(&mut self, s: impl Into<String>) {
@@ -1554,7 +1753,26 @@ impl DesignApp {
             self.set_status("Add an account first (Settings → Accounts)");
             return;
         }
-        let state = ComposeState::new(self.default_account_id());
+        let account_id = self.default_account_id();
+        let state = match ComposeState::load_autosave(&self.profile_dir) {
+            Some(saved) => {
+                let mut state = saved.into_state(&self.profile_dir);
+                if state.account_id.is_empty()
+                    || !self
+                        .profile
+                        .accounts
+                        .iter()
+                        .any(|a| a.id == state.account_id)
+                {
+                    state.account_id = account_id;
+                }
+                if let Ok(mut slot) = self.compose_status.lock() {
+                    *slot = Some("Restored autosaved draft".to_string());
+                }
+                state
+            }
+            None => ComposeState::new(account_id),
+        };
         compose_window::open_compose_window(
             self.profile_dir.clone(),
             self.store.clone(),
@@ -1601,23 +1819,52 @@ impl DesignApp {
         self.compose_windows += 1;
     }
 
-    /// Roll the at-rest store key: every message row in every folder is
-    /// re-encrypted under a fresh key, then the key file is swapped.
-    pub fn rotate_encryption_key(&mut self, cx: &mut Context<Self>) {
+    /// Open the key-rotation confirmation/progress dialog after measuring the
+    /// store scope in the background.
+    pub fn open_key_rotation_dialog(&mut self, cx: &mut Context<Self>) {
         if self.pending.is_some() {
+            self.set_status("Wait for the current operation to finish");
             return;
         }
         self.dismiss_menus();
         self.show_move_menu = false;
         self.show_about = false;
         self.confirm_delete = false;
+        self.show_sync_details = false;
+        self.show_key_rotation = true;
+        self.key_scope = None;
+        let store = self.store.clone();
+        let (tx, rx) = channel::<EncryptionScope>();
+        self.key_scope_rx = Some(rx);
+        thread::spawn(move || {
+            let scope = store.encryption_scope().unwrap_or_default();
+            let _ = tx.send(scope);
+        });
+        self.set_status("Measuring the mail store before rotating the key...");
+        self.start_poll(cx);
+    }
+
+    /// Trigger envelope rotation (`rewrite = false`, fast key rewrap) or the
+    /// full per-folder re-encryption/repair pass (`rewrite = true`).
+    pub fn start_rotate_encryption_key(&mut self, rewrite: bool, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.show_key_rotation = false;
+        self.dismiss_menus();
+        let progress = Arc::new(rustbird_store::KeyRotationProgress::default());
+        self.rotation_progress = Some(progress.clone());
         let (tx, rx) = channel::<PendingResult>();
         let store = self.store.clone();
         thread::spawn(move || {
-            let text = match store.rotate_key() {
+            let text = match store.rotate_key_with_progress(rewrite, Some(progress)) {
+                Ok(rot) if rot.envelope_only => format!(
+                    "OK: Encryption key rotated: master key rewrapped for {} folder(s) in {} ms (no mail rewritten)",
+                    rot.folders, rot.duration_ms
+                ),
                 Ok(rot) => format!(
-                    "OK: Encryption key rolled; re-encrypted {} message(s) in {} folder(s)",
-                    rot.messages, rot.folders
+                    "OK: Re-encrypted {} message(s) across {} folder(s) ({} bytes) in {} ms",
+                    rot.messages, rot.folders, rot.bytes, rot.duration_ms
                 ),
                 Err(e) => format!("ERR: Key rotation failed: {}", e),
             };
@@ -1625,22 +1872,224 @@ impl DesignApp {
                 text,
                 new_mail: Vec::new(),
                 notify: false,
+                sync_account: None,
+                sync_errors: Vec::new(),
+                attempted_accounts: Vec::new(),
+                details: Vec::new(),
             });
         });
         self.pending = Some(rx);
         self.pending_label = "Rotating key.".to_string();
-        self.set_status("Rolling encryption key and re-encrypting all mail...");
+        self.set_status(if rewrite {
+            "Re-encrypting every folder with a fresh key..."
+        } else {
+            "Rotating the encryption key (rewrapping data key)..."
+        });
         self.start_poll(cx);
     }
 
+    pub fn rotate_encryption_key(&mut self, cx: &mut Context<Self>) {
+        self.open_key_rotation_dialog(cx);
+    }
+
+    /// Save a recovery copy of the profile key material (master + wrapped
+    /// data key) to a user-chosen location.
+    pub fn export_recovery_key(&mut self, cx: &mut Context<Self>) {
+        let key_text = self.store.export_recovery_key();
+        let key_path = self.store.key_path();
+        run_async_dialog(
+            cx,
+            move || -> Option<(PathBuf, String, PathBuf)> {
+                let path = rfd::FileDialog::new()
+                    .set_title("Export Rustbird recovery key")
+                    .set_file_name("rustbird-recovery-key.txt")
+                    .add_filter("Rustbird recovery key", &["txt", "key"])
+                    .save_file()?;
+                match std::fs::write(&path, key_text.as_bytes()) {
+                    Ok(()) => {
+                        rustbird_core::secure::restrict_file_permissions(&path);
+                        Some((path, key_text, key_path))
+                    }
+                    Err(_) => None,
+                }
+            },
+            |app, result, cx| {
+                if let Some((path, _, key_path)) = result {
+                    app.key_export_note = Some(path.to_string_lossy().into_owned());
+                    app.set_status(format!(
+                        "Recovery key exported to {} - keep it offline; losing both this and {} loses encrypted mail",
+                        path.display(),
+                        key_path.display()
+                    ));
+                } else {
+                    app.set_status("Recovery key export failed or was cancelled");
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Confirm/scope overlay for key rotation.
+    pub fn key_rotation_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        let mode = self.store.encryption_mode();
+        let mode_label = match mode {
+            EncryptionMode::None => "None (plain text)",
+            EncryptionMode::Aes128Gcm => "AES-128-GCM",
+            EncryptionMode::Aes256Gcm => "AES-256-GCM",
+        };
+        let last = self.store.last_rotation();
+        let last_text = match last {
+            Some(m) => {
+                let when = rustbird_mime::format_date(m.last_rotated);
+                format!(
+                    "Last rotated {} ({})",
+                    when,
+                    if m.kind == "rewrite" {
+                        "full rewrite"
+                    } else {
+                        "envelope"
+                    }
+                )
+            }
+            None => "No key rotation recorded yet".to_string(),
+        };
+        let scope_text = match self.key_scope {
+            Some(scope) => format!(
+                "{} folder(s), {} message(s), {} stored",
+                scope.folders,
+                scope.messages,
+                fmt_size(scope.bytes)
+            ),
+            None => "Measuring store scope...".to_string(),
+        };
+        let warning = "Losing Mail/.rustbird-key makes encrypted mail and saved profile data unrecoverable. Export a recovery key and keep it offline.";
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_6()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.fg)
+                    .child("Encryption key rotation"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(format!("Current encryption: {mode_label}")),
+            )
+            .child(div().text_xs().text_color(p.fg).child(scope_text))
+            .child(div().text_xs().text_color(p.muted).child(last_text))
+            .child(
+                div()
+                    .rounded_md()
+                    .bg(p.soft)
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("Fast rotation generates a fresh master key and rewraps the data key: no mail is rewritten and disk usage does not double. Full rewrite generates a brand-new data key and re-encrypts every folder (useful for repair/migration); existing files are backed up until the swap succeeds."),
+            )
+            .child(
+                div()
+                    .rounded_md()
+                    .bg(p.danger_bg)
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(p.danger)
+                    .child(warning),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.button(
+                        "key-rotate-fast",
+                        "Rotate key (fast)",
+                        BtnStyle::Primary,
+                        self.pending.is_none(),
+                        cx,
+                        |app, cx| app.start_rotate_encryption_key(false, cx),
+                    ))
+                    .child(self.button(
+                        "key-rotate-rewrite",
+                        "Full re-encrypt & repair",
+                        BtnStyle::Normal,
+                        self.pending.is_none(),
+                        cx,
+                        |app, cx| app.start_rotate_encryption_key(true, cx),
+                    ))
+                    .child(self.button(
+                        "key-rotate-export",
+                        "Export recovery key...",
+                        BtnStyle::Normal,
+                        self.pending.is_none(),
+                        cx,
+                        |app, cx| app.export_recovery_key(cx),
+                    ))
+                    .child(self.button(
+                        "key-rotate-cancel",
+                        "Cancel",
+                        BtnStyle::Normal,
+                        true,
+                        cx,
+                        |app, _cx| {
+                            app.show_key_rotation = false;
+                            app.key_scope_rx = None;
+                            app.set_status("Key rotation cancelled");
+                        },
+                    )),
+            );
+        div()
+            .id("key-rotation-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.45))
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(560.0))
+                    .max_w(gpui::relative(0.92))
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_2xl()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
     pub fn start_sync(&mut self, cx: &mut Context<Self>, notify: bool) {
+        self.start_sync_for(None, cx, notify);
+    }
+
+    pub fn start_sync_for(
+        &mut self,
+        only_accounts: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+        notify: bool,
+    ) {
         if self.pending.is_some() {
             return;
         }
         load_profile_env(&self.profile_dir);
         if self.profile.accounts.is_empty() {
             self.view = AppView::Settings;
-            self.set_status("No accounts configured — add one in Settings");
+            self.set_status("No accounts configured - add one in Settings");
             return;
         }
         let (tx, rx) = channel::<PendingResult>();
@@ -1652,41 +2101,285 @@ impl DesignApp {
                 calendar: CalendarSync::OAuthAccounts,
                 ..SyncOptions::default()
             };
+            let accounts: Vec<Account> = match &only_accounts {
+                Some(ids) => profile
+                    .accounts
+                    .iter()
+                    .filter(|a| ids.iter().any(|id| id == &a.id))
+                    .cloned()
+                    .collect(),
+                None => profile.accounts.clone(),
+            };
+            let attempted_accounts: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
             let mut parts: Vec<String> = Vec::new();
+            let mut details: Vec<String> = Vec::new();
             let mut new_mail: Vec<(String, usize)> = Vec::new();
-            let result = rustbird_app::sync::sync_accounts(
-                &store,
-                &dir,
-                &profile.accounts,
-                &opts,
-                &mut |ev| {
-                    parts.push(ev.to_string());
-                    if let SyncEvent::Mail { account, new, .. } = ev {
-                        if *new > 0 {
-                            new_mail.push((account.clone(), *new));
+            let mut sync_errors: Vec<(String, String)> = Vec::new();
+            let result =
+                rustbird_app::sync::sync_accounts(&store, &dir, &accounts, &opts, &mut |ev| {
+                    let line = ev.to_string();
+                    parts.push(line.clone());
+                    details.push(line);
+                    match ev {
+                        SyncEvent::Mail { account, new, .. } => {
+                            if *new > 0 {
+                                new_mail.push((account.clone(), *new));
+                            }
                         }
+                        SyncEvent::Error { account, error } => {
+                            sync_errors.push((account.clone(), error.clone()));
+                        }
+                        _ => {}
                     }
-                },
-            );
+                });
             let text = match result {
+                Ok(_) if parts.is_empty() => {
+                    "OK: Sync complete (no servers configured)".to_string()
+                }
+                Ok(_) => format!("OK: {}", parts.join(" · ")),
                 Err(e) if !parts.is_empty() => format!("{} · ERR: {}", parts.join(" · "), e),
                 Err(e) => format!("ERR: {}", e),
-                Ok(_) if parts.is_empty() => {
-                    "ERR: no servers configured for any account".to_string()
-                }
-                Ok(_) => parts.join(" · "),
             };
             let _ = std::fs::write(dir.join("last-sync.log"), &text);
             let _ = tx.send(PendingResult {
                 text,
                 new_mail,
                 notify,
+                sync_account: None,
+                sync_errors,
+                attempted_accounts,
+                details,
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Get Messages…".to_string();
-        self.set_status("Syncing…");
+        self.pending_label = "Get Messages.".to_string();
+        self.set_status("Syncing.");
         self.start_poll(cx);
+    }
+
+    /// Jump from a folder-pane/status error indicator to the account
+    /// settings where the problem can be fixed.
+    pub fn open_account_problem(&mut self, account_id: Option<&str>, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        self.confirm_delete = false;
+        self.show_about = false;
+        self.show_key_rotation = false;
+        self.show_sync_details = false;
+        self.view = AppView::Settings;
+        self.settings_section = SettingsSection::Accounts;
+        let mut chosen_id: Option<String> = account_id.map(str::to_string);
+        if chosen_id.is_none() {
+            chosen_id = self.sync_errors.keys().next().cloned();
+        }
+        if let Some(id) = chosen_id.clone() {
+            self.edit_account(&id);
+            let state = self
+                .profile
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| rustbird_app::accounts::account_auth_state(&self.profile_dir, a));
+            let provider = self
+                .profile
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(rustbird_app::thunderbird_creds::account_oauth_provider);
+            let error_text = self
+                .sync_errors
+                .get(&id)
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let auth_issue = matches!(
+                state,
+                Some(rustbird_app::accounts::AuthState::OAuthRequired)
+                    | Some(rustbird_app::accounts::AuthState::PasswordMissing)
+                    | Some(rustbird_app::accounts::AuthState::AppPasswordRequired)
+            ) || error_text.contains("password")
+                || error_text.contains("oauth")
+                || error_text.contains("sign-in")
+                || error_text.contains("credential")
+                || error_text.contains("authentication")
+                || error_text.contains("login");
+            let email = self
+                .profile
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.email.clone())
+                .unwrap_or_else(|| id.clone());
+            if auth_issue && provider.is_some() {
+                self.set_status(format!(
+                    "Sign in to fix {} - opening browser sign-in...",
+                    email
+                ));
+                self.start_oauth_signin(cx);
+            } else if auth_issue {
+                self.focus_request = Some(FieldId::AcctPassword);
+                self.set_status(format!(
+                    "Enter a password for {} (saved to encrypted .env) and click Test login",
+                    email
+                ));
+            }
+        }
+        self.blur_fields();
+        if self.focus_request.is_some() {
+            self.blur_request = false;
+        }
+        cx.notify();
+    }
+
+    /// Explicitly re-import Thunderbird saved sign-ins (passwords + OAuth
+    /// refresh tokens), overwriting existing Rustbird credentials.
+    pub fn import_thunderbird_credentials(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let dir = self.profile_dir.clone();
+        run_async_dialog(
+            cx,
+            move || {
+                let roots = rustbird_core::discover_thunderbird_profile_dirs();
+                let mut profile = Profile::load(&dir);
+                let report = rustbird_app::thunderbird_creds::import_credentials_from_roots(
+                    &dir,
+                    &mut profile,
+                    &roots,
+                    true,
+                );
+                (profile, report)
+            },
+            |app, (profile, report), cx| {
+                app.profile = profile;
+                load_profile_env(&app.profile_dir);
+                app.sync_errors.clear();
+                app.last_account_test.clear();
+                app.refresh_folders();
+                app.refresh_messages();
+                if report.accounts_updated > 0 {
+                    app.set_status(format!(
+                        "Imported Thunderbird sign-ins: {} - syncing now",
+                        report.summary()
+                    ));
+                    app.start_sync(cx, false);
+                } else {
+                    app.set_status(format!("Thunderbird sign-in import: {}", report.summary()));
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub fn retry_failed_accounts(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.sync_errors.keys().cloned().collect();
+        if ids.is_empty() {
+            self.set_status("No failed accounts to retry");
+            return;
+        }
+        self.start_sync_for(Some(ids), cx, false);
+    }
+
+    /// Modal listing per-account sync errors and the last sync log lines.
+    pub fn sync_details_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        let mut body = div().flex().flex_col().gap_2().p_5().child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.fg)
+                .child("Sync details"),
+        );
+        if self.sync_errors.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("No per-account sync failures recorded."),
+            );
+        } else {
+            for (acc, err) in &self.sync_errors {
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .rounded_md()
+                        .bg(p.danger_bg)
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.danger)
+                                .child(acc.clone()),
+                        )
+                        .child(div().text_xs().text_color(p.danger).child(err.clone())),
+                );
+            }
+        }
+        if !self.sync_details.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.muted)
+                    .child("Last sync log"),
+            );
+            for line in self.sync_details.iter().rev().take(12) {
+                body = body.child(div().text_xs().text_color(p.muted).child(line.clone()));
+            }
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .pt(px(4.0))
+                .child(self.button(
+                    "sync-details-retry",
+                    "Retry failed accounts",
+                    BtnStyle::Primary,
+                    !self.sync_errors.is_empty() && self.pending.is_none(),
+                    cx,
+                    |app, cx| {
+                        app.show_sync_details = false;
+                        app.retry_failed_accounts(cx);
+                    },
+                ))
+                .child(self.button(
+                    "sync-details-close",
+                    "Close",
+                    BtnStyle::Normal,
+                    true,
+                    cx,
+                    |app, _cx| app.show_sync_details = false,
+                )),
+        );
+        div()
+            .id("sync-details-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.45))
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("sync-details-card")
+                    .w(px(620.0))
+                    .max_h(px(480.0))
+                    .overflow_y_scroll()
+                    .rounded_lg()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .shadow_2xl()
+                    .child(body),
+            )
+            .into_any_element()
     }
 
     pub fn poll_pending(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1724,7 +2417,11 @@ impl DesignApp {
             let metas = data.metas;
             self.folders = data.folders;
             self.calendars = data.calendars;
-            if !self.calendars.iter().any(|c| c.id == self.selected_calendar) {
+            if !self
+                .calendars
+                .iter()
+                .any(|c| c.id == self.selected_calendar)
+            {
                 self.selected_calendar = self
                     .calendars
                     .first()
@@ -1750,12 +2447,26 @@ impl DesignApp {
                     self.refresh_messages();
                 }
             }
+            if self.selected_id.is_none() {
+                if let Some(saved_id) = self.settings.selected_message_id.clone() {
+                    if self.metas.iter().any(|m| m.id == saved_id) {
+                        self.selected_id = Some(saved_id);
+                        self.load_selected(false);
+                        let y = self.settings.reading_scroll_y;
+                        if y != 0.0 {
+                            self.reading_scroll.set_offset(point(px(0.0), px(y)));
+                        }
+                    }
+                }
+            }
             if data.migration.messages > 0 {
                 self.set_status(format!(
                     "Migrated {} message(s) from {} Thunderbird folder(s)",
                     data.migration.messages,
                     data.migration.folders.len()
                 ));
+            } else if let Some(notice) = self.startup_notice.take() {
+                self.set_status(format!("{} · Ready", notice));
             } else if self.status == "Loading…" {
                 self.set_status("Ready");
             }
@@ -1856,6 +2567,22 @@ impl DesignApp {
             }
             return true;
         }
+        if let Some(rx) = &self.key_scope_rx {
+            match rx.try_recv() {
+                Ok(scope) => {
+                    self.key_scope = Some(scope);
+                    self.key_scope_rx = None;
+                    self.set_status("Review the key rotation scope, then choose an action.");
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.key_scope = Some(EncryptionScope::default());
+                    self.key_scope_rx = None;
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let Some(rx) = &self.pending else {
             return false;
         };
@@ -1863,28 +2590,48 @@ impl DesignApp {
             Ok(res) => {
                 self.pending = None;
                 self.pending_label.clear();
+                self.rotation_progress = None;
+                if !res.attempted_accounts.is_empty() || !res.details.is_empty() {
+                    for acc in &res.attempted_accounts {
+                        self.sync_errors.remove(acc);
+                        self.last_account_test.remove(acc);
+                    }
+                    for (acc, err) in &res.sync_errors {
+                        self.sync_errors.insert(acc.clone(), err.clone());
+                        self.last_account_test
+                            .insert(acc.clone(), format!("Sync failed: {}", err));
+                    }
+                    if !res.details.is_empty() {
+                        self.sync_details = res.details.clone();
+                    }
+                }
+                let is_ok = res.text.starts_with("OK:");
                 if let Some(rest) = res.text.strip_prefix("OK:") {
                     self.set_status(rest.trim().to_string());
-                    self.profile = Profile::load(&self.profile_dir);
-                    self.refresh_folders();
-                    self.refresh_messages();
-                    self.kick_gloda_reconcile();
+                    if !res.attempted_accounts.is_empty() {
+                        self.profile = Profile::load(&self.profile_dir);
+                        self.refresh_folders();
+                        self.refresh_messages();
+                        self.kick_gloda_reconcile();
+                    }
                 } else {
-                    let err = res
-                        .text
-                        .strip_prefix("ERR:")
-                        .unwrap_or(&res.text)
-                        .trim()
-                        .to_string();
+                    let raw = res.text.strip_prefix("ERR:").unwrap_or(&res.text);
+                    let err = raw.split(" ERR:").last().unwrap_or(raw).trim().to_string();
                     self.set_status(format!("Failed: {}", err));
                 }
                 let _ = res.new_mail;
                 let _ = res.notify;
+                if is_ok {
+                    if let Some(account_id) = res.sync_account {
+                        self.start_sync_for(Some(vec![account_id]), cx, false);
+                    }
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
                 self.pending_label.clear();
+                self.rotation_progress = None;
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
@@ -1906,12 +2653,14 @@ impl DesignApp {
                             && app.quick_rx.is_none()
                             && app.startup_rx.is_none()
                             && app.idle_rx.is_none()
-                            && app.message_rx.is_none();
+                            && app.message_rx.is_none()
+                            && app.key_scope_rx.is_none();
                         let fast = app.pending.is_some()
                             || app.search_rx.is_some()
                             || app.quick_rx.is_some()
                             || app.startup_rx.is_some()
-                            || app.message_rx.is_some();
+                            || app.message_rx.is_some()
+                            || app.key_scope_rx.is_some();
                         (done, fast)
                     })
                     .unwrap_or((true, false));
@@ -1955,9 +2704,12 @@ impl DesignApp {
             || self.folder_delete_target.is_some()
             || self.backup_key_popup.is_some()
             || self.backup_import_pending.is_some()
+            || self.backup_rekey_path.is_some()
             || self.show_move_menu
             || self.show_about
             || self.show_event_editor
+            || self.show_key_rotation
+            || self.show_sync_details
     }
 
     pub fn switch_view(&mut self, view: AppView) {
@@ -2000,6 +2752,7 @@ impl DesignApp {
             FieldId::SmtpHost => &self.account_form.smtp_host,
             FieldId::SmtpUser => &self.account_form.smtp_user,
             FieldId::PasswordEnv => &self.account_form.password_env,
+            FieldId::AcctPassword => &self.account_form.password,
             FieldId::OauthClientId => &self.account_form.oauth_client_id,
             FieldId::OauthSecretEnv => &self.account_form.oauth_secret_env,
             FieldId::ExcludeFolders => &self.account_form.exclude_folders,
@@ -2037,6 +2790,7 @@ impl DesignApp {
             FieldId::SmtpHost => &mut self.account_form.smtp_host,
             FieldId::SmtpUser => &mut self.account_form.smtp_user,
             FieldId::PasswordEnv => &mut self.account_form.password_env,
+            FieldId::AcctPassword => &mut self.account_form.password,
             FieldId::OauthClientId => &mut self.account_form.oauth_client_id,
             FieldId::OauthSecretEnv => &mut self.account_form.oauth_secret_env,
             FieldId::ExcludeFolders => &mut self.account_form.exclude_folders,
@@ -2049,7 +2803,7 @@ impl DesignApp {
     }
 
     pub fn init_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        const MAIN_FIELDS: [FieldId; 33] = [
+        const MAIN_FIELDS: [FieldId; 34] = [
             FieldId::Search,
             FieldId::QuickFilter,
             FieldId::AddrSearch,
@@ -2074,6 +2828,7 @@ impl DesignApp {
             FieldId::SmtpHost,
             FieldId::SmtpUser,
             FieldId::PasswordEnv,
+            FieldId::AcctPassword,
             FieldId::OauthClientId,
             FieldId::OauthSecretEnv,
             FieldId::ExcludeFolders,
@@ -2091,6 +2846,9 @@ impl DesignApp {
                     .placeholder(field.placeholder())
                     .default_value(value)
             });
+            if field == FieldId::AcctPassword {
+                state.update(cx, |s, cx| s.set_masked(true, window, cx));
+            }
             let sub = cx.subscribe(&state, move |app, state, ev: &InputEvent, cx| {
                 match ev {
                     InputEvent::Change => {
@@ -2158,12 +2916,7 @@ impl DesignApp {
         } else if field == FieldId::QuickFilter {
             self.start_quick_filter_search(cx);
         } else if field == FieldId::BackupKey {
-            if let Some(path) = self.backup_import_pending.take() {
-                let key = self.backup_key.trim().to_string();
-                if !key.is_empty() {
-                    self.backup_import_path(path, Some(key), cx);
-                }
-            }
+            self.submit_backup_key(cx);
         }
         cx.notify();
     }
@@ -2413,11 +3166,7 @@ impl DesignApp {
                         }
                         Err(_) => Vec::new(),
                     },
-                    None => match store.search_all_cancellable(
-                        &q,
-                        SEARCH_RESULT_CAP,
-                        &cancel,
-                    ) {
+                    None => match store.search_all_cancellable(&q, SEARCH_RESULT_CAP, &cancel) {
                         Ok((m, t)) => {
                             truncated = t;
                             m
@@ -2564,7 +3313,10 @@ impl DesignApp {
                     return;
                 }
                 if ed.signing {
-                    if ed.selected_sig.is_some() || ed.stamp_preview.is_some() || ed.sig_png.is_some() {
+                    if ed.selected_sig.is_some()
+                        || ed.stamp_preview.is_some()
+                        || ed.sig_png.is_some()
+                    {
                         ed.selected_sig = None;
                         ed.stamp_preview = None;
                         ed.sig_png = None;
@@ -2608,9 +3360,7 @@ impl DesignApp {
             }
             return;
         }
-        if self.context_menu.is_some()
-            || self.folder_menu.is_some()
-            || self.reading_menu.is_some()
+        if self.context_menu.is_some() || self.folder_menu.is_some() || self.reading_menu.is_some()
         {
             self.dismiss_menus();
             cx.notify();
@@ -2831,7 +3581,7 @@ impl DesignApp {
             return;
         };
         let path = signature::signature_path(&self.profile_dir, &sig);
-        let png = match std::fs::read(&path) {
+        let png = match rustbird_core::secure::read_profile_bytes(&self.profile_dir, &path) {
             Ok(p) => p,
             Err(e) => {
                 if let Some(ed) = self.pdf_editor.as_mut() {
@@ -2945,17 +3695,12 @@ impl DesignApp {
             cx,
             move || {
                 let roots = discover_thunderbird_profile_dirs();
-                let mut added = signature::import_thunderbird_signatures_from_roots(
-                    &profile_dir,
-                    &roots,
-                );
+                let mut added =
+                    signature::import_thunderbird_signatures_from_roots(&profile_dir, &roots);
                 if added == 0 {
-                    let Some(dir) = rfd::FileDialog::new()
+                    let dir = rfd::FileDialog::new()
                         .set_title("Choose a Thunderbird profile folder")
-                        .pick_folder()
-                    else {
-                        return None;
-                    };
+                        .pick_folder()?;
                     let mut roots = vec![dir.clone()];
                     if let Ok(rd) = std::fs::read_dir(&dir) {
                         for entry in rd.flatten() {
@@ -2965,10 +3710,8 @@ impl DesignApp {
                             }
                         }
                     }
-                    added += signature::import_thunderbird_signatures_from_roots(
-                        &profile_dir,
-                        &roots,
-                    );
+                    added +=
+                        signature::import_thunderbird_signatures_from_roots(&profile_dir, &roots);
                 }
                 Some(added)
             },
@@ -3304,13 +4047,7 @@ impl DesignApp {
                     }
                 },
             ))
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(20.0))
-                    .mx(px(4.0))
-                    .bg(p.border),
-            )
+            .child(div().w(px(1.0)).h(px(20.0)).mx(px(4.0)).bg(p.border))
             .child(self.icon_button_compact(
                 "pdf-zoom-out",
                 KitIcon::ZoomOut,
@@ -3356,13 +4093,7 @@ impl DesignApp {
                     }
                 },
             ))
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(20.0))
-                    .mx(px(4.0))
-                    .bg(p.border),
-            )
+            .child(div().w(px(1.0)).h(px(20.0)).mx(px(4.0)).bg(p.border))
             .child(self.small_button(
                 "pdf-download",
                 "Download",
@@ -3401,13 +4132,7 @@ impl DesignApp {
                     },
                 )
             })
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h(px(20.0))
-                    .mx(px(4.0))
-                    .bg(p.border),
-            )
+            .child(div().w(px(1.0)).h(px(20.0)).mx(px(4.0)).bg(p.border))
             .child(self.icon_button_compact(
                 "pdf-close",
                 KitIcon::X,
@@ -3548,12 +4273,7 @@ impl DesignApp {
 
         let body = if signing {
             // Right sidebar: saved signatures + create controls.
-            let mut sig_list = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.0))
-                .w_full();
+            let mut sig_list = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
             if self.signatures.is_empty() {
                 sig_list = sig_list.child(
                     div()
@@ -3751,13 +4471,16 @@ impl DesignApp {
                                 cx.notify();
                             }
                         }))
-                        .on_mouse_up(MouseButton::Left, cx.listener(|app, _ev, _w, cx| {
-                            if app.pdf_editor.as_ref().is_some_and(|e| e.drawing) {
-                                cx.stop_propagation();
-                                app.pdf_draw_end();
-                                cx.notify();
-                            }
-                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|app, _ev, _w, cx| {
+                                if app.pdf_editor.as_ref().is_some_and(|e| e.drawing) {
+                                    cx.stop_propagation();
+                                    app.pdf_draw_end();
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .child(draw_canvas);
                     div()
                         .flex()
@@ -3830,7 +4553,11 @@ impl DesignApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Icon::new(KitIcon::Upload).size(px(14.0)).text_color(p.accent)),
+                                .child(
+                                    Icon::new(KitIcon::Upload)
+                                        .size(px(14.0))
+                                        .text_color(p.accent),
+                                ),
                         )
                         .child(
                             div()
@@ -3880,7 +4607,11 @@ impl DesignApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Icon::new(KitIcon::Import).size(px(14.0)).text_color(p.muted)),
+                                .child(
+                                    Icon::new(KitIcon::Import)
+                                        .size(px(14.0))
+                                        .text_color(p.muted),
+                                ),
                         )
                         .child(
                             div()
@@ -3908,7 +4639,8 @@ impl DesignApp {
                         .child(image_card)
                         .child(tb_card)
                         .into_any_element()
-                }                PdfSigMode::Library => div()
+                }
+                PdfSigMode::Library => div()
                     .text_xs()
                     .text_color(p.muted)
                     .child("Select a saved signature above, then drag it on the page.")
@@ -4180,7 +4912,11 @@ impl DesignApp {
                                     cx.notify();
                                 }),
                             )
-                            .child(Icon::new(KitIcon::Maximize2).size(px(12.0)).text_color(p.muted)),
+                            .child(
+                                Icon::new(KitIcon::Maximize2)
+                                    .size(px(12.0))
+                                    .text_color(p.muted),
+                            ),
                     ),
             )
             .into_any_element()
@@ -4261,15 +4997,10 @@ impl DesignApp {
                     .text_color(p.fg)
                     .child("Delete this folder?"),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(format!(
-                        "Folder \"{}\" and all messages in it will be deleted.",
-                        name
-                    )),
-            )
+            .child(div().text_sm().text_color(p.muted).child(format!(
+                "Folder \"{}\" and all messages in it will be deleted.",
+                name
+            )))
             .child(
                 div()
                     .flex()
@@ -4446,9 +5177,11 @@ impl DesignApp {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
-            .child(self.ctx_item("ctx-reply", KitIcon::Reply, "Reply", cx, |app, cx| {
-                app.compose_reply(false, cx)
-            }))
+            .child(
+                self.ctx_item("ctx-reply", KitIcon::Reply, "Reply", cx, |app, cx| {
+                    app.compose_reply(false, cx)
+                }),
+            )
             .child(self.ctx_item(
                 "ctx-reply-all",
                 KitIcon::ReplyAll,
@@ -4456,24 +5189,30 @@ impl DesignApp {
                 cx,
                 |app, cx| app.compose_reply(true, cx),
             ))
-            .child(self.ctx_item(
-                "ctx-forward",
-                KitIcon::Forward,
-                "Forward",
-                cx,
-                |app, cx| app.compose_forward(cx),
-            ))
+            .child(
+                self.ctx_item("ctx-forward", KitIcon::Forward, "Forward", cx, |app, cx| {
+                    app.compose_forward(cx)
+                }),
+            )
             .child(sep())
             .child(self.ctx_item(
                 "ctx-read",
-                if unread { KitIcon::MailOpen } else { KitIcon::Mail },
+                if unread {
+                    KitIcon::MailOpen
+                } else {
+                    KitIcon::Mail
+                },
                 if unread { "Mark Read" } else { "Mark Unread" },
                 cx,
                 |app, _cx| app.act_selected("read"),
             ))
             .child(self.ctx_item(
                 "ctx-star",
-                if flagged { KitIcon::StarOff } else { KitIcon::Star },
+                if flagged {
+                    KitIcon::StarOff
+                } else {
+                    KitIcon::Star
+                },
                 if flagged { "Remove Star" } else { "Star" },
                 cx,
                 |app, _cx| app.act_selected("flag"),
@@ -4485,13 +5224,11 @@ impl DesignApp {
                 cx,
                 |app, _cx| app.act_selected("archive"),
             ))
-            .child(self.ctx_item(
-                "ctx-move",
-                KitIcon::Folder,
-                "Move To…",
-                cx,
-                |app, _cx| app.show_move_menu = true,
-            ))
+            .child(
+                self.ctx_item("ctx-move", KitIcon::Folder, "Move To…", cx, |app, _cx| {
+                    app.show_move_menu = true
+                }),
+            )
             .child(self.ctx_item(
                 "ctx-save-eml",
                 KitIcon::Download,
@@ -4500,19 +5237,15 @@ impl DesignApp {
                 |app, cx| app.save_message_eml(cx),
             ))
             .child(sep())
-            .child(self.ctx_item(
-                "ctx-delete",
-                KitIcon::Trash,
-                "Delete",
-                cx,
-                |app, _cx| {
+            .child(
+                self.ctx_item("ctx-delete", KitIcon::Trash, "Delete", cx, |app, _cx| {
                     if app.settings.confirm_delete {
                         app.confirm_delete = true;
                     } else {
                         app.act_selected("delete");
                     }
-                },
-            ));
+                }),
+            );
         div()
             .id("ctx-backdrop")
             .absolute()
@@ -4536,36 +5269,42 @@ impl DesignApp {
             .into_any_element()
     }
 
-    fn folder_menu_layer(&self, state: FolderMenuState, cx: &mut Context<Self>) -> gpui::AnyElement {
+    #[allow(clippy::type_complexity)]
+    fn folder_menu_layer(
+        &self,
+        state: FolderMenuState,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let p = palette(cx);
         let name = state.name.clone();
         let rename_name = name.clone();
         let delete_name = name.clone();
-        let item = |id: &'static str,
-                    icon: KitIcon,
-                    label: &str,
-                    cx: &mut Context<Self>,
-                    f: Box<dyn Fn(&mut DesignApp, &mut Context<DesignApp>) + 'static>| {
-            div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px(px(10.0))
-                .h(px(30.0))
-                .flex_none()
-                .cursor_pointer()
-                .hover(|s| s.bg(p.hover))
-                .on_click(cx.listener(move |app, _ev, _w, cx| {
-                    app.folder_menu = None;
-                    f(app, cx);
-                    cx.notify();
-                }))
-                .child(Icon::new(icon).size(px(14.0)).text_color(p.muted))
-                .child(div().text_sm().text_color(p.fg).child(label.to_string()))
-                .into_any_element()
-        };
+        let item =
+            |id: &'static str,
+             icon: KitIcon,
+             label: &str,
+             cx: &mut Context<Self>,
+             f: Box<dyn Fn(&mut DesignApp, &mut Context<DesignApp>) + 'static>| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.0))
+                    .h(px(30.0))
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        app.folder_menu = None;
+                        f(app, cx);
+                        cx.notify();
+                    }))
+                    .child(Icon::new(icon).size(px(14.0)).text_color(p.muted))
+                    .child(div().text_sm().text_color(p.fg).child(label.to_string()))
+                    .into_any_element()
+            };
         let mut menu = div()
             .id("folder-context-menu")
             .absolute()
@@ -4621,6 +5360,7 @@ impl DesignApp {
             .child(menu)
             .into_any_element()
     }
+    #[allow(clippy::type_complexity)]
     fn reading_menu_layer(
         &self,
         x: f32,
@@ -4899,12 +5639,10 @@ impl DesignApp {
         };
         div()
             .flex_none()
-            .child(
-                b.on_click(cx.listener(move |app, _ev, _window, cx| {
-                    f(app, cx);
-                    cx.notify();
-                })),
-            )
+            .child(b.on_click(cx.listener(move |app, _ev, _window, cx| {
+                f(app, cx);
+                cx.notify();
+            })))
             .into_any_element()
     }
 
@@ -5086,6 +5824,7 @@ impl DesignApp {
         self.show_about = false;
         self.backup_key_popup = None;
         self.backup_import_pending = None;
+        self.backup_rekey_path = None;
         self.backup_key.clear();
         self.show_move_menu = false;
         self.context_menu = None;
@@ -5198,26 +5937,36 @@ impl DesignApp {
         let p = palette(cx);
         let tabs: [(AppView, KitIcon, &'static str, &'static str); 5] = [
             (AppView::Mail, KitIcon::Mail, "Mail", "nav-mail"),
-            (AppView::AddressBook, KitIcon::BookUser, "Address Book", "nav-addr"),
-            (AppView::Calendar, KitIcon::CalendarDays, "Calendar", "nav-cal"),
+            (
+                AppView::AddressBook,
+                KitIcon::BookUser,
+                "Address Book",
+                "nav-addr",
+            ),
+            (
+                AppView::Calendar,
+                KitIcon::CalendarDays,
+                "Calendar",
+                "nav-cal",
+            ),
             (AppView::Tasks, KitIcon::ClipboardList, "Tasks", "nav-tasks"),
-            (AppView::Settings, KitIcon::Settings, "Settings", "nav-settings"),
+            (
+                AppView::Settings,
+                KitIcon::Settings,
+                "Settings",
+                "nav-settings",
+            ),
         ];
-        let mut left = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_none()
-            .child(
-                div()
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(app_icon("app-icon-title", 19.0, 5.0)),
-            );
+        let mut left = div().flex().flex_row().items_center().flex_none().child(
+            div()
+                .w(px(26.0))
+                .h(px(26.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(app_icon("app-icon-title", 19.0, 5.0)),
+        );
         let mut nav = div()
             .flex()
             .flex_row()
@@ -5245,11 +5994,11 @@ impl DesignApp {
                     cx.notify();
                 }))
                 .tooltip(move |window, cx| Tooltip::new(label.to_string()).build(window, cx))
-                .child(
-                    Icon::new(icon)
-                        .size(px(14.0))
-                        .text_color(if active { p.accent } else { p.muted }),
-                );
+                .child(Icon::new(icon).size(px(14.0)).text_color(if active {
+                    p.accent
+                } else {
+                    p.muted
+                }));
             if active {
                 btn = btn.bg(p.accent.opacity(0.12));
             } else {
@@ -5265,24 +6014,22 @@ impl DesignApp {
         left = left.child(nav);
         let mut bar = TitleBar::new().child(left).overflow_hidden();
         if self.view == AppView::Mail {
-            bar = bar
-                .child(div().flex_1().min_w(px(16.0)))
-                .child(
-                    div()
-                        .w(px(280.0))
-                        .min_w(px(160.0))
-                        .h(px(24.0))
-                        .overflow_hidden()
-                        .flex_none()
-                        .child(self.search_box()),
-                );
+            bar = bar.child(div().flex_1().min_w(px(16.0))).child(
+                div()
+                    .w(px(280.0))
+                    .min_w(px(160.0))
+                    .h(px(24.0))
+                    .overflow_hidden()
+                    .flex_none()
+                    .child(self.search_box()),
+            );
         } else {
             bar = bar.child(div().flex_1());
         }
         bar.child(div().w(px(120.0))).into_any_element()
     }
 
-    pub fn status_bar(&self, p: &Palette) -> gpui::AnyElement {
+    pub fn status_bar(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let busy = self.pending.is_some();
         let link = self.hovered_link.clone();
         let link_left =
@@ -5302,18 +6049,39 @@ impl DesignApp {
             .border_color(p.border)
             .text_xs()
             .text_color(p.muted)
-            .child(
+            .child({
+                let has_error = !self.sync_errors.is_empty()
+                    || self.status.starts_with("Failed:")
+                    || self.status.starts_with("ERR:");
+                let status_text = if link_left {
+                    link.clone().unwrap_or_default()
+                } else {
+                    self.status.clone()
+                };
+                let full_tip = wrap_tooltip_text(&status_text);
                 div()
+                    .id("status-text")
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .when(link_left, |d| d.text_color(p.accent))
-                    .child(if link_left {
-                        link.clone().unwrap_or_default()
-                    } else {
-                        self.status.clone()
-                    }),
-            )
+                    .when(has_error, |d| {
+                        d.text_color(p.danger)
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(full_tip.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(|app, _ev, _window, cx| {
+                                if !app.sync_errors.is_empty() {
+                                    app.show_sync_details = true;
+                                } else {
+                                    app.open_account_problem(None, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .child(status_text)
+            })
             .when(busy, |d| {
                 d.child(
                     div()
@@ -5344,6 +6112,29 @@ impl DesignApp {
 
 impl Render for DesignApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) = window.window_bounds() {
+            let next = [
+                b.origin.x.as_f32(),
+                b.origin.y.as_f32(),
+                b.size.width.as_f32(),
+                b.size.height.as_f32(),
+            ];
+            if next.iter().all(|v| v.is_finite()) && next[2] > 200.0 && next[3] > 200.0 {
+                let changed = self
+                    .settings
+                    .window_bounds
+                    .map(|old| {
+                        old.iter()
+                            .zip(next.iter())
+                            .any(|(a, b)| (a - b).abs() > 1.0)
+                    })
+                    .unwrap_or(true);
+                if changed {
+                    self.settings.window_bounds = Some(next);
+                    self.layout_dirty = true;
+                }
+            }
+        }
         let mailto = self.pending_mailto.lock().ok().and_then(|mut m| m.take());
         if let Some(_mailto) = mailto {
             // mailto links are handled by the compose window in this app.
@@ -5403,10 +6194,14 @@ impl Render for DesignApp {
             content_area = content_area.child(self.folder_delete_overlay(cx));
         } else if self.backup_key_popup.is_some() {
             content_area = content_area.child(self.backup_key_overlay(cx));
-        } else if self.backup_import_pending.is_some() {
+        } else if self.backup_import_pending.is_some() || self.backup_rekey_path.is_some() {
             content_area = content_area.child(self.backup_key_input_overlay(cx));
         } else if self.show_move_menu {
             content_area = content_area.child(self.move_menu_overlay(cx));
+        } else if self.show_key_rotation {
+            content_area = content_area.child(self.key_rotation_overlay(cx));
+        } else if self.show_sync_details {
+            content_area = content_area.child(self.sync_details_overlay(cx));
         } else if self.show_about {
             content_area = content_area.child(self.about_overlay(cx));
         } else if self.show_event_editor {
@@ -5436,11 +6231,7 @@ impl Render for DesignApp {
                     }
                     return;
                 }
-                if app
-                    .pdf_editor
-                    .as_ref()
-                    .is_some_and(|e| e.drag.is_some())
-                {
+                if app.pdf_editor.as_ref().is_some_and(|e| e.drag.is_some()) {
                     if app.pdf_drag_move(ev.position) {
                         cx.notify();
                     }
@@ -5465,36 +6256,41 @@ impl Render for DesignApp {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|app, _ev, _w, cx| {
-                let pane_drag = app.drag.take().is_some();
-                let col_drag = app.col_drag.take().is_some();
-                if pane_drag || col_drag {
-                    app.persist_layout();
-                }
-                let mut had = pane_drag || col_drag;
-                if app.pdf_resize.take().is_some() {
-                    had = true;
-                }
-                if app
-                    .pdf_editor
-                    .as_ref()
-                    .is_some_and(|e| e.drag.is_some())
-                {
-                    app.pdf_drag_end();
-                    had = true;
-                }
-                if app.account_drag_target.take().is_some() {
-                    cx.notify();
-                }
-                if had {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|app, _ev, _w, cx| {
-                if app.reading_menu.take().is_some() || app.context_menu.take().is_some() || app.folder_menu.take().is_some() {
-                    cx.notify();
-                }
-            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _ev, _w, cx| {
+                    let pane_drag = app.drag.take().is_some();
+                    let col_drag = app.col_drag.take().is_some();
+                    if pane_drag || col_drag {
+                        app.persist_layout();
+                    }
+                    let mut had = pane_drag || col_drag;
+                    if app.pdf_resize.take().is_some() {
+                        had = true;
+                    }
+                    if app.pdf_editor.as_ref().is_some_and(|e| e.drag.is_some()) {
+                        app.pdf_drag_end();
+                        had = true;
+                    }
+                    if app.account_drag_target.take().is_some() {
+                        cx.notify();
+                    }
+                    if had {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _ev, _w, cx| {
+                    if app.reading_menu.take().is_some()
+                        || app.context_menu.take().is_some()
+                        || app.folder_menu.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -5503,7 +6299,7 @@ impl Render for DesignApp {
             .child(gpui_base::TextSelectionLayer)
             .child(self.title_bar(cx))
             .child(content_area)
-            .child(self.status_bar(&p));
+            .child(self.status_bar(&p, cx));
         if let Some((x, y)) = self.context_menu {
             let vp = window.viewport_size();
             let x = x.min(vp.width.as_f32() - 220.0).max(4.0);
@@ -5524,6 +6320,37 @@ impl Render for DesignApp {
             root = root.child(self.reading_menu_layer(x, y, menu_state.target, window, cx));
         }
         if self.pending_label.starts_with("Rotating key") {
+            let snap = self
+                .rotation_progress
+                .as_ref()
+                .map(|p| p.snapshot())
+                .unwrap_or_default();
+            let ratio = if snap.total_folders > 0 {
+                (snap.done_folders as f32 / snap.total_folders as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let detail = if snap.rewrite {
+                format!(
+                    "Re-encrypting folders: {}/{} folders, {} message(s), {} / {} · {:.1}s{}",
+                    snap.done_folders,
+                    snap.total_folders,
+                    snap.done_messages,
+                    fmt_size(snap.done_bytes),
+                    fmt_size(snap.total_bytes),
+                    snap.elapsed_ms as f32 / 1000.0,
+                    if snap.current_folder.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", snap.current_folder)
+                    }
+                )
+            } else {
+                format!(
+                    "Rewrapping the data key with a fresh master key · {:.1}s",
+                    snap.elapsed_ms as f32 / 1000.0
+                )
+            };
             root = root.child(
                 div()
                     .id("rotating-key-overlay")
@@ -5533,7 +6360,7 @@ impl Render for DesignApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(p.surface.opacity(0.86))
+                    .bg(p.surface.opacity(0.9))
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
                     .child(
@@ -5555,13 +6382,39 @@ impl Render for DesignApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.fg)
-                                    .child("Rolling encryption key"),
+                                    .child(if snap.rewrite {
+                                        "Re-encrypting every folder"
+                                    } else {
+                                        "Rolling encryption key"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(420.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(p.soft)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(420.0 * ratio))
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Re-encrypting every email folder with a fresh key..."),
+                                    .child(snap.stage.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(420.0))
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(detail),
                             ),
                     ),
             );
@@ -5575,7 +6428,11 @@ pub fn open_main_window(
     cx: &mut App,
     startup_rx: Option<Receiver<StartupData>>,
 ) {
-    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+    let saved_bounds = GuiSettings::load(&profile_dir).window_bounds;
+    let bounds = saved_bounds
+        .filter(|b| b[2] > 300.0 && b[3] > 240.0)
+        .map(|b| Bounds::new(point(px(b[0]), px(b[1])), size(px(b[2]), px(b[3]))))
+        .unwrap_or_else(|| Bounds::centered(None, size(px(1280.0), px(820.0)), cx));
     gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -5612,11 +6469,16 @@ fn main() {
     early_store.set_encryption_mode(early_settings.encryption_mode());
     early_store.set_storage_format(early_settings.storage_format);
     let _ = early_store.init();
-    let preferred_folder = Profile::load(&profile_dir)
-        .accounts
-        .first()
-        .map(|a| format!("{}/{}", a.folder_prefix(), FOLDER_INBOX))
-        .unwrap_or_else(|| FOLDER_INBOX.to_string());
+    let saved_folder = early_settings.selected_folder.trim();
+    let preferred_folder = if saved_folder.is_empty() || saved_folder == FOLDER_INBOX {
+        Profile::load(&profile_dir)
+            .accounts
+            .first()
+            .map(|a| format!("{}/{}", a.folder_prefix(), FOLDER_INBOX))
+            .unwrap_or_else(|| FOLDER_INBOX.to_string())
+    } else {
+        saved_folder.to_string()
+    };
     let startup_rx = spawn_startup_load(early_store, profile_dir.clone(), preferred_folder);
     let reopen_profile = profile_dir.clone();
     app.on_reopen(move |cx: &mut App| {
