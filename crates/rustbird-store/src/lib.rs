@@ -1389,7 +1389,7 @@ fn collect_thunderbird_mboxes(
 }
 
 /// Thunderbird disambiguates duplicate Local Folders entries per identity
-/// with a `-<email>` suffix (for example `Sent-ruleta@example.com`).
+/// with a `-<email>` suffix (for example `Sent-alice@example.com`).
 /// Return the user-facing base name and whether such a suffix was present.
 fn thunderbird_strip_email_suffix(name: &str) -> (&str, bool) {
     let Some(at) = name.rfind('@') else {
@@ -1545,7 +1545,7 @@ fn thunderbird_folder_name(
             if is_local {
                 let (base, had_suffix) = thunderbird_strip_email_suffix(leaf);
                 if had_suffix {
-                    // `Sent-ruleta@example.com`: Thunderbird's per-identity
+                    // `Sent-alice@example.com`: Thunderbird's per-identity
                     // copy of a special folder belongs to that account.
                     if let Some(email) = leaf.strip_prefix(base).and_then(|r| r.strip_prefix('-')) {
                         if let Some(account_prefix) = email_prefixes.get(&email.to_lowercase()) {
@@ -4700,18 +4700,18 @@ mod tests {
         let seg = |s: &str| vec![s.to_string()];
         let mut prefixes = HashMap::new();
         prefixes.insert(
-            "ruleta.mail@gmail.com".to_string(),
+            "alice@example.com".to_string(),
             "imap_gmail_com".to_string(),
         );
         prefixes.insert(
-            "ruleta.m@outlook.com".to_string(),
+            "bob@example.org".to_string(),
             "outlook_office365_com".to_string(),
         );
         assert_eq!(
             thunderbird_folder_name(
                 "Local Folders",
                 true,
-                &seg("Drafts-ruleta.mail@gmail.com"),
+                &seg("Drafts-alice@example.com"),
                 &prefixes
             ),
             "imap_gmail_com/Drafts"
@@ -4720,7 +4720,7 @@ mod tests {
             thunderbird_folder_name(
                 "Local Folders",
                 true,
-                &seg("Sent-ruleta.m@outlook.com"),
+                &seg("Sent-bob@example.org"),
                 &prefixes
             ),
             "outlook_office365_com/Sent"
@@ -4729,7 +4729,7 @@ mod tests {
             thunderbird_folder_name(
                 "Local Folders",
                 true,
-                &seg("Correio enviado-ruleta.mail@gmail.com"),
+                &seg("Correio enviado-alice@example.com"),
                 &prefixes
             ),
             "imap_gmail_com/Sent"
@@ -4762,9 +4762,9 @@ mod tests {
         let root = temp_root("tb-remap");
         let s = Store::new(&root);
         s.init().unwrap();
-        s.create_folder("Drafts-ruleta_mail@gmail_com").unwrap();
+        s.create_folder("Drafts-alice_example_com").unwrap();
         s.add_message(
-            "Drafts-ruleta_mail@gmail_com",
+            "Drafts-alice_example_com",
             &raw("old identity draft", "a@x.example"),
             Flags::default(),
         )
@@ -4781,16 +4781,16 @@ mod tests {
         std::fs::create_dir_all(&local).unwrap();
         std::fs::write(
             profile.join("prefs.js"),
-            b"user_pref(\"mail.server.server1.type\", \"imap\");\nuser_pref(\"mail.server.server1.directory-rel\", \"[ProfD]ImapMail/imap.gmail.com\");\nuser_pref(\"mail.server.server1.userName\", \"ruleta.mail@gmail.com\");\n",
+            b"user_pref(\"mail.server.server1.type\", \"imap\");\nuser_pref(\"mail.server.server1.directory-rel\", \"[ProfD]ImapMail/imap.gmail.com\");\nuser_pref(\"mail.server.server1.userName\", \"alice@example.com\");\n",
         )
         .unwrap();
-        let src = local.join("Drafts-ruleta.mail@gmail.com");
+        let src = local.join("Drafts-alice@example.com");
         let mbox = b"From old@example.com Fri Nov 21 15:55:06 1997\r\nFrom: old@example.com\r\nSubject: old\r\n\r\nbody\r\n";
         std::fs::write(&src, mbox).unwrap();
         let key = src.to_string_lossy().into_owned();
         let state = serde_json::json!({
             "files": {
-                &key: { "offset": mbox.len(), "folder": "Drafts-ruleta_mail@gmail_com" }
+                &key: { "offset": mbox.len(), "folder": "Drafts-alice_example_com" }
             }
         });
         std::fs::create_dir_all(&root).unwrap();
@@ -4801,7 +4801,7 @@ mod tests {
         .unwrap();
         s.migrate_thunderbird_from_roots(std::slice::from_ref(&profile))
             .unwrap();
-        assert!(!s.folder_exists("Drafts-ruleta_mail@gmail_com"));
+        assert!(!s.folder_exists("Drafts-alice_example_com"));
         assert_eq!(s.list_messages("imap_gmail_com/Drafts").unwrap().len(), 1);
         // Unrelated legacy folders are left alone.
         assert_eq!(s.list_messages("Drafts").unwrap().len(), 1);
