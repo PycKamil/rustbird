@@ -17,8 +17,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::write_atomic;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagDef {
     /// IMAP keyword stored on messages, e.g. `$label1` or `project-x`.
@@ -64,7 +62,7 @@ impl TagSet {
     }
 
     pub fn load(dir: &Path) -> TagSet {
-        match std::fs::read(Self::path(dir)) {
+        match crate::secure::read_profile_bytes(dir, &Self::path(dir)) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
             Err(_) => TagSet::default(),
         }
@@ -72,7 +70,12 @@ impl TagSet {
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_atomic(&Self::path(dir), &serde_json::to_vec_pretty(self).unwrap())
+        crate::secure::write_profile_bytes(
+            dir,
+            &Self::path(dir),
+            &serde_json::to_vec_pretty(self).unwrap(),
+            true,
+        )
     }
 
     /// Definition for a stored keyword (keywords compare
@@ -200,7 +203,8 @@ pub fn is_valid_keyword(kw: &str) -> bool {
     !kw.is_empty()
         && kw.len() <= 255
         && kw.bytes().all(|b| {
-            b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
+            b.is_ascii_graphic()
+                && !matches!(b, b'(' | b')' | b'{' | b'%' | b'*' | b'"' | b'\\' | b']')
         })
 }
 
@@ -227,7 +231,9 @@ pub fn is_system_keyword(kw: &str) -> bool {
         "$recent",
     ];
     let lower = kw.to_ascii_lowercase();
-    SYSTEM.contains(&lower.as_str()) || lower.starts_with("$autojunk") || lower.starts_with("$autoham")
+    SYSTEM.contains(&lower.as_str())
+        || lower.starts_with("$autojunk")
+        || lower.starts_with("$autoham")
 }
 
 /// Keywords from a server FLAGS list that count as tags.

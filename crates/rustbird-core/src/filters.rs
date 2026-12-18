@@ -19,7 +19,7 @@
 //! filing action (move / junk / delete) decides the destination and
 //! ends evaluation, as does an explicit `stop`.
 
-use crate::{contains_ci, write_atomic, Flags, MailAddress, Message};
+use crate::{contains_ci, Flags, MailAddress, Message};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -303,7 +303,7 @@ pub fn evaluate(rules: &[FilterRule], account: Option<&str>, m: &Message) -> Fil
 // ---------------------------------------------------------------- storage
 
 pub fn load_filters(dir: &Path) -> Vec<FilterRule> {
-    match std::fs::read(dir.join(FILE)) {
+    match crate::secure::read_profile_bytes(dir, &dir.join(FILE)) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => Vec::new(),
     }
@@ -311,7 +311,12 @@ pub fn load_filters(dir: &Path) -> Vec<FilterRule> {
 
 pub fn save_filters(dir: &Path, rules: &[FilterRule]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    write_atomic(&dir.join(FILE), &serde_json::to_vec_pretty(&rules).unwrap())
+    crate::secure::write_profile_bytes(
+        dir,
+        &dir.join(FILE),
+        &serde_json::to_vec_pretty(&rules).unwrap(),
+        true,
+    )
 }
 
 // ---------------------------------------------------------------- CLI syntax
@@ -897,11 +902,17 @@ mod tests {
         ];
         let plan = evaluate(&r, None, &m);
         assert_eq!(plan.matched, vec!["work".to_string()]);
-        assert_eq!(plan.add_tags, vec!["todo".to_string(), "$label1".to_string()]);
+        assert_eq!(
+            plan.add_tags,
+            vec!["todo".to_string(), "$label1".to_string()]
+        );
         assert!(parse_condition("tag gt 3").is_err());
         assert!(parse_action("tag bad tag").is_err());
         assert_eq!(parse_action("tag todo").unwrap().to_string(), "tag todo");
-        assert_eq!(parse_condition("tag is todo").unwrap().to_string(), "tag is todo");
+        assert_eq!(
+            parse_condition("tag is todo").unwrap().to_string(),
+            "tag is todo"
+        );
     }
 
     #[test]

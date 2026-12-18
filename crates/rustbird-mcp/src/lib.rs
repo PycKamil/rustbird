@@ -155,7 +155,9 @@ mod tests {
                 all_day: false,
                 rrule: None,
                 tzid: None,
+                reminder_minutes: None,
             }],
+            tasks: Vec::new(),
         };
         CalendarStore::new(&p).save(&cal).unwrap();
         p

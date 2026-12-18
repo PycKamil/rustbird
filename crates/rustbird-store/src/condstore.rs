@@ -256,7 +256,12 @@ pub fn merge_server_keywords(local: &[String], base: &[String], server: &[String
 
 /// Apply one server FETCH's keywords to the local message `key` and
 /// return the new baseline for its UID.
-fn pull_keywords(store: &Store, key: &str, base: Option<&Vec<String>>, raw: &[String]) -> Vec<String> {
+fn pull_keywords(
+    store: &Store,
+    key: &str,
+    base: Option<&Vec<String>>,
+    raw: &[String],
+) -> Vec<String> {
     let server = tags::normalize_tags(&tags::tag_keywords(raw.iter().map(|s| s.as_str())));
     let local = store.tags_of(key);
     let merged = merge_server_keywords(&local, base.map(|b| b.as_slice()).unwrap_or(&[]), &server);
@@ -324,7 +329,9 @@ pub fn push_folder_keywords(
     // Group by identical (adds, removes) keyword diff.
     let mut groups: HashMap<(Vec<String>, Vec<String>), Vec<u32>> = HashMap::new();
     for (uid, key) in &known {
-        let Some(base) = baseline.get(uid) else { continue };
+        let Some(base) = baseline.get(uid) else {
+            continue;
+        };
         let local_tags = tag_map.get(key).cloned().unwrap_or_default();
         let adds: Vec<String> = local_tags
             .iter()
@@ -405,23 +412,40 @@ fn reverse_lookup(uidmap: &UidMap, key: &str) -> Option<(String, u32, u32)> {
 pub fn resolve_remote_folder(
     local_name: &str,
     remote_list: &[String],
+    create_client: Option<&mut ImapClient>,
+) -> Option<String> {
+    resolve_remote_folder_in(local_name, "", remote_list, create_client)
+}
+
+/// Account-aware variant of [`resolve_remote_folder`]: strips the
+/// account's local folder namespace prefix (`<prefix>/`) before matching
+/// remote names and special folders.
+pub fn resolve_remote_folder_in(
+    local_name: &str,
+    account_prefix: &str,
+    remote_list: &[String],
     mut create_client: Option<&mut ImapClient>,
 ) -> Option<String> {
-    if let Some(rf) = remote_list
-        .iter()
-        .find(|rf| local_folder_for_remote(rf).eq_ignore_ascii_case(local_name))
-    {
+    let stripped = if account_prefix.is_empty() {
+        local_name
+    } else {
+        strip_account_prefix(local_name, account_prefix)
+    };
+    if let Some(rf) = remote_list.iter().find(|rf| {
+        let lf = local_folder_for_remote(rf);
+        lf.eq_ignore_ascii_case(stripped) || lf.eq_ignore_ascii_case(local_name)
+    }) {
         return Some(rf.clone());
     }
-    if let Some(sp) = special_folder(local_name) {
+    if let Some(sp) = special_folder(stripped) {
         if let Some(rf) = remote_list.iter().find(|rf| special_folder(rf) == Some(sp)) {
             return Some(rf.clone());
         }
     }
-    let candidate = if local_name.eq_ignore_ascii_case(FOLDER_INBOX) {
+    let candidate = if stripped.eq_ignore_ascii_case(FOLDER_INBOX) {
         "INBOX".to_string()
     } else {
-        local_name.to_string()
+        stripped.to_string()
     };
     if let Some(client) = create_client.as_mut() {
         let _ = client.create_folder(&candidate);
@@ -530,17 +554,34 @@ pub fn execute_folder_ops(
     uidmap: &mut UidMap,
     state: &mut CondstoreState,
 ) -> usize {
+    execute_folder_ops_in(store, client, remote_list, uidmap, state, "")
+}
+
+/// Account-aware variant of [`execute_folder_ops`].
+pub fn execute_folder_ops_in(
+    store: &Store,
+    client: &mut ImapClient,
+    remote_list: &[String],
+    uidmap: &mut UidMap,
+    state: &mut CondstoreState,
+    account_prefix: &str,
+) -> usize {
     let mut done: Vec<u64> = Vec::new();
     for entry in store.journal_ops() {
         match &entry.op {
             OutboundOp::FolderCreate { name } => {
-                if resolve_remote_folder(name, remote_list, None).is_some() {
+                if resolve_remote_folder_in(name, account_prefix, remote_list, None).is_some() {
                     done.push(entry.seq);
                 } else {
-                    let candidate = if name.eq_ignore_ascii_case(FOLDER_INBOX) {
+                    let stripped = if account_prefix.is_empty() {
+                        name.as_str()
+                    } else {
+                        strip_account_prefix(name, account_prefix)
+                    };
+                    let candidate = if stripped.eq_ignore_ascii_case(FOLDER_INBOX) {
                         "INBOX".to_string()
                     } else {
-                        name.clone()
+                        stripped.to_string()
                     };
                     if client.create_folder(&candidate).is_ok() {
                         done.push(entry.seq);
@@ -548,7 +589,7 @@ pub fn execute_folder_ops(
                 }
             }
             OutboundOp::FolderDelete { name } => {
-                match resolve_remote_folder(name, remote_list, None) {
+                match resolve_remote_folder_in(name, account_prefix, remote_list, None) {
                     None => done.push(entry.seq),
                     Some(remote) => {
                         if client.delete_folder(&remote).is_ok() {
@@ -586,6 +627,32 @@ pub fn execute_message_ops(
     state: &mut CondstoreState,
     local_locations: &mut HashMap<String, (String, Flags)>,
 ) -> usize {
+    execute_message_ops_in(
+        store,
+        client,
+        caps,
+        remote_list,
+        src_remote,
+        uidmap,
+        state,
+        local_locations,
+        "",
+    )
+}
+
+/// Account-aware variant of [`execute_message_ops`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_message_ops_in(
+    store: &Store,
+    client: &mut ImapClient,
+    caps: &[String],
+    remote_list: &[String],
+    src_remote: &str,
+    uidmap: &mut UidMap,
+    state: &mut CondstoreState,
+    local_locations: &mut HashMap<String, (String, Flags)>,
+    account_prefix: &str,
+) -> usize {
     let mut done: Vec<u64> = Vec::new();
     for entry in store.journal_ops() {
         let key = match &entry.op {
@@ -607,7 +674,8 @@ pub fn execute_message_ops(
                     done.push(entry.seq);
                     continue;
                 };
-                let Some(dst_remote) = resolve_remote_folder(&dst_local, remote_list, Some(client))
+                let Some(dst_remote) =
+                    resolve_remote_folder_in(&dst_local, account_prefix, remote_list, Some(client))
                 else {
                     continue;
                 };
@@ -728,8 +796,12 @@ pub fn sync_folder(
                                     uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned()
                                 {
                                     let _ = store.set_flags(local, &key, fm.flags);
-                                    let kw =
-                                        pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
+                                    let kw = pull_keywords(
+                                        store,
+                                        &key,
+                                        synced_kw.get(&uid),
+                                        &fm.keywords,
+                                    );
                                     synced_kw.insert(uid, kw);
                                     changed += 1;
                                 }
@@ -1186,8 +1258,17 @@ mod tests {
         let push = |client: &mut ImapClient,
                     state: &mut CondstoreState,
                     info: &rustbird_proto::SelectInfo| {
-            push_folder_keywords(&store, client, "INBOX", "Inbox", &uidmap, state, info, &[101])
-                .unwrap()
+            push_folder_keywords(
+                &store,
+                client,
+                "INBOX",
+                "Inbox",
+                &uidmap,
+                state,
+                info,
+                &[101],
+            )
+            .unwrap()
         };
         // Bootstrap: server $label1 merges in ($Forwarded is not a
         // tag), local `todo` is pushed, nothing is removed.
@@ -1200,7 +1281,11 @@ mod tests {
         {
             let lines = stored.lock().unwrap();
             assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(lines[0].contains("UID STORE 101 +FLAGS.SILENT (todo)"), "{}", lines[0]);
+            assert!(
+                lines[0].contains("UID STORE 101 +FLAGS.SILENT (todo)"),
+                "{}",
+                lines[0]
+            );
         }
         // Unchanged: no STORE.
         assert_eq!(push(&mut client, &mut state, &info), 0);
