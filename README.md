@@ -20,6 +20,8 @@
   <a href="#build--test">Build</a>
 </p>
 
+<p align="center"><a href="https://rustyard.store/apps/rustbird/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a></p>
+
 ![Rustbird promo image: the Rustbird app icon above its three-pane mail window with a welcome message open](crates/rustbird-gui/assets/promo.png)
 
 Thunderbird itself is a ~650 MB C++/JS/XUL codebase on top of Gecko.
