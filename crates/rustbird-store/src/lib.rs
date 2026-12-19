@@ -942,12 +942,12 @@ fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<M
     let keys = scols.pop().unwrap_or_default();
     let n = keys.len();
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
+    for (i, key) in keys.iter().enumerate() {
         let date = dates.get(i).copied();
         let internal = internal_dates.get(i).copied().filter(|v| *v > 0);
         let mid = mids.get(i).map(|s| s.trim()).filter(|s| !s.is_empty());
         out.push(MessageMeta {
-            id: keys[i].clone(),
+            id: key.clone(),
             folder: Arc::from(folder),
             flags: Flags::from_maildir(flags.get(i).map(String::as_str).unwrap_or("")),
             size: 0,
