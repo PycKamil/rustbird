@@ -133,7 +133,10 @@ impl RustbirdApp {
         items: Vec<TagMenuItem>,
         id: Option<String>,
     ) -> PopupMenu {
-        let run = move |app: &gpui::WeakEntity<RustbirdApp>, id: &Option<String>, op: String, cx: &mut App| {
+        let run = move |app: &gpui::WeakEntity<RustbirdApp>,
+                        id: &Option<String>,
+                        op: String,
+                        cx: &mut App| {
             let id = id.clone();
             let _ = app.update(cx, move |app, cx| {
                 app.blur_fields();
@@ -179,12 +182,14 @@ impl RustbirdApp {
                 .disabled(!any_checked)
                 .on_click(move |_ev, _w, cx| run(&clear_app, &clear_id, "untag-all".into(), cx)),
         );
-        menu.item(PopupMenuItem::new("Manage Tags…").on_click(move |_ev, _w, cx| {
-            let _ = app.update(cx, |app, cx| {
-                app.open_tag_settings();
-                cx.notify();
-            });
-        }))
+        menu.item(
+            PopupMenuItem::new("Manage Tags…").on_click(move |_ev, _w, cx| {
+                let _ = app.update(cx, |app, cx| {
+                    app.open_tag_settings();
+                    cx.notify();
+                });
+            }),
+        )
     }
 
     /// Toolbar Tag button (dropdown) for the selected message.
@@ -204,7 +209,12 @@ impl RustbirdApp {
     }
 
     /// List-row marker: up to three tag dots (+N), names in a tooltip.
-    pub(crate) fn tag_dots(&self, id: &str, tags: &[String], muted: Hsla) -> Option<gpui::AnyElement> {
+    pub(crate) fn tag_dots(
+        &self,
+        id: &str,
+        tags: &[String],
+        muted: Hsla,
+    ) -> Option<gpui::AnyElement> {
         if tags.is_empty() {
             return None;
         }
@@ -273,7 +283,10 @@ impl RustbirdApp {
             let name = self.tag_label(key);
             match self.store.toggle_tag(id, key) {
                 Ok(true) => (Ok(self.store.tags_of(id)), format!("Tagged “{}”", name)),
-                Ok(false) => (Ok(self.store.tags_of(id)), format!("Removed tag “{}”", name)),
+                Ok(false) => (
+                    Ok(self.store.tags_of(id)),
+                    format!("Removed tag “{}”", name),
+                ),
                 Err(e) => (Err(e), String::new()),
             }
         };
@@ -324,7 +337,12 @@ impl RustbirdApp {
             self.set_status("Type a name for the new tag");
             return;
         }
-        if self.tag_defs.tags.iter().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+        if self
+            .tag_defs
+            .tags
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&name))
+        {
             self.set_status(format!("A tag named “{}” already exists", name));
             return;
         }
@@ -387,7 +405,11 @@ impl RustbirdApp {
 
     /// Settings › Tags: the tag list (color, delete) and an add row.
     pub(crate) fn tag_settings(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let mut col = div().flex().flex_col().gap_1().child(Self::settings_section(p, "Tags"));
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(Self::settings_section(p, "Tags"));
         col = col.child(
             div()
                 .px(px(12.0))
@@ -422,17 +444,13 @@ impl RustbirdApp {
                             .items_baseline()
                             .gap_2()
                             .child(div().text_sm().text_color(p.fg).child(t.name.clone()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(if i < 9 {
-                                        format!("{} · key {}", t.key, i + 1)
-                                    } else {
-                                        t.key.clone()
-                                    }),
-                            ),
+                            .child(div().truncate().text_xs().text_color(p.muted).child(
+                                if i < 9 {
+                                    format!("{} · key {}", t.key, i + 1)
+                                } else {
+                                    t.key.clone()
+                                },
+                            )),
                     )
                     .child(self.color_picker(
                         SharedString::from(format!("tag-color-{}", t.key)),

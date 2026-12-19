@@ -386,6 +386,7 @@ impl RustbirdApp {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            folder_prefix: None,
         };
         let is_new = existing.is_none();
         let sign_in = f.use_oauth && is_new;
@@ -1239,6 +1240,7 @@ mod tests {
             smtp: Some(srv("smtp.example.com", 2525, Security::StartTls, "other")),
             signature: Some("Bye\nMe".into()),
             sync_exclude_folders: vec!["Spam".into(), "Old".into()],
+            folder_prefix: None,
         };
         let f = AccountForm::from_account(&a, Path::new("/nonexistent"));
         assert_eq!(f.editing.as_deref(), Some("me"));
@@ -1268,6 +1270,7 @@ mod tests {
             smtp: None,
             signature: None,
             sync_exclude_folders: vec![],
+            folder_prefix: None,
         };
         let f = AccountForm::from_account(&a, Path::new("/nonexistent"));
         assert!(f.incoming_pop3);

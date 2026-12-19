@@ -8,8 +8,8 @@
   An independent mail client written in Rust — a from-scratch
   reimplementation of the mail-engine core of
   <a href="https://github.com/thunderbird/thunderbird-desktop">Thunderbird</a>
-  (<code>mailnews/</code>: IMAP, POP3, SMTP, MIME, Maildir/mbox storage, search,
-  address book, compose) without the Gecko/XUL runtime.
+  (<code>mailnews/</code>: IMAP, POP3, SMTP, MIME, Parquet/SQLite/mbox storage,
+  search, address book, compose) without the Gecko/XUL runtime.
 </p>
 
 <p align="center">
@@ -67,40 +67,69 @@ Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
 ## Coverage
 
 <!-- coverage:start -->
-**41 of 51 items done (80%).** 40 match Thunderbird's behaviour, 1 works with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
+Parity is tracked on two separate axes, each with its own app over the same
+profile and store: **functional parity** (`rustbird-gui`) and **design parity**
+(`rustbird-design`). An item is one row of the matching ledger in
+[docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature.
+
+### Functional parity — `rustbird-gui`
+
+**45 of 52 items done (87%).** 44 match Thunderbird's behaviour, 1 works with open gaps, and 7 are left out. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
 
 ```mermaid
 %%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
 pie showData
-    "Matches Thunderbird" : 40
+    "Matches Thunderbird" : 44
     "Works, with open gaps" : 1
-    "Left out / not yet ported" : 10
+    "Left out / not yet ported" : 7
 ```
 
-<details><summary>By area</summary>
+<details><summary>Functional parity by area</summary>
 
 | What | Matches | With gaps | Left out | Done |
 |---|---:|---:|---:|---|
-| Mail accounts & store: Maildir, mbox, folders, search index | 5 | 0 | 1 | `█████████████████░░░` 83% |
+| Mail accounts & store: Maildir, mbox, folders, search index | 6 | 0 | 0 | `████████████████████` 100% |
 | MIME: parse/build, RFC 2047, HTML→text | 4 | 0 | 0 | `████████████████████` 100% |
 | Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 11 | 0 | 0 | `████████████████████` 100% |
-| Compose & search: editor, drafts/outbox, threading, filters, tags | 6 | 1 | 1 | `██████████████████░░` 88% |
-| Address book & calendar: local contacts, .ics, recurrence | 7 | 0 | 2 | `████████████████░░░░` 78% |
-| Interfaces: GPUI GUI, threads, CLI, TUI, HTML mail | 5 | 0 | 2 | `██████████████░░░░░░` 71% |
+| Compose & search: editor, drafts/outbox, threading, filters, tags, search | 7 | 1 | 0 | `████████████████████` 100% |
+| Address book & calendar: local contacts, .ics, recurrence | 8 | 0 | 1 | `██████████████████░░` 89% |
+| Interfaces: GPUI GUI, threads, CLI, TUI, HTML mail, PDF signing | 6 | 0 | 2 | `███████████████░░░░░` 75% |
 | Security & platform: passwords, encryption, add-ons | 2 | 0 | 4 | `███████░░░░░░░░░░░░░` 33% |
 | Rustbird-only: MCP server for agents | 1 | 0 | 0 | `████████████████████` 100% |
-| **All** | **40** | **1** | **10** | `████████████████░░░░` 80% |
+| **All** | **44** | **1** | **7** | `█████████████████░░░` 87% |
 
 "Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. One partial item remains: message filters (CLI, GUI editor, applied at sync) support a subset of Thunderbird's conditions and actions — no copy/forward/reply/priority actions or date/status conditions yet (see [docs/PARITY.md](docs/PARITY.md)).
 
 </details>
+
+### Design parity — `rustbird-design`
+
+**15 of 19 items done (79%).** 15 match Thunderbird's visual/interaction design, 2 work with open gaps, and 2 are left out.
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
+pie showData
+    "Matches Thunderbird" : 15
+    "Works, with open gaps" : 2
+    "Left out / not yet ported" : 2
+```
+
+<details><summary>Design parity by area</summary>
+
+| What | Matches | With gaps | Left out | Done |
+|---|---:|---:|---:|---|
+| **All** | **15** | **2** | **2** | `████████████████░░░░` 79% |
+
+The design ledger is in [docs/PARITY.md](docs/PARITY.md#design-parity-ledger).
+
+</details>
 <!-- coverage:end -->
 
-Left out on purpose or not yet ported: the Gecko/XUL runtime (replaced by GPUI), Thunderbird profile import, CardDAV/LDAP, tasks/alarms, OpenPGP/S-MIME, add-ons, chat/RSS/NNTP, EWS/MAPI/mobile sync, Fluent localisation, Thunderbird themes, and saved searches/virtual folders — every row is in [docs/PARITY.md](docs/PARITY.md), nothing is stubbed silently.
+Left out on purpose or not yet ported: the Gecko/XUL runtime (replaced by GPUI), CardDAV/LDAP, OpenPGP/S-MIME, add-ons, chat/RSS/NNTP, EWS/MAPI/mobile sync, Fluent localisation, and Thunderbird themes — every row is in [docs/PARITY.md](docs/PARITY.md), nothing is stubbed silently.
 
 ## Build & test
 ```sh
-cargo build --release        # binaries: target/release/rustbird (+ rustbird-gui)
+cargo build --release        # binaries: rustbird, rustbird-gui, rustbird-design
 cargo test --workspace       # unit + mock-server + CLI e2e tests
 ```
 
@@ -112,6 +141,11 @@ Requires a stable Rust toolchain. Dependencies: `serde`, `serde_json`,
 ```sh
 cargo run -p rustbird-gui --release            # or ./target/release/rustbird-gui
 rustbird-gui --profile DIR                     # same profile as the CLI
+
+# Design-parity app (Thunderbird layout: tabs, toolbar, resizable panes,
+# separate compose window, Settings/Address Book/Calendar/Tasks tabs)
+cargo run -p rustbird-design --release         # or ./target/release/rustbird-design
+rustbird-design --profile DIR                  # same profile/store as rustbird-gui
 ```
 On macOS, `gpui-kit` brings the platform backend (including `font-kit`
 text rendering), so building does not require the Metal compiler
@@ -149,33 +183,88 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   Cmd+1 / Cmd+2 switch sections, last section is remembered).
 - Mail toolbar (folder search, Get Messages); New message in the folder
   pane; Reply/Reply All/Forward/Flag/Archive/Junk/Delete in the reading pane.
-- Left folder pane with unread-count badges; centre message list with
+- Left folder pane with unread-count badges and saved-search virtual
+  folders; centre message list with
   sender avatars (unread bold + dot, flag marker, attachment `@`);
   right reading pane (selectable — drag to select, Cmd+C copies; URLs
   highlighted): the `text/html` part rendered sanitized when present
   (remote images blocked until requested, `cid:` images inlined) and
   plain text unchanged for plain-only mail, with a "View as plain text"
-  toggle; full headers, attachment cards (Save…), and collapsible HTML
-  source.
-- Compose dialog: From picker, To/Cc/Bcc, attachments via file picker,
-  Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
+  toggle; full headers, floating compact attachment chips (Save and
+  open-PDF actions; a Comprehensive attachment design setting switches
+  to a detailed footer list), and collapsible HTML source.
+- In-app PDF viewer and editor: clicking a PDF opens a resizable
+  Thunderbird-style viewer with page navigation, zoom/fit and download;
+  Edit is a separate action opening compact saved-signature cards
+  (Type / Draw / Import), Thunderbird saved-signature import, add-text
+  and date stamps, rendered page preview, drag/resize/arrow-nudge
+  placement, and rotation-aware stamping that saves an edited copy.
+- Settings is a full main pane (Appearance, accounts, sync, storage,
+  profile import/export, backup), with Reset layout / Reset columns controls
+  and persistence of pane/column widths, selected account/folder/message,
+  sorting, threaded collapse state, scroll positions and window size/position. Backup offers **Export single file** (one encrypted file with the key embedded; convenient but less safe) and **Export and key** (the backup plus a separate one-time key; safer, and the two are not the same — store the key apart); exports are opaque binary with no
+  identifying header/extension and Save As suggests a random alphanumeric
+  name of random length so a found file does not reveal what it is. Stored
+  mail defaults to Parquet + DuckDB (queryable header columns) and can be
+  switched in Storage to Parquet (compressed), SQLite (fast database),
+  CAS + lossless recompression (content-addressed, deduplicated compressed
+  blobs), Message files (one .eml per message) or Mbox (Thunderbird-compatible
+  single file per folder), encrypted at rest with AES-256-GCM (or AES-128-GCM /
+  None selectable in Storage). Choosing a format immediately converts every
+  folder atomically with rollback protection and removes the other format's
+  files, so only the selected database format is kept while the app is open.
+  Keys use envelope encryption: a rotatable master
+  key wraps a data-encryption key, so the padlock beside Move To rotates the
+  master key near-instantly without rewriting mail; Storage also offers a full
+  re-encrypt/repair pass with live per-folder progress, last-rotation metadata,
+  explicit recovery-key export and key-file ACLs. Saved profile data (accounts,
+  settings, contacts, calendars, signatures, searches, tags, filters, OAuth
+  tokens, `.env` credentials and compose autosaves) is encrypted with the same
+  data key; legacy plaintext profiles are upgraded transparently. The Gloda
+  index stores only encrypted metadata blobs and irreversible hashed search
+  tokens. Mbox import/export remains available for migration. On first
+  run, Thunderbird
+  mbox folders, accounts/identities/signatures, and saved PDF signatures
+  are migrated automatically; Settings -> Backup also has an explicit
+  **Import Thunderbird** button for re-importing accounts, mail folders
+  and saved PDF signatures from detected or chosen Thunderbird profiles.
+- Compose dialog: From picker (including custom sender address), To/Cc/Bcc
+  recipient chips with validation, contact autocomplete, full-address
+  tooltips, arrow-key chip navigation, Backspace removal and pasted-list
+  splitting; formatting toolbar (bold, italic, underline, strike, lists,
+  quote, links, indent/outdent, undo/redo with live active states,
+  side-by-side/full preview); attachments via picker, drag-and-drop and
+  clipboard paste with image previews and duplicate detection; encrypted
+  autosaved drafts restored across restarts plus a save/discard prompt on
+  close; Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
 - Account Settings dialog (add/remove accounts, same env-var password
-  rule), Address Book dialog (search/add/import/export vCard).
+  rule, masked app-password field written only to encrypted `.env`, Test
+  login, per-account OK/Password missing/App password/OAuth badges, OAuth
+  setup guide, per-account sync errors with Retry failed accounts and a
+  sync-details view; **automatically adopts signed-in Thunderbird saved
+  passwords and OAuth refresh tokens** by decrypting Thunderbird's local
+  `key4.db`/`logins.json` when the profile has an empty Primary Password,
+  with an explicit **Import Thunderbird sign-ins** button in Accounts;
+  error indicators are clickable and jump to the affected account instead
+  of oversized hover tooltips), Address Book dialog
+  (search/add/import/export vCard).
 - Calendar view (full window): Day / Week / Month layouts with
   colour-coded events from every visible calendar, an all-day lane,
   overlapping events side by side, and a now-line; sidebar with a mini
   month, calendar list (show/hide, per-calendar `.ics` import/export, new
   calendar). Click an hour slot (or double-click a month cell) to create
   an event, click an event to edit/move/delete it (all-day,
-  Daily/Weekly/Monthly/Yearly recurrence). Keys: T today, ←/→ navigate,
+  Daily/Weekly/Monthly/Yearly recurrence), with per-event reminders
+  (minutes before, desktop notification) and a sidebar task list (VTODO:
+  add, complete, delete, due dates). Keys: T today, ←/→ navigate,
   D/W/M view, N new event.
   Get Messages also syncs Google Calendar into local calendars
   (read-only CalDAV mirror) for signed-in accounts; CLI equivalent is
   `rustbird sync --calendar`. Sign-ins granted before the calendar
   OAuth scope was added must sign in again once.
 - Sync and SMTP send run on background threads; the status bar shows
-  progress and results. All state lives in the same profile/Maildir
-  as the CLI — the two front-ends are interchangeable.
+  progress and results. All state lives in the same profile/store
+  as the CLI - the two front-ends are interchangeable.
 - Background sync (Settings → General → Background sync): every
   account is checked on a timer (Off/5/10/15/30/60 min — Thunderbird's
   biff interval); new mail raises a macOS notification (fixed
@@ -218,11 +307,17 @@ rustbird tui                             # three-pane terminal UI
 
 Every command accepts `--json` for machine-readable output (list/search/
 account/addressbook). Mail ids may be given as any unique prefix/substring
-of the printed Maildir key.
+of the printed message key. Bare folder names like `Inbox` or `Drafts`
+resolve to the matching folder of the single configured account; use the
+full `<account-prefix>/<folder>` name when several accounts have one.
 
 Search syntax (whitespace = AND): bare words match subject/from/to/body;
 `from:`, `to:`, `subject:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`,
-`has:attachment`, `is:unread|read|flagged|deleted`, `tag:NAME` (`tag:"to do"`); `"quoted phrases"` work.
+`has:attachment`, `is:unread|read|flagged|deleted`, `tag:NAME` (`tag:"to do"`); `"quoted phrases"` work;
+`/regex/` or `regex:pattern` terms match case-insensitively (also after
+`from:`/`to:`/`subject:`). In the GUI, searches can be saved as virtual
+folders (`searches.json`), and message filters/tags are available in the GUI,
+CLI and sync pipeline; Thunderbird `msgFilterRules.dat` imports are supported.
 
 ## Profile layout
 
@@ -231,26 +326,42 @@ $RUSTBIRD_HOME/
   accounts.json      accounts + server settings (password = env-var/keychain *name* only)
   addressbook.json   local contacts
   templates.json     compose templates (CLI `template` commands)
+  searches.json      saved searches / virtual folders (GUI)
   spam.json          junk-filter training counts (tokens)
   tags.json          tag definitions: name, color, IMAP keyword (default: Thunderbird's five)
-  gloda.sqlite3      full-text search index (rebuilt/reconciled on search)
+  gloda.sqlite3      search index (encrypted content/metadata blobs, no plaintext terms; reconciled in background)
   Calendars/<id>.ics   local calendars (iCalendar, one file per calendar)
   sync/<acct>-imap.json, <acct>-pop3.json, <acct>-condstore.json   server UID/UIDL/modseq maps
   Mail/
-    message-tags.json   tag keywords per message key (follow moves)
-    Inbox/{cur,new,tmp}
-    .Sent/{cur,new,tmp}   .Drafts/  .Trash/  .Archive/  .Junk/  .Outbox/
-    .A.B.C/{cur,new,tmp}   nested folder A/B/C (Maildir++ '.' separator)
+    .rustbird-key        v2 key file: master key + wrapped data key (auto-generated; 0600/ACL restricted)
+    .rustbird-rotation.json   last key rotation metadata
+    message-tags.json    encrypted tag keywords per message key (follow moves)
+    Inbox.parquet        local Inbox; .Sent.parquet/.Drafts.parquet/... for specials (or .sqlite/.mbox/.cas/.maildir by chosen format)
+    .A.B.C.parquet       nested local folder A/B/C
+    .<prefix>.Inbox.parquet   per-account folder namespace, e.g. acc-me/Inbox
 ```
 
-Mail is stored as a standard [Maildir](https://en.wikipedia.org/wiki/Maildir):
-flags live in filenames (`:2,SF`), so other Maildir tools (Dovecot, mutt)
-can read the same store. mbox import/export is supported for migration
-from Thunderbird's default mbox folders.
+Each logical folder is one file (`.parquet`, `.sqlite`, `.cas`, `.mbox` or a
+`.maildir/` directory of `.eml` files), chosen in Settings -> Storage
+(default: Parquet + DuckDB). Choosing a format immediately converts every
+folder atomically and removes the other format files, leaving only one
+database format. Writes are atomic and encrypted at rest with the profile's store key
+(AES-256-GCM by default). Legacy Maildir folders are migrated automatically;
+mbox import/export is supported for migration from Thunderbird's default
+mbox folders.
 
 ## Security notes
 
-- Passwords are **never written to the profile**: accounts reference
+- Saved profile data is encrypted at rest with the profile data key; the
+  `Mail/.rustbird-key` master key is the recovery secret - losing it makes
+  encrypted mail and saved profile data unrecoverable, so export an offline
+  recovery key from Settings -> Storage. Login passwords remain env/keychain
+  references and the masked "Set app password" field writes only to the
+  encrypted `<profile>/.env` (mode 0600 / restricted ACL), never accounts.json.
+  Backups carry independent random backup keys; rotating the store key does
+  not invalidate old backups, and Settings -> Backup offers Re-key saved
+  backup for decryptable exports.
+- Passwords are **never written to plaintext accounts.json**: accounts reference
   them by environment-variable name (`--password-env VAR`, checked
   first) or by OS keychain item name (`--password-keychain ACCT`
   in the CLI, keychain fields in GUI Account Settings; service
@@ -262,6 +373,15 @@ from Thunderbird's default mbox folders.
   greeting via `rustls` (IMAP CAPABILITY / POP3 STLS / SMTP EHLO
   checks; refuses to downgrade when not advertised).
 - No message encryption/signing (OpenPGP/S-MIME) yet — see PARITY.md.
+- **Thunderbird sign-in import:** When Thunderbird is signed in on the same
+  machine, Rustbird can decrypt the profile's saved IMAP/POP3/SMTP passwords
+  and OAuth refresh tokens (Google/Microsoft) and install them into the
+  encrypted `.env`/`oauth.json` (never `accounts.json`). Imported OAuth
+  tokens are refreshed using Thunderbird's public open-source client
+  identifiers so existing Thunderbird sessions keep working; you can still
+  sign in with your own OAuth client in Account Settings. Profiles with a
+  Thunderbird Primary Password cannot be auto-decrypted and report that
+  clearly.
 - **OAuth2 (Gmail/Google Workspace):** Rustbird ships **no** OAuth client.
   Register your own Google Cloud OAuth client (type **Desktop app**:
   console.cloud.google.com → APIs & Services → Credentials → Create OAuth
@@ -301,10 +421,22 @@ from Thunderbird's default mbox folders.
 
   Refresh/access tokens live in `<profile>/oauth.json` (mode 0600).
   `--exclude-folder` (repeatable, `*` = prefix) skips remote folders at
-  sync time — recommended for `[Gmail]/All Mail`, which would otherwise
+  sync time - recommended for `[Gmail]/All Mail`, which would otherwise
   duplicate every message. The GUI also provides the manual fields and
-  a "Sign in with Google" button in Account Settings (blank OAuth fields =
-  `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_SECRET` from env or `<profile>/.env`).
+  a "Sign in with Google"/"Sign in with Microsoft" button in Account
+  Settings (blank OAuth fields = `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_SECRET`
+  or `MICROSOFT_OAUTH_CLIENT_ID` from env or `<profile>/.env`).
+
+- **Microsoft 365 / Outlook.com (OAuth, no password):** Microsoft disables
+  basic IMAP/POP/SMTP password login for these accounts. Register a public
+  Entra ID app (redirect URI `http://localhost`) and put
+  `MICROSOFT_OAUTH_CLIENT_ID` in `<profile>/.env` (or build with
+  `RUSTBIRD_MICROSOFT_CLIENT_ID`), then use **Sign in with Microsoft** in
+  Settings -> Accounts (or `rustbird account oauth --provider microsoft
+  --account ID`, or `rustbird account outlook` for a new account). No
+  client secret is needed for Microsoft. Gmail IMAP likewise requires a
+  Google App Password or Google OAuth; normal account passwords are rejected
+  by Google.
 
 - **OAuth2 (Microsoft 365 / Outlook.com / Hotmail):** Microsoft has turned
   off password login for these accounts; sign in with Microsoft instead.
@@ -379,12 +511,14 @@ Two transports, same profile data:
 |---|---|
 | `rustbird-core` | domain model: accounts, folders, flags, search queries, address book, dates |
 | `rustbird-mime` | RFC 5322/MIME parse+build, RFC 2047, base64/QP, HTML→text |
-| `rustbird-store` | Maildir storage, mbox import/export, incremental-sync UID maps |
+| `rustbird-store` | Parquet/SQLite/message-file storage, encryption, Gloda search, mbox import/export, incremental-sync UID maps |
 | `rustbird-proto` | IMAP4rev1 / POP3 / SMTP clients over any `Read+Write` stream |
 | `rustbird-calendar` | iCalendar (RFC 5545) parse/build, RRULE expansion, `.ics` calendar storage |
 | `rustbird-app` | use-case layer shared by every frontend: account sync (per-account lock), SMTP send / draft / outbox, Gmail provisioning |
 | `rustbird-cli` | the `rustbird` binary: CLI + crossterm TUI |
-| `rustbird-gui` | the `rustbird-gui` binary: desktop GUI (mail and calendar views, compose/event/account/address-book dialogs) |
+| `rustbird-media` | shared message media: HTML preparation, remote images, PDF preview/stamping, saved signatures |
+| `rustbird-gui` | the `rustbird-gui` binary: functional-parity desktop GUI (mail and calendar views, compose/event/account/address-book dialogs) |
+| `rustbird-design` | the `rustbird-design` binary: Thunderbird design-parity GPUI desktop app |
 | `rustbird-mcp` | MCP server: read-only mail/calendar tools over stdio or loopback HTTP |
 
 ## License
