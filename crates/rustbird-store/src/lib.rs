@@ -588,7 +588,7 @@ fn write_parquet_row_group(
                 tos.push(format_addresses(&m.to));
                 ccs.push(format_addresses(&m.cc));
                 mids.push(m.message_id.clone().unwrap_or_default());
-                dates.push(m.internal_date.unwrap_or(r.date));
+                dates.push(m.date.unwrap_or(r.date));
             }
             Some((subjects, froms, tos, ccs, mids, dates))
         } else {
@@ -943,20 +943,25 @@ fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<M
     let n = keys.len();
     let mut out = Vec::with_capacity(n);
     for (i, key) in keys.iter().enumerate() {
-        let date = dates.get(i).copied();
-        let internal = internal_dates.get(i).copied().filter(|v| *v > 0);
+        // `internal_date` is the metadata copy of the RFC 5322 Date header;
+        // the base `date` column is insertion time and must only be a fallback.
+        let real_date = internal_dates
+            .get(i)
+            .copied()
+            .filter(|v| *v > 0)
+            .or_else(|| dates.get(i).copied().filter(|v| *v > 0));
         let mid = mids.get(i).map(|s| s.trim()).filter(|s| !s.is_empty());
         out.push(MessageMeta {
             id: key.clone(),
             folder: Arc::from(folder),
             flags: Flags::from_maildir(flags.get(i).map(String::as_str).unwrap_or("")),
             size: 0,
-            internal_date: internal.or(date),
+            internal_date: real_date,
             message_id: mid.map(str::to_string),
             from: froms.get(i).cloned().unwrap_or_default(),
             to: tos.get(i).cloned().unwrap_or_default(),
             subject: subjects.get(i).cloned().unwrap_or_default(),
-            date,
+            date: real_date,
             has_attachments: false,
             tags: Vec::new(),
             references: Vec::new(),
@@ -3757,6 +3762,35 @@ impl Store {
                 (row.key, mid)
             })
             .collect())
+    }
+
+    /// Rewrite a large DuckDB Parquet folder streaming through rows so
+    /// header metadata columns (message dates, addresses, message ids) are
+    /// regenerated from the raw messages with current parsing rules.
+    pub fn repair_folder_metadata(&self, folder: &str) -> StoreResult<bool> {
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        if !matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) || !parquet_is_large(&path)
+        {
+            return Ok(false);
+        }
+        let store_key = self.current_key();
+        let mode = self.encryption_mode();
+        let wk = match mode {
+            EncryptionMode::None => None,
+            mode => Some((&store_key, mode)),
+        };
+        rewrite_parquet_streaming(&path, &[], &[], &store_key, wk)?;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(folder);
+        }
+        gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+        Ok(true)
     }
 
     fn update_flags(
