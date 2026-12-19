@@ -531,6 +531,7 @@ fn sync_imap(
                 }
                 if !by_mid.is_empty() {
                     let mut matched = 0usize;
+                    let mut max_matched = 0u32;
                     for chunk in uids.chunks(200) {
                         let mut remote: Vec<(u32, Vec<u8>)> = Vec::new();
                         client.fetch_uids_each(
@@ -555,6 +556,7 @@ fn sync_imap(
                                 {
                                     uidmap.entries.insert(format!("{}{}", prefix, uid), key);
                                     matched += 1;
+                                    max_matched = max_matched.max(uid);
                                 }
                             }
                         }
@@ -562,10 +564,13 @@ fn sync_imap(
                     if matched > 0 {
                         // Existing local mail is already present; do not
                         // re-download old server messages that local lacks
-                        // (often a failed pre-batching sync). Reserve their
-                        // UIDs so the account syncs cleanly and future new
-                        // UIDs above this range still download normally.
+                        // (often a failed pre-batching sync). Reserve only
+                        // unmatched UIDs at or below the newest matched UID;
+                        // higher UIDs are new mail and must be downloaded.
                         for &uid in &uids {
+                            if uid > max_matched {
+                                continue;
+                            }
                             let k = format!("{}{}", prefix, uid);
                             uidmap
                                 .entries
