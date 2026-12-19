@@ -20,7 +20,7 @@ use rustbird_core::filters::FilterRule;
 use rustbird_core::*;
 use rustbird_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
 use rustbird_store::{Store, UidMap};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
@@ -416,6 +416,14 @@ fn remove_vanished(
     gone.len()
 }
 
+fn normalize_message_id(mid: &str) -> String {
+    mid.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
 fn sync_imap(
     store: &Store,
     profile_dir: &Path,
@@ -503,6 +511,77 @@ fn sync_imap(
             .entries
             .retain(|k, _| !k.starts_with(&folder_prefix) || k.starts_with(&prefix));
         let mut uids = client.search_uids("ALL")?;
+        // Profiles migrated from Thunderbird can already hold a folder's
+        // messages locally without a Rustbird UID map. Backfill the map
+        // from Message-ID headers before body fetches so the whole mailbox
+        // is not downloaded again into the existing folder.
+        let mapped_here = uidmap
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .count();
+        if mapped_here == 0 && !uids.is_empty() {
+            if let Ok(local_ids) = store.message_ids(&local) {
+                let mut by_mid: HashMap<String, VecDeque<String>> = HashMap::new();
+                for (key, mid) in local_ids {
+                    let norm = normalize_message_id(&mid);
+                    if !norm.is_empty() {
+                        by_mid.entry(norm).or_default().push_back(key);
+                    }
+                }
+                if !by_mid.is_empty() {
+                    let mut matched = 0usize;
+                    let mut max_matched = 0u32;
+                    for chunk in uids.chunks(200) {
+                        let mut remote: Vec<(u32, Vec<u8>)> = Vec::new();
+                        client.fetch_uids_each(
+                            chunk,
+                            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+                            |meta, reader| {
+                                let Some(uid) = meta.uid else { return Ok(()) };
+                                let mut raw = Vec::new();
+                                std::io::Read::read_to_end(reader, &mut raw)
+                                    .map_err(rustbird_proto::ProtoError::Io)?;
+                                remote.push((uid, raw));
+                                Ok(())
+                            },
+                        )?;
+                        for (uid, raw) in remote {
+                            let head_end = rustbird_mime::header_block_end(&raw).min(raw.len());
+                            let parsed = rustbird_mime::parse_message_meta(&raw[..head_end]);
+                            if let Some(mid) = parsed.message_id.as_deref() {
+                                if let Some(key) = by_mid
+                                    .get_mut(&normalize_message_id(mid))
+                                    .and_then(VecDeque::pop_front)
+                                {
+                                    uidmap.entries.insert(format!("{}{}", prefix, uid), key);
+                                    matched += 1;
+                                    max_matched = max_matched.max(uid);
+                                }
+                            }
+                        }
+                    }
+                    if matched > 0 {
+                        // Existing local mail is already present; do not
+                        // re-download old server messages that local lacks
+                        // (often a failed pre-batching sync). Reserve only
+                        // unmatched UIDs at or below the newest matched UID;
+                        // higher UIDs are new mail and must be downloaded.
+                        for &uid in &uids {
+                            if uid > max_matched {
+                                continue;
+                            }
+                            let k = format!("{}{}", prefix, uid);
+                            uidmap
+                                .entries
+                                .entry(k)
+                                .or_insert_with(|| "__rustbird_missing_local__".to_string());
+                        }
+                    }
+                    uidmap.save(&map_path)?;
+                }
+            }
+        }
         // Replay journaled move/delete ops sourced from this folder
         // before anything reads the folder's UIDs again (a moved-out
         // UID would otherwise look "missing" and be re-downloaded).
@@ -600,30 +679,43 @@ fn sync_imap(
         ) {
             let rf_key = rf.to_string();
             let uv = info.uidvalidity.unwrap_or(0);
+            let mut payload: Vec<(Vec<u8>, Flags)> = Vec::with_capacity(batch.len());
+            let mut fetched: Vec<(u32, rustbird_proto::FetchedMessage)> =
+                Vec::with_capacity(batch.len());
             client.fetch_uids_each(
                 &batch,
                 "(UID FLAGS INTERNALDATE BODY.PEEK[])",
                 |meta, reader| {
                     let Some(uid) = meta.uid else { return Ok(()) };
-                    let key = store
-                        .add_message_reader(&local, reader, meta.flags)
-                        .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
-                    // Server keywords become tags before filters run, so
-                    // filter conditions and actions see them.
-                    let kws =
-                        rustbird_core::tags::tag_keywords(meta.keywords.iter().map(|k| k.as_str()));
-                    if !kws.is_empty() {
-                        let _ = store.set_tags(&key, &kws);
-                    }
-                    process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
-                    // The flags just downloaded are the baseline a
-                    // later local toggle is diffed against.
-                    cond_state.record_flags(&rf_key, uv, uid, meta.flags);
-                    cond_state.record_keywords(&rf_key, uv, uid, &kws);
-                    uidmap.entries.insert(format!("{}{}", prefix, uid), key);
+                    let mut raw = Vec::new();
+                    std::io::Read::read_to_end(reader, &mut raw)
+                        .map_err(rustbird_proto::ProtoError::Io)?;
+                    payload.push((raw, meta.flags));
+                    fetched.push((uid, meta.clone()));
                     Ok(())
                 },
             )?;
+            let keys = store
+                .add_messages_raw(&local, &payload)
+                .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
+            for ((uid, meta), key) in fetched.into_iter().zip(keys) {
+                // Server keywords become tags before filters run, so
+                // filter conditions and actions see them.
+                let kws =
+                    rustbird_core::tags::tag_keywords(meta.keywords.iter().map(|k| k.as_str()));
+                if !kws.is_empty() {
+                    let _ = store.set_tags(&key, &kws);
+                }
+                process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
+                // The flags just downloaded are the baseline a
+                // later local toggle is diffed against.
+                cond_state.record_flags(&rf_key, uv, uid, meta.flags);
+                cond_state.record_keywords(&rf_key, uv, uid, &kws);
+                uidmap.entries.insert(format!("{}{}", prefix, uid), key);
+            }
+            // Persist progress after every batch: a dropped connection must
+            // not force re-downloading (and duplicating) the whole folder.
+            uidmap.save(&map_path)?;
         }
         // Persist progress per folder so a later failure cannot force a
         // re-download of everything already synced.

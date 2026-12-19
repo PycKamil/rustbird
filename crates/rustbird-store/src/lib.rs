@@ -17,8 +17,9 @@
 //! and kept aside as `*.maildir-backup`.
 
 use parquet::basic::Compression;
+use parquet::column::reader::get_typed_column_reader;
 use parquet::column::writer::ColumnWriter;
-use parquet::data_type::ByteArray;
+use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
@@ -548,138 +549,239 @@ fn write_parquet(
     let res: StoreResult<()> = (|| {
         let file = std::fs::File::create(&tmp)?;
         let mut writer = SerializedFileWriter::new(file, schema, props).map_err(pq_err)?;
-        if !rows.is_empty() {
-            // Parse headers once for the optional DuckDB metadata columns;
-            // each column below reuses the precomputed values.
-            let duck_meta: Option<DuckMeta> = if duckdb {
-                let mut subjects = Vec::with_capacity(rows.len());
-                let mut froms = Vec::with_capacity(rows.len());
-                let mut tos = Vec::with_capacity(rows.len());
-                let mut ccs = Vec::with_capacity(rows.len());
-                let mut mids = Vec::with_capacity(rows.len());
-                let mut dates = Vec::with_capacity(rows.len());
-                for r in rows {
-                    let head_end = rustbird_mime::header_block_end(&r.raw).min(r.raw.len());
-                    let m = rustbird_mime::parse_message_meta(&r.raw[..head_end]);
-                    subjects.push(m.subject.clone());
-                    froms.push(format_addresses(&m.from));
-                    tos.push(format_addresses(&m.to));
-                    ccs.push(format_addresses(&m.cc));
-                    mids.push(m.message_id.clone().unwrap_or_default());
-                    dates.push(m.internal_date.unwrap_or(r.date));
-                }
-                Some((subjects, froms, tos, ccs, mids, dates))
-            } else {
-                None
-            };
-            let mut rg = writer.next_row_group().map_err(pq_err)?;
-            let mut col_idx = 0usize;
-            while let Some(mut col) = rg.next_column().map_err(pq_err)? {
-                match col_idx {
-                    0 => {
-                        let vals: Vec<ByteArray> = rows
-                            .iter()
-                            .map(|r| ByteArray::from(r.key.as_str()))
-                            .collect();
-                        match col.untyped() {
-                            ColumnWriter::ByteArrayColumnWriter(w) => {
-                                w.write_batch(&vals, None, None).map_err(pq_err)?;
-                            }
-                            _ => return Err(StoreError::Invalid("parquet key column type".into())),
-                        }
-                    }
-                    1 => {
-                        let flags: Vec<String> =
-                            rows.iter().map(|r| r.flags.to_maildir()).collect();
-                        let vals: Vec<ByteArray> =
-                            flags.iter().map(|f| ByteArray::from(f.as_str())).collect();
-                        match col.untyped() {
-                            ColumnWriter::ByteArrayColumnWriter(w) => {
-                                w.write_batch(&vals, None, None).map_err(pq_err)?;
-                            }
-                            _ => {
-                                return Err(StoreError::Invalid("parquet flags column type".into()))
-                            }
-                        }
-                    }
-                    2 => {
-                        let vals: Vec<i64> = rows.iter().map(|r| r.date).collect();
-                        match col.untyped() {
-                            ColumnWriter::Int64ColumnWriter(w) => {
-                                w.write_batch(&vals, None, None).map_err(pq_err)?;
-                            }
-                            _ => {
-                                return Err(StoreError::Invalid("parquet date column type".into()))
-                            }
-                        }
-                    }
-                    3 => {
-                        let stored: Vec<Vec<u8>> = rows
-                            .iter()
-                            .map(|r| match key {
-                                Some((k, mode)) => encrypt_raw_mode(k, mode, &r.raw),
-                                None => Ok(r.raw.clone()),
-                            })
-                            .collect::<StoreResult<Vec<_>>>()?;
-                        let vals: Vec<ByteArray> = stored
-                            .iter()
-                            .map(|b| ByteArray::from(b.as_slice()))
-                            .collect();
-                        match col.untyped() {
-                            ColumnWriter::ByteArrayColumnWriter(w) => {
-                                w.write_batch(&vals, None, None).map_err(pq_err)?;
-                            }
-                            _ => return Err(StoreError::Invalid("parquet raw column type".into())),
-                        }
-                    }
-                    4..=8 => {
-                        let Some((subjects, froms, tos, ccs, mids, _)) = duck_meta.as_ref() else {
-                            return Err(StoreError::Invalid(
-                                "parquet duckdb metadata missing".into(),
-                            ));
-                        };
-                        let strings: &Vec<String> = match col_idx {
-                            4 => subjects,
-                            5 => froms,
-                            6 => tos,
-                            7 => ccs,
-                            _ => mids,
-                        };
-                        let vals: Vec<ByteArray> = strings
-                            .iter()
-                            .map(|v| ByteArray::from(v.as_str()))
-                            .collect();
-                        match col.untyped() {
-                            ColumnWriter::ByteArrayColumnWriter(w) => {
-                                w.write_batch(&vals, None, None).map_err(pq_err)?;
-                            }
-                            _ => {
-                                return Err(StoreError::Invalid(
-                                    "parquet duckdb metadata column type".into(),
-                                ))
-                            }
-                        }
-                    }
-                    _ => {
-                        let Some((_, _, _, _, _, dates)) = duck_meta.as_ref() else {
-                            return Err(StoreError::Invalid("parquet duckdb date missing".into()));
-                        };
-                        match col.untyped() {
-                            ColumnWriter::Int64ColumnWriter(w) => {
-                                w.write_batch(dates, None, None).map_err(pq_err)?;
-                            }
-                            _ => {
-                                return Err(StoreError::Invalid(
-                                    "parquet duckdb date column type".into(),
-                                ))
-                            }
-                        }
-                    }
-                }
-                col_idx += 1;
-                col.close().map_err(pq_err)?;
+        write_parquet_row_group(&mut writer, rows, key, duckdb)?;
+        writer.close().map_err(pq_err)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read only the requested string columns from a Parquet file, one column
+/// chunk at a time. Avoids materializing the encrypted `raw` column for
+/// metadata-only scans (flags, Message-ID backfill) on multi-GB folders.
+fn write_parquet_row_group(
+    writer: &mut SerializedFileWriter<std::fs::File>,
+    rows: &[StoredMessage],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+    duckdb: bool,
+) -> StoreResult<()> {
+    if !rows.is_empty() {
+        // Parse headers once for the optional DuckDB metadata columns;
+        // each column below reuses the precomputed values.
+        let duck_meta: Option<DuckMeta> = if duckdb {
+            let mut subjects = Vec::with_capacity(rows.len());
+            let mut froms = Vec::with_capacity(rows.len());
+            let mut tos = Vec::with_capacity(rows.len());
+            let mut ccs = Vec::with_capacity(rows.len());
+            let mut mids = Vec::with_capacity(rows.len());
+            let mut dates = Vec::with_capacity(rows.len());
+            for r in rows {
+                let head_end = rustbird_mime::header_block_end(&r.raw).min(r.raw.len());
+                let m = rustbird_mime::parse_message_meta(&r.raw[..head_end]);
+                subjects.push(m.subject.clone());
+                froms.push(format_addresses(&m.from));
+                tos.push(format_addresses(&m.to));
+                ccs.push(format_addresses(&m.cc));
+                mids.push(m.message_id.clone().unwrap_or_default());
+                dates.push(m.date.unwrap_or(r.date));
             }
-            rg.close().map_err(pq_err)?;
+            Some((subjects, froms, tos, ccs, mids, dates))
+        } else {
+            None
+        };
+        let mut rg = writer.next_row_group().map_err(pq_err)?;
+        let mut col_idx = 0usize;
+        while let Some(mut col) = rg.next_column().map_err(pq_err)? {
+            match col_idx {
+                0 => {
+                    let vals: Vec<ByteArray> = rows
+                        .iter()
+                        .map(|r| ByteArray::from(r.key.as_str()))
+                        .collect();
+                    match col.untyped() {
+                        ColumnWriter::ByteArrayColumnWriter(w) => {
+                            w.write_batch(&vals, None, None).map_err(pq_err)?;
+                        }
+                        _ => return Err(StoreError::Invalid("parquet key column type".into())),
+                    }
+                }
+                1 => {
+                    let flags: Vec<String> = rows.iter().map(|r| r.flags.to_maildir()).collect();
+                    let vals: Vec<ByteArray> =
+                        flags.iter().map(|f| ByteArray::from(f.as_str())).collect();
+                    match col.untyped() {
+                        ColumnWriter::ByteArrayColumnWriter(w) => {
+                            w.write_batch(&vals, None, None).map_err(pq_err)?;
+                        }
+                        _ => return Err(StoreError::Invalid("parquet flags column type".into())),
+                    }
+                }
+                2 => {
+                    let vals: Vec<i64> = rows.iter().map(|r| r.date).collect();
+                    match col.untyped() {
+                        ColumnWriter::Int64ColumnWriter(w) => {
+                            w.write_batch(&vals, None, None).map_err(pq_err)?;
+                        }
+                        _ => return Err(StoreError::Invalid("parquet date column type".into())),
+                    }
+                }
+                3 => {
+                    let stored: Vec<Vec<u8>> = rows
+                        .iter()
+                        .map(|r| match key {
+                            Some((k, mode)) => encrypt_raw_mode(k, mode, &r.raw),
+                            None => Ok(r.raw.clone()),
+                        })
+                        .collect::<StoreResult<Vec<_>>>()?;
+                    let vals: Vec<ByteArray> = stored
+                        .iter()
+                        .map(|b| ByteArray::from(b.as_slice()))
+                        .collect();
+                    match col.untyped() {
+                        ColumnWriter::ByteArrayColumnWriter(w) => {
+                            w.write_batch(&vals, None, None).map_err(pq_err)?;
+                        }
+                        _ => return Err(StoreError::Invalid("parquet raw column type".into())),
+                    }
+                }
+                4..=8 => {
+                    let Some((subjects, froms, tos, ccs, mids, _)) = duck_meta.as_ref() else {
+                        return Err(StoreError::Invalid(
+                            "parquet duckdb metadata missing".into(),
+                        ));
+                    };
+                    let strings: &Vec<String> = match col_idx {
+                        4 => subjects,
+                        5 => froms,
+                        6 => tos,
+                        7 => ccs,
+                        _ => mids,
+                    };
+                    let vals: Vec<ByteArray> = strings
+                        .iter()
+                        .map(|v| ByteArray::from(v.as_str()))
+                        .collect();
+                    match col.untyped() {
+                        ColumnWriter::ByteArrayColumnWriter(w) => {
+                            w.write_batch(&vals, None, None).map_err(pq_err)?;
+                        }
+                        _ => {
+                            return Err(StoreError::Invalid(
+                                "parquet duckdb metadata column type".into(),
+                            ))
+                        }
+                    }
+                }
+                _ => {
+                    let Some((_, _, _, _, _, dates)) = duck_meta.as_ref() else {
+                        return Err(StoreError::Invalid("parquet duckdb date missing".into()));
+                    };
+                    match col.untyped() {
+                        ColumnWriter::Int64ColumnWriter(w) => {
+                            w.write_batch(dates, None, None).map_err(pq_err)?;
+                        }
+                        _ => {
+                            return Err(StoreError::Invalid(
+                                "parquet duckdb date column type".into(),
+                            ))
+                        }
+                    }
+                }
+            }
+            col_idx += 1;
+            col.close().map_err(pq_err)?;
+        }
+        rg.close().map_err(pq_err)?;
+    }
+    Ok(())
+}
+
+fn rewrite_parquet_streaming(
+    path: &Path,
+    additions: &[StoredMessage],
+    flag_updates: &[(String, Flags)],
+    store_key: &[u8; 32],
+    key: Option<(&[u8; 32], EncryptionMode)>,
+) -> StoreResult<()> {
+    let old_file = std::fs::File::open(path)?;
+    let old_reader = SerializedFileReader::new(old_file).map_err(pq_err)?;
+    let duckdb = old_reader
+        .metadata()
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .any(|c| c.name() == "message_id");
+    let schema = Arc::new(
+        parse_message_type(if duckdb {
+            PARQUET_DUCKDB_SCHEMA
+        } else {
+            PARQUET_SCHEMA
+        })
+        .map_err(pq_err)?,
+    );
+    let props = Arc::new(
+        WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build(),
+    );
+    let base_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "folder.parquet".into());
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", base_name, unique_name()));
+    let wanted: HashMap<&str, Flags> = flag_updates.iter().map(|(k, f)| (k.as_str(), *f)).collect();
+    let res: StoreResult<()> = (|| {
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = SerializedFileWriter::new(file, schema, props).map_err(pq_err)?;
+        let iter = old_reader.get_row_iter(None).map_err(pq_err)?;
+        let mut chunk: Vec<StoredMessage> = Vec::with_capacity(64);
+        for row in iter {
+            let row = row.map_err(pq_err)?;
+            let (mut k, mut fl, mut dt, mut raw_enc) =
+                (String::new(), String::new(), 0i64, Vec::new());
+            for (name, field) in row.get_column_iter() {
+                match (name.as_str(), field) {
+                    ("key", Field::Bytes(b)) => k = String::from_utf8_lossy(b.data()).into_owned(),
+                    ("key", Field::Str(v)) => k = v.clone(),
+                    ("flags", Field::Bytes(b)) => {
+                        fl = String::from_utf8_lossy(b.data()).into_owned()
+                    }
+                    ("flags", Field::Str(v)) => fl = v.clone(),
+                    ("date", Field::Long(v)) => dt = *v,
+                    ("raw", Field::Bytes(b)) => raw_enc = b.data().to_vec(),
+                    _ => {}
+                }
+            }
+            if k.is_empty() {
+                continue;
+            }
+            let raw = decrypt_raw(store_key, &raw_enc)?;
+            let flags = wanted
+                .get(k.as_str())
+                .copied()
+                .unwrap_or_else(|| Flags::from_maildir(&fl));
+            chunk.push(StoredMessage {
+                key: k,
+                flags,
+                date: dt,
+                raw,
+            });
+            if chunk.len() >= 64 {
+                write_parquet_row_group(&mut writer, &chunk, key, duckdb)?;
+                chunk.clear();
+            }
+        }
+        if !chunk.is_empty() {
+            write_parquet_row_group(&mut writer, &chunk, key, duckdb)?;
+        }
+        for add_chunk in additions.chunks(64) {
+            write_parquet_row_group(&mut writer, add_chunk, key, duckdb)?;
         }
         writer.close().map_err(pq_err)?;
         Ok(())
@@ -690,6 +792,220 @@ fn write_parquet(
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn read_parquet_string_columns(
+    path: &Path,
+    columns: &[&str],
+) -> StoreResult<Option<Vec<Vec<String>>>> {
+    let file = std::fs::File::open(path)?;
+    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+    let schema = reader.metadata().file_metadata().schema_descr();
+    let mut indices = Vec::with_capacity(columns.len());
+    for want in columns {
+        let idx = schema.columns().iter().position(|c| c.name() == *want);
+        let Some(idx) = idx else {
+            return Ok(None);
+        };
+        indices.push(idx);
+    }
+    let mut out: Vec<Vec<String>> = vec![Vec::new(); columns.len()];
+    for rg_idx in 0..reader.metadata().num_row_groups() {
+        let rg = reader.get_row_group(rg_idx).map_err(pq_err)?;
+        for (slot, &col_idx) in indices.iter().enumerate() {
+            let col_reader = rg.get_column_reader(col_idx).map_err(pq_err)?;
+            let mut typed = get_typed_column_reader::<ByteArrayType>(col_reader);
+            loop {
+                let mut values: Vec<ByteArray> = Vec::new();
+                let (records_read, values_read, _) = typed
+                    .read_records(1024, None, None, &mut values)
+                    .map_err(pq_err)?;
+                if records_read == 0 && values_read == 0 {
+                    break;
+                }
+                for v in values.iter().take(values_read) {
+                    out[slot].push(String::from_utf8_lossy(v.data()).into_owned());
+                }
+                if records_read == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Stream a plain Parquet folder row by row to extract `(key, Message-ID)`,
+/// decrypting only one raw message at a time. Avoids loading a multi-GB
+/// folder into memory just to backfill a UID map.
+fn read_parquet_message_ids_stream(
+    path: &Path,
+    store_key: &[u8; 32],
+) -> StoreResult<Vec<(String, String)>> {
+    let file = std::fs::File::open(path)?;
+    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+    let iter = reader.get_row_iter(None).map_err(pq_err)?;
+    let mut out = Vec::new();
+    for row in iter {
+        let row = row.map_err(pq_err)?;
+        let (mut key, mut raw) = (String::new(), Vec::new());
+        for (name, field) in row.get_column_iter() {
+            match (name.as_str(), field) {
+                ("key", Field::Bytes(b)) => key = String::from_utf8_lossy(b.data()).into_owned(),
+                ("key", Field::Str(s)) => key = s.clone(),
+                ("raw", Field::Bytes(b)) => raw = decrypt_raw(store_key, b.data())?,
+                _ => {}
+            }
+        }
+        if !key.is_empty() {
+            let head_end = rustbird_mime::header_block_end(&raw).min(raw.len());
+            let mid = rustbird_mime::parse_message_meta(&raw[..head_end])
+                .message_id
+                .unwrap_or_default();
+            out.push((key, mid));
+        }
+    }
+    Ok(out)
+}
+
+const STREAMING_PARQUET_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+fn parquet_is_large(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.len() > STREAMING_PARQUET_THRESHOLD)
+        .unwrap_or(false)
+}
+
+/// Read only requested INT64 columns (row group by row group).
+fn read_parquet_i64_columns(path: &Path, columns: &[&str]) -> StoreResult<Option<Vec<Vec<i64>>>> {
+    let file = std::fs::File::open(path)?;
+    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+    let schema = reader.metadata().file_metadata().schema_descr();
+    let mut indices = Vec::with_capacity(columns.len());
+    for want in columns {
+        let Some(idx) = schema.columns().iter().position(|c| c.name() == *want) else {
+            return Ok(None);
+        };
+        indices.push(idx);
+    }
+    let mut out: Vec<Vec<i64>> = vec![Vec::new(); columns.len()];
+    for rg_idx in 0..reader.metadata().num_row_groups() {
+        let rg = reader.get_row_group(rg_idx).map_err(pq_err)?;
+        for (slot, &col_idx) in indices.iter().enumerate() {
+            let col_reader = rg.get_column_reader(col_idx).map_err(pq_err)?;
+            let mut typed = get_typed_column_reader::<Int64Type>(col_reader);
+            loop {
+                let mut values: Vec<i64> = Vec::new();
+                let (records_read, values_read, _) = typed
+                    .read_records(1024, None, None, &mut values)
+                    .map_err(pq_err)?;
+                if records_read == 0 && values_read == 0 {
+                    break;
+                }
+                out[slot].extend(values.into_iter().take(values_read));
+                if records_read == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Build listing metadata from DuckDB header columns without loading raw
+/// bodies. Used for multi-GB folders so the UI can open them safely.
+fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<MessageMeta>>> {
+    let Some(mut scols) = read_parquet_string_columns(
+        path,
+        &[
+            "key",
+            "flags",
+            "subject",
+            "from_addr",
+            "to_addr",
+            "message_id",
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(mut icols) = read_parquet_i64_columns(path, &["date", "internal_date"])? else {
+        return Ok(None);
+    };
+    let internal_dates = icols.pop().unwrap_or_default();
+    let dates = icols.pop().unwrap_or_default();
+    let mids = scols.pop().unwrap_or_default();
+    let tos = scols.pop().unwrap_or_default();
+    let froms = scols.pop().unwrap_or_default();
+    let subjects = scols.pop().unwrap_or_default();
+    let flags = scols.pop().unwrap_or_default();
+    let keys = scols.pop().unwrap_or_default();
+    let n = keys.len();
+    let mut out = Vec::with_capacity(n);
+    for (i, key) in keys.iter().enumerate() {
+        // `internal_date` is the metadata copy of the RFC 5322 Date header;
+        // the base `date` column is insertion time and must only be a fallback.
+        let real_date = internal_dates
+            .get(i)
+            .copied()
+            .filter(|v| *v > 0)
+            .or_else(|| dates.get(i).copied().filter(|v| *v > 0));
+        let mid = mids.get(i).map(|s| s.trim()).filter(|s| !s.is_empty());
+        out.push(MessageMeta {
+            id: key.clone(),
+            folder: Arc::from(folder),
+            flags: Flags::from_maildir(flags.get(i).map(String::as_str).unwrap_or("")),
+            size: 0,
+            internal_date: real_date,
+            message_id: mid.map(str::to_string),
+            from: froms.get(i).cloned().unwrap_or_default(),
+            to: tos.get(i).cloned().unwrap_or_default(),
+            subject: subjects.get(i).cloned().unwrap_or_default(),
+            date: real_date,
+            has_attachments: false,
+            tags: Vec::new(),
+            references: Vec::new(),
+        });
+    }
+    Ok(Some(out))
+}
+
+/// Read one row from a large Parquet folder by streaming rows (one raw
+/// message at a time) instead of collecting every row in memory.
+fn read_parquet_row_stream(
+    path: &Path,
+    store_key: &[u8; 32],
+    id: &str,
+) -> StoreResult<Option<StoredMessage>> {
+    let file = std::fs::File::open(path)?;
+    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+    let iter = reader.get_row_iter(None).map_err(pq_err)?;
+    for row in iter {
+        let row = row.map_err(pq_err)?;
+        let (mut key, mut fl, mut dt, mut raw_enc) =
+            (String::new(), String::new(), 0i64, Vec::new());
+        for (name, field) in row.get_column_iter() {
+            match (name.as_str(), field) {
+                ("key", Field::Bytes(b)) => key = String::from_utf8_lossy(b.data()).into_owned(),
+                ("key", Field::Str(v)) => key = v.clone(),
+                ("flags", Field::Bytes(b)) => fl = String::from_utf8_lossy(b.data()).into_owned(),
+                ("flags", Field::Str(v)) => fl = v.clone(),
+                ("date", Field::Long(v)) => dt = *v,
+                ("raw", Field::Bytes(b)) => raw_enc = b.data().to_vec(),
+                _ => {}
+            }
+        }
+        if key == id {
+            let raw = decrypt_raw(store_key, &raw_enc)?;
+            return Ok(Some(StoredMessage {
+                key,
+                flags: Flags::from_maildir(&fl),
+                date: dt,
+                raw,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn read_parquet(
@@ -2871,6 +3187,63 @@ impl Store {
         Ok(key)
     }
 
+    /// Append a batch of raw messages in one folder rewrite. IMAP sync
+    /// uses this for backlogs so fetching N messages does not rewrite the
+    /// whole folder N times. Large Parquet folders stream old rows chunk by
+    /// chunk so appending does not materialize the whole mailbox in RAM.
+    pub fn add_messages_raw(
+        &self,
+        folder: &str,
+        messages: &[(Vec<u8>, Flags)],
+    ) -> StoreResult<Vec<String>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let date = rustbird_mime::now_unix();
+        let mut keys = Vec::with_capacity(messages.len());
+        let mut additions = Vec::with_capacity(messages.len());
+        for (raw, flags) in messages {
+            let key = unique_name();
+            additions.push(StoredMessage {
+                key: key.clone(),
+                flags: *flags,
+                date,
+                raw: raw.clone(),
+            });
+            keys.push(key);
+        }
+        let (format, path, large) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            let (format, path) = self.resolve_folder(folder)?;
+            let large = matches!(
+                format,
+                StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            ) && std::fs::metadata(&path)
+                .map(|m| m.len() > 64 * 1024 * 1024)
+                .unwrap_or(false);
+            (format, path, large)
+        };
+        if large {
+            let key = self.current_key();
+            let mode = self.encryption_mode();
+            let wk = match mode {
+                EncryptionMode::None => None,
+                mode => Some((&key, mode)),
+            };
+            rewrite_parquet_streaming(&path, &additions, &[], &key, wk)?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.remove(folder);
+            }
+            gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+            return Ok(keys);
+        }
+        let _ = format;
+        let mut rows = self.read_rows(folder)?;
+        rows.extend(additions);
+        self.write_rows(folder, &rows)?;
+        Ok(keys)
+    }
+
     /// Read a streamed message into the folder; returns its key.
     pub fn add_message_reader(
         &self,
@@ -2941,8 +3314,21 @@ impl Store {
             self.put_cached_metas(folder, fp, tag_stamp, Arc::clone(&arc));
             return Ok(arc);
         }
-        let rows = self.read_rows_format_locked(format, &path, true)?;
-        let mut out: Vec<MessageMeta> = rows.iter().map(|r| self.meta_for_row(folder, r)).collect();
+        let fast = if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && parquet_is_large(&path)
+        {
+            read_parquet_meta_fast(&path, folder)?
+        } else {
+            None
+        };
+        let mut out: Vec<MessageMeta> = if let Some(metas) = fast {
+            metas
+        } else {
+            let rows = self.read_rows_format_locked(format, &path, true)?;
+            rows.iter().map(|r| self.meta_for_row(folder, r)).collect()
+        };
         out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
         let arc = Arc::new(Self::with_tags(&out, &tag_map));
         self.put_cached_metas(folder, fp, tag_stamp, Arc::clone(&arc));
@@ -3031,11 +3417,23 @@ impl Store {
     /// carries filename/content-type, decoded size and `part_index`;
     /// call [`Store::read_attachment`] to decode one on demand.
     pub fn read_message(&self, folder: &str, id: &str) -> StoreResult<Message> {
-        let rows = self.read_rows(folder)?;
-        let row = rows
-            .iter()
-            .find(|r| r.key == id)
-            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        let row = if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && parquet_is_large(&path)
+        {
+            read_parquet_row_stream(&path, &self.current_key(), id)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
+        } else {
+            let rows = self.read_rows(folder)?;
+            rows.into_iter()
+                .find(|r| r.key == id)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
+        };
         let mut m = rustbird_mime::parse_message_lazy_attachments(&row.raw);
         m.tags = self.tags_of(&row.key);
         m.id = row.key.clone();
@@ -3061,6 +3459,19 @@ impl Store {
     }
 
     pub fn read_raw(&self, folder: &str, id: &str) -> StoreResult<Vec<u8>> {
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && parquet_is_large(&path)
+        {
+            return read_parquet_row_stream(&path, &self.current_key(), id)?
+                .map(|r| r.raw)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
         let rows = self.read_rows(folder)?;
         rows.into_iter()
             .find(|r| r.key == id)
@@ -3300,11 +3711,86 @@ impl Store {
 
     /// Flags of every message in `folder`, keyed by message key.
     pub fn flags_by_key(&self, folder: &str) -> StoreResult<HashMap<String, Flags>> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+        let (format, path) = self.resolve_folder(folder)?;
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) {
+            if let Some(mut cols) = read_parquet_string_columns(&path, &["key", "flags"])? {
+                let flags = cols.pop().unwrap_or_default();
+                let keys = cols.pop().unwrap_or_default();
+                return Ok(keys
+                    .into_iter()
+                    .zip(flags)
+                    .map(|(k, f)| (k, Flags::from_maildir(&f)))
+                    .collect());
+            }
+        }
         let mut out = HashMap::new();
-        for row in self.read_rows(folder)? {
+        for row in self.read_rows_format_locked(format, &path, false)? {
             out.insert(row.key, row.flags);
         }
         Ok(out)
+    }
+
+    /// Message keys paired with their Message-ID header in `folder`.
+    /// DuckDB-shaped Parquet reads the metadata column without touching
+    /// raw bodies; other formats parse headers from the rows.
+    pub fn message_ids(&self, folder: &str) -> StoreResult<Vec<(String, String)>> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+        let (format, path) = self.resolve_folder(folder)?;
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) {
+            if let Some(mut cols) = read_parquet_string_columns(&path, &["key", "message_id"])? {
+                let mids = cols.pop().unwrap_or_default();
+                let keys = cols.pop().unwrap_or_default();
+                return Ok(keys.into_iter().zip(mids).collect());
+            }
+            return read_parquet_message_ids_stream(&path, &self.current_key());
+        }
+        let rows = self.read_rows_format_locked(format, &path, true)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let head_end = rustbird_mime::header_block_end(&row.raw).min(row.raw.len());
+                let mid = rustbird_mime::parse_message_meta(&row.raw[..head_end])
+                    .message_id
+                    .unwrap_or_default();
+                (row.key, mid)
+            })
+            .collect())
+    }
+
+    /// Rewrite a large DuckDB Parquet folder streaming through rows so
+    /// header metadata columns (message dates, addresses, message ids) are
+    /// regenerated from the raw messages with current parsing rules.
+    pub fn repair_folder_metadata(&self, folder: &str) -> StoreResult<bool> {
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        if !matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) || !parquet_is_large(&path)
+        {
+            return Ok(false);
+        }
+        let store_key = self.current_key();
+        let mode = self.encryption_mode();
+        let wk = match mode {
+            EncryptionMode::None => None,
+            mode => Some((&store_key, mode)),
+        };
+        rewrite_parquet_streaming(&path, &[], &[], &store_key, wk)?;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(folder);
+        }
+        gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+        Ok(true)
     }
 
     fn update_flags(
@@ -3313,14 +3799,44 @@ impl Store {
         id: &str,
         f: impl FnOnce(&mut Flags),
     ) -> StoreResult<Flags> {
-        let mut rows = self.read_rows(folder)?;
-        let row = rows
-            .iter_mut()
-            .find(|r| r.key == id)
-            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
-        f(&mut row.flags);
-        let flags = row.flags;
-        self.write_rows(folder, &rows)?;
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        let (flags, large_streaming) = if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && parquet_is_large(&path)
+        {
+            let row = read_parquet_row_stream(&path, &self.current_key(), id)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+            let mut flags = row.flags;
+            f(&mut flags);
+            (flags, true)
+        } else {
+            let mut rows = self.read_rows(folder)?;
+            let row = rows
+                .iter_mut()
+                .find(|r| r.key == id)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+            f(&mut row.flags);
+            let flags = row.flags;
+            self.write_rows(folder, &rows)?;
+            (flags, false)
+        };
+        if large_streaming {
+            let store_key = self.current_key();
+            let mode = self.encryption_mode();
+            let wk = match mode {
+                EncryptionMode::None => None,
+                mode => Some((&store_key, mode)),
+            };
+            rewrite_parquet_streaming(&path, &[], &[(id.to_string(), flags)], &store_key, wk)?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.remove(folder);
+            }
+            gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+        }
         // Flag edits are the common write path (opening/starring mail).
         // Refresh the already-built index entry and fingerprint directly so
         // the folder stays on the fast indexed path instead of forcing a
@@ -3337,6 +3853,61 @@ impl Store {
     pub fn set_flags(&self, folder: &str, id: &str, flags: Flags) -> StoreResult<()> {
         self.update_flags(folder, id, |f| *f = flags)?;
         Ok(())
+    }
+
+    /// Apply flag updates for many keys in one folder rewrite. Used by
+    /// CONDSTORE sync so refreshing a large folder does not rewrite the
+    /// whole file once per message.
+    pub fn set_flags_many(&self, folder: &str, updates: &[(String, Flags)]) -> StoreResult<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && parquet_is_large(&path)
+        {
+            let store_key = self.current_key();
+            let mode = self.encryption_mode();
+            let wk = match mode {
+                EncryptionMode::None => None,
+                mode => Some((&store_key, mode)),
+            };
+            rewrite_parquet_streaming(&path, &[], updates, &store_key, wk)?;
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.remove(folder);
+            }
+            gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+            return Ok(updates.len());
+        }
+        let wanted: HashMap<&str, Flags> = updates.iter().map(|(k, f)| (k.as_str(), *f)).collect();
+        let mut rows = self.read_rows(folder)?;
+        let mut changed: Vec<(String, Flags)> = Vec::new();
+        for row in &mut rows {
+            if let Some(flags) = wanted.get(row.key.as_str()) {
+                if row.flags != *flags {
+                    row.flags = *flags;
+                    changed.push((row.key.clone(), *flags));
+                }
+            }
+        }
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        self.write_rows(folder, &rows)?;
+        let db_path = gloda::gloda_db_path(&self.root);
+        if db_path.is_file() {
+            if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                for (id, flags) in &changed {
+                    let _ = g.update_folder_flags(self, folder, id, *flags);
+                }
+            }
+        }
+        Ok(changed.len())
     }
 
     pub fn toggle_flags(&self, folder: &str, id: &str, mask: Flags) -> StoreResult<Flags> {

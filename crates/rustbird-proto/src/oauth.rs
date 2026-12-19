@@ -471,11 +471,12 @@ pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<Strin
     if let Some(s) = secret {
         params.push(("client_secret".into(), s));
     }
-    if oauth.provider == OAuthProvider::Microsoft {
-        // v2 endpoint: request the same mail scopes again so the access
-        // token stays audience-bound to outlook.office.com.
-        params.push(("scope".into(), endpoints(oauth.provider).scope.into()));
-    }
+    // Microsoft refresh tokens are bound to the scopes originally granted
+    // (for imported Thunderbird sessions: IMAP/POP/SMTP + offline_access).
+    // Re-requesting our full authorize scope here can include scopes the
+    // original consent did not grant, which fails with AADSTS70000. Omitting
+    // `scope` lets the v2 endpoint issue an access token for the original
+    // grant, matching Thunderbird's own refresh behavior.
     let tokens = post_token(oauth.provider, &params).map_err(|e| match e {
         ProtoError::Auth(m) if m.contains("invalid_grant") => ProtoError::Auth(format!(
             "{} — the sign-in for {} expired or was revoked; sign in with {} again",

@@ -778,6 +778,7 @@ pub fn sync_folder(
                         let mut modseqs = prev.modseqs.clone();
                         let mut synced_flags = prev.flags.clone();
                         let mut synced_kw = prev.keywords.clone();
+                        let mut flag_updates: Vec<(String, Flags)> = Vec::new();
                         for uid in &delta.vanished {
                             modseqs.remove(uid);
                             synced_flags.remove(uid);
@@ -795,7 +796,7 @@ pub fn sync_folder(
                                 if let Some(key) =
                                     uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned()
                                 {
-                                    let _ = store.set_flags(local, &key, fm.flags);
+                                    flag_updates.push((key.clone(), fm.flags));
                                     let kw = pull_keywords(
                                         store,
                                         &key,
@@ -807,6 +808,7 @@ pub fn sync_folder(
                                 }
                             }
                         }
+                        let _ = store.set_flags_many(local, &flag_updates);
                         state.folders.insert(
                             remote.to_string(),
                             FolderModseqs {
@@ -857,6 +859,13 @@ pub fn sync_folder(
         .filter(|u| uidmap.entries.contains_key(&format!("{}{}", prefix, u)))
         .collect();
     let mut changed = 0usize;
+    // First CONDSTORE pass for a folder (no modseq baseline yet): record
+    // server state without rewriting every existing local row. This keeps
+    // large imported folders syncing; later passes apply real deltas.
+    let bootstrap = prev
+        .as_ref()
+        .is_none_or(|p| p.uidvalidity != uidvalidity || p.modseqs.is_empty());
+    let mut flag_updates: Vec<(String, Flags)> = Vec::new();
     for chunk in known.chunks(500) {
         let fetched = client
             .fetch_uids(chunk, "(UID FLAGS MODSEQ)")
@@ -868,15 +877,23 @@ pub fn sync_folder(
             if modseqs.get(&uid) != Some(&ms) {
                 synced_flags.insert(uid, syncable_flags(fm.flags).0);
                 if let Some(key) = uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned() {
-                    let _ = store.set_flags(local, &key, fm.flags);
-                    let kw = pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
-                    synced_kw.insert(uid, kw);
-                    changed += 1;
+                    if bootstrap {
+                        let kws = tags::normalize_tags(&tags::tag_keywords(
+                            fm.keywords.iter().map(|k| k.as_str()),
+                        ));
+                        synced_kw.insert(uid, kws);
+                    } else {
+                        flag_updates.push((key.clone(), fm.flags));
+                        let kw = pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
+                        synced_kw.insert(uid, kw);
+                        changed += 1;
+                    }
                 }
             }
             modseqs.insert(uid, ms);
         }
     }
+    let _ = store.set_flags_many(local, &flag_updates);
     let mut vanished = 0usize;
     if same_validity {
         let current: HashSet<u32> = current_uids.iter().copied().collect();
