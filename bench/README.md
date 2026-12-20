@@ -97,6 +97,54 @@ running from a mounted DMG reads its code from the disk image. Windows
 process virtual-memory counters are not directly comparable one-to-one
 with macOS `phys_footprint`; RSS is included alongside.
 
+## Interactive scenarios (Windows)
+
+`bench/aspects.py` is the broader interactive counterpart to the startup
+benchmark, in the spirit of scenario-based mail-client benchmarks such as
+Hyperbox's: instead of only launching on an Inbox, it drives both apps from
+outside and measures many aspects on the same generated 5,000-message Inbox
+plus a 500-message Archive folder.
+
+```powershell
+py -m pip install pyautogui mss numpy      # once
+cargo build --release -p rustbird-cli -p rustbird-design
+py bench\aspects.py                        # warm-up + measured suite + 45 s soak per app
+py bench\aspects.py --soak-seconds 0       # scenarios only
+```
+
+It writes `bench/results/aspects-<timestamp>.md`, `.json` and
+`latest-aspects.md`. Dependencies are only for the test driver; neither app
+is modified.
+
+Scenarios: `open-plain`, `open-html`, `open-attach` (message types from the
+corpus), `read-20` (20 consecutive Down presses), `search` (typing `invoice`
+in quick filter), `folders` (Inbox -> Archive -> Inbox), `tabs` (Address
+Book, Calendar, Tasks, Settings), `reply-compose` (Reply opens a compose
+window, then closes), `scroll` (19 wheel steps), `resize` (shrink/restore),
+`idle` (10 s) and `rest` (15 s after the suite), plus repeated read/rest
+soak cycles.
+
+- **Latency:** input event -> first captured screen change with `mss`; the
+  capture cadence is about one display refresh (~16 ms), so sub-frame
+  differences are not resolved. `reply-compose` measures new-window mapped
+  time; `resize` measures relayout time until CPU activity settles.
+- **CPU / memory:** the app process tree is sampled every 50 ms with the
+  same Win32 counters as `bench/bench.py` (private bytes and working-set
+  RSS); per-scenario values are CPU seconds, private memory start/peak/end.
+- **Isolation and fairness:** each app gets a fresh profile from the same
+  generated mailboxes and `RUSTBIRD_THUNDERBIRD_DIR` points at an empty
+  directory so Rustbird cannot import the host's Thunderbird mail or
+  credentials. Thunderbird gets a synthetic local identity (and a synthetic
+  Archive mbox) so Reply opens a compose window; its one-time default-app
+  prompt is dismissed during the unmeasured warm-up. Both windows are placed
+  at the same 1500x920 position; app-specific UI coordinates are in
+  `LAYOUT`. No real profile is used or modified.
+- **Limits:** offline only - no IMAP/SMTP network sync, real mail, themes
+  or installers are benchmarked here. Thunderbird and Rustbird use different
+  rendering stacks (Gecko vs GPUI), so screen-change latency includes each
+  UI's repaint path. Windows-only; the startup benchmark remains
+  cross-platform.
+
 ## Budgets
 
 `bench/budgets.json` holds upper limits for Rustbird (seconds, MiB, % of a
