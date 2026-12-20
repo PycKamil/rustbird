@@ -77,36 +77,92 @@ is not ported.
 
 ## Benchmark
 
-Opening a generated Inbox of 5,000 complex messages (43.6 MiB mbox;
-corpus v2: plain/long quoted-text, HTML multipart/alternative, mixed with
-1,760 attachments, nested multipart, encoded-word/unicode headers) with
-warm caches, median of 5 runs, Rustbird release build vs Thunderbird 162.0,
-each in its own fresh profile. Apple M4 Pro, 48 GB, macOS 27.2.1 (2026-12-15).
+Both apps are measured from outside on the same generated Inbox of 5,000
+complex messages (43.6 MiB mbox; corpus v2: plain/long quoted-text, HTML
+multipart/alternative, 1,760 attachments, nested multipart, encoded-word/
+unicode headers) plus a 500-message Archive folder, each in its own fresh
+throw-away profile isolated from host mail. Latest measurements below are
+Rustbird 0.4.0 (design-parity release app) vs Thunderbird 162.0 on Windows 11,
+Intel Core i7-8750H, 15 GB RAM, 1920x1080 at 125% scaling (2026-12-20).
+Earlier macOS Apple M4 Pro results (2026-12-15) are preserved in
+[`bench/results/2026-12-15-1706.md`](bench/results/2026-12-15-1706.md).
 
-| Metric | Rustbird | Thunderbird 162.0 |
+### Startup and idle
+
+Median of 5 warm runs after one unmeasured warm-up per app; the whole process
+tree is sampled every 250 ms with Win32 process times, memory and I/O counters
+(`proc_pid_rusage` on macOS). "Ready" is the first 2 s after the window with
+< 10 % of a core in use. Memory is private bytes (Windows; footprint on macOS)
+and working-set RSS.
+
+| Metric | Rustbird @ e0a9832 | Thunderbird 162.0 |
 |---|---|---|
-| Window with the Inbox | **0.25 s** | 0.78 s |
-| Ready (CPU settled) | **0.26 s** | 1.75 s |
-| CPU time until ready | **0.67 s** | 2.24 s |
-| Memory when ready (footprint, all processes) | **185 MiB** | 750 MiB |
-| Peak memory (footprint, all processes) | **188 MiB** | 750 MiB |
-| Peak memory (RSS, all processes) | **111 MiB** | 835 MiB |
-| Memory at 90 s (footprint, all processes) | **72 MiB** | 510 MiB |
-| Memory at 90 s (RSS, all processes) | **110 MiB** | 825 MiB |
-| Idle CPU, 60–90 s after launch | **0.1 %** of a core | 0.4 % |
-| Disk written by 90 s | **0.0 MiB** | 1.1 MiB |
-| Processes | **1** | 5 |
-| Quit | **0.03 s** | 0.09 s |
-| App bundle on disk | **20.8 MiB** | 554.8 MiB |
-| Main executable (Thunderbird: + XUL) | **18.2 MiB** | 379.5 MiB |
-| Profile on disk after the runs | **52.9 MiB** | 69.7 MiB |
+| Window with the Inbox | **0.86 s** | 1.40 s |
+| Ready (CPU settled) | **1.25 s** | 3.00 s |
+| CPU time until ready | **0.98 s** | 1.98 s |
+| Memory when ready (private, all processes) | **57 MiB** | 447 MiB |
+| Peak memory (private, all processes) | **86 MiB** | 447 MiB |
+| Peak memory (RSS, all processes) | **114 MiB** | 587 MiB |
+| Memory at 90 s (private, all processes) | **51 MiB** | 414 MiB |
+| Memory at 90 s (RSS, all processes) | **80 MiB** | 567 MiB |
+| Idle CPU, 60-90 s after launch | **0.4 %** of a core | 2.9 % |
+| Disk written by 90 s | **0.0 MiB** | 3.3 MiB |
+| Processes (peak) | **1** | 6 |
+| Quit | **0.06 s** | 0.24 s |
+| App install / bundle on disk | **51.2 MiB** | 359.7 MiB |
+| Main executable (Thunderbird: + `xul.dll`) | **51.2 MiB** | 205.5 MiB |
+| Profile on disk after the runs | **57.6 MiB** | 70.1 MiB |
 
-Both apps are measured the same way from outside by
-[`bench/bench.py`](bench/README.md): the whole process tree is sampled
-with `proc_pid_rusage` every 250 ms, "ready" is the first 2 s after the
-window with < 10 % of a core in use, quit is a quit Apple event to that
-pid. Raw samples: [`bench/results/2026-12-15-1706.md`](bench/results/2026-12-15-1706.md).
-Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
+Raw samples: [`bench/results/2026-12-20-2252.md`](bench/results/2026-12-20-2252.md).
+Reproduce with `py bench\bench.py --rustbird-app target\release\rustbird-design.exe`
+(or `python3 bench/bench.py` on macOS; `--quick` for a smoke test).
+
+### Interactive scenarios
+
+[`bench/aspects.py`](bench/README.md#interactive-scenarios-windows) drives both
+apps through the same actions after a warm-up and measures input-to-first-screen-
+change latency (ms, median with p95 in parentheses; `mss` screen capture at
+~16 ms cadence), CPU time and private memory (50 ms process-tree sampling).
+Rustbird: 5 soak cycles / 40 messages; Thunderbird: 6 cycles / 48 messages.
+Raw samples: [`bench/results/aspects-2026-12-20-2318.md`](bench/results/aspects-2026-12-20-2318.md).
+
+| Scenario | Rustbird median (p95) | Thunderbird median (p95) | Samples |
+|---|---:|---:|---:|
+| Open plain-text message | 241.1 (243.3) ms | **125.3 (264.9) ms** | 3 |
+| Open HTML multipart message | 226.2 (242.7) ms | **107.3 (108.0) ms** | 3 |
+| Open message with attachment | 254.9 (259.8) ms | **105.6 (111.4) ms** | 3 |
+| Read 20 messages in a row (Down) | **238.2 (276.8) ms** | 322.3 (337.7) ms | 20 |
+| Quick-filter search (`invoice`) | **138.5 ms** | 303.2 ms | 1 |
+| Folder switch (Inbox -> Archive -> Inbox) | **58.0 (74.8) ms** | 90.1 (110.2) ms | 2 |
+| Tabs (Address Book, Calendar, Tasks, Settings) | **99.2 (110.6) ms** | 121.9 (326.6) ms | 4 |
+| Reply compose window opens | **180.7 ms** | 376.9 ms | 1 |
+| Scroll message list (first repaint) | **60.6 ms** | 87.1 ms | 1 |
+| Resize window (relayout settle) | 313.0 (572.9) ms | **61.2 (63.0) ms** | 2 |
+
+| CPU / memory | Rustbird | Thunderbird 162.0 |
+|---|---|---|
+| Idle 10 s CPU / private memory start -> end | **0.00 s / 56 -> 52 MiB** | 0.19 s / 431 -> 442 MiB |
+| After suite rest 15 s (private memory start -> end) | **71 -> 67 MiB** | 691 -> 561 MiB |
+| Read+rest soak (45 s, private memory start/peak/end) | **55 / 123 / 53 MiB** | 441 / 441 / 403 MiB |
+| Soak rest idle CPU | **0.0 %** of a core | 0.0 % |
+| Compose window open CPU time | **0.19 s** | 0.61 s |
+| Open 20 messages in a row CPU time | 3.42 s | **1.34 s** |
+| Quick-filter search CPU time | **0.27 s** | 0.38 s |
+| Tab switches CPU time | **0.05 s** | 1.56 s |
+
+What the numbers say: Rustbird shows its window ~1.6x sooner (ready ~2.4x
+sooner), uses roughly one-eighth of Thunderbird's private memory (and a flat
+read/rest soak), and is faster at
+search, folder/tab switches, opening a reply compose window and first scroll
+repaint. Thunderbird's cached Gecko reader is faster at opening a single
+message (~0.11 s vs Rustbird's ~0.23-0.25 s, the clearest Rustbird
+bottleneck in this encrypted Parquet profile); in rapid-fire reading Rustbird
+wins because Thunderbird's slower complex-message renders build a backlog.
+The resize metric is a single-pass relayout-to-CPU-quiet measurement and is
+noisy (one slow relayout in the Rustbird pass). This suite is offline: network
+sync, real mail and installers are not included. Thunderbird/Windows uses
+private bytes instead of macOS `phys_footprint`, so compare within a platform,
+not across the two tables.
 
 ## Coverage
 

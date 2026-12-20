@@ -1166,11 +1166,11 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
-    (out / f"{stamp}.md").write_text(md)
+    (out / f"{stamp}.md").write_text(md, encoding="utf-8")
     (out / f"{stamp}.json").write_text(json.dumps({"results": results, "sizes": sizes, "versions": versions, "commit": commit,
                                                     "platform": platform.system(), "system": os_name, "chip": chip,
-                                                    "messages": a.messages, "corpus": corpus, "idle_from": a.idle_from, "idle_seconds": a.idle_seconds}, indent=2))
-    (out / "latest.md").write_text(md)
+                                                    "messages": a.messages, "corpus": corpus, "idle_from": a.idle_from, "idle_seconds": a.idle_seconds}, indent=2), encoding="utf-8")
+    (out / "latest.md").write_text(md, encoding="utf-8")
     print("\n" + md)
     print(f"wrote {out / (stamp + '.md')}")
 
