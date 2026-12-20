@@ -627,6 +627,12 @@ impl DesignApp {
                         .save(&profile_dir)
                         .map_err(|e| format!("Saving imported accounts failed: {}", e))?;
                 }
+                let creds = rustbird_app::thunderbird_creds::import_credentials_from_roots(
+                    &profile_dir,
+                    &mut profile,
+                    &roots,
+                    true,
+                );
                 let mail = store
                     .migrate_thunderbird_from_roots(&roots)
                     .map_err(|e| format!("Thunderbird mail import failed: {}", e))?;
@@ -652,8 +658,20 @@ impl DesignApp {
                 if sigs > 0 {
                     parts.push(format!("{} PDF signature(s)", sigs));
                 }
+                if creds.accounts_updated > 0
+                    || creds.oauth_tokens_imported > 0
+                    || creds.passwords_imported > 0
+                {
+                    parts.push(creds.summary());
+                } else if !creds.errors.is_empty() {
+                    parts.push(format!("credential warnings: {}", creds.errors.join("; ")));
+                }
                 if parts.is_empty() {
-                    if accounts.profiles == 0 && mail.profiles == 0 && sigs == 0 {
+                    if accounts.profiles == 0
+                        && creds.profiles == 0
+                        && mail.profiles == 0
+                        && sigs == 0
+                    {
                         return Ok(Some(
                             "No Thunderbird profile data found in the selected folder(s)."
                                 .to_string(),
@@ -2215,7 +2233,7 @@ impl DesignApp {
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Import Thunderbird imports accounts/identities, mail folders and saved PDF signatures from a detected Thunderbird profile (or lets you choose one). Import .mbox adds a single mailbox file to Inbox; Export saves the selected folder as an .mbox archive (messages only)."),
+                                    .child("Import Thunderbird imports accounts/identities, saved passwords and OAuth refresh tokens, mail folders and saved PDF signatures from a detected Thunderbird profile (or lets you choose one). Import .mbox adds a single mailbox file to Inbox; Export saves the selected folder as an .mbox archive (messages only)."),
                             ),
                     );
             }
