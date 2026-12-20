@@ -5,11 +5,10 @@
 <h1 align="center">Rustbird</h1>
 
 <p align="center">
-  An independent mail client written in Rust — a from-scratch
-  reimplementation of the mail-engine core of
-  <a href="https://github.com/thunderbird/thunderbird-desktop">Thunderbird</a>
-  (<code>mailnews/</code>: IMAP, POP3, SMTP, MIME, Parquet/SQLite/mbox storage,
-  search, address book, compose) without the Gecko/XUL runtime.
+  Thunderbird's mail engine and desktop experience, rebuilt from scratch in
+  Rust: IMAP/POP3/SMTP, MIME, encrypted searchable storage, address book,
+  calendar, compose, and a Thunderbird-layout three-pane desktop app (GPUI) -
+  without the Gecko/XUL runtime.
 </p>
 
 <p align="center">
@@ -24,10 +23,55 @@
 
 Thunderbird itself is a ~650 MB C++/JS/XUL codebase on top of Gecko.
 Rustbird re-implements its mail engine as ordinary Rust crates driven by a
-CLI, a terminal UI, and a desktop GUI (GPUI — see below).
+CLI, a terminal UI, and two desktop apps (GPUI - see below): `rustbird-gui`
+for functional parity and `rustbird-design` for Thunderbird's visual and
+interaction design (published for Windows as a single `rustbird.exe`).
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for
 the subsystem mapping and [docs/PARITY.md](docs/PARITY.md) for what is and
 is not ported.
+
+## Highlights (Rustbird 0.4.0)
+
+- **Thunderbird-layout desktop app** (`rustbird-design`): three-pane mail
+  window with resizable panes, column sorting, threading, quick filter,
+  saved-search virtual folders, Thunderbird-style account/folder groups,
+  context menus, HTML reading pane with remote-image blocking, separate
+  compose window, Address Book, Calendar/Tasks, and a full Settings pane.
+- **Encrypted profile and store vault**: mail folders and saved profile data
+  (accounts, settings, contacts, calendars, signatures, tags, filters, OAuth
+  tokens, `.env` credentials, compose autosaves) are encrypted at rest with
+  AES-256-GCM, wrapped by a rotatable envelope key with exported recovery
+  keys; passwords stay in encrypted `.env`/OS keychain references, never in
+  plaintext `accounts.json`. Search index contents are encrypted too.
+- **Thunderbird migration**: first run imports mbox folders,
+  accounts/identities/signatures and saved PDF signatures; signed-in
+  Thunderbird IMAP/POP3/SMTP passwords and Google/Microsoft OAuth refresh
+  tokens are adopted automatically when the Thunderbird profile has no
+  Primary Password (and via explicit Import Thunderbird / Import Thunderbird
+  sign-ins actions).
+- **Gmail and Microsoft 365 / Outlook.com sign-in**: one-click Gmail and
+  Outlook account setup, OAuth2 + XOAUTH2 with PKCE/loopback, token refresh
+  and rotation; plus IMAP/POP3/SMTP with TLS/STARTTLS, IDLE push and
+  CONDSTORE/QRESYNC two-way flag and move sync.
+- **Large-mailbox sync**: streamed/batched Parquet folder writes, metadata
+  column listings, UID-map backfill for legacy folders, correct RFC 5322
+  dates in fast listings, and new-mail reservation that does not hide newly
+  arrived messages.
+- **Selectable storage**: Parquet + DuckDB (default), Parquet, SQLite,
+  CAS with lossless recompression, Message files (`.eml`) or
+  Thunderbird-compatible Mbox - converted atomically when switched, with
+  other format files removed and encrypted at rest.
+- **Backups**: opaque binary encrypted exports with random Save As names;
+  choose **Export single file** (key embedded) or the safer **Export and
+  key** (separate one-time key); backup re-keying and legacy import.
+- **Compose, PDF, calendar and contacts**: recipient chips, formatting
+  toolbar, preview, drag/paste attachments, encrypted autosaved drafts, send
+  later; built-in PDF viewer/editor with saved signatures; Day/Week/Month
+  calendar with recurrence/reminders, tasks, vCard address book and iTIP
+  invites.
+- **Rustbird-only extras**: local CLI/TUI, read-only MCP server for agents
+  (stdio or loopback HTTP), message filters/tags, and workspace-wide unit,
+  mock-server and CLI end-to-end tests.
 
 **Trademark note:** Rustbird is an independent project and is not affiliated with or endorsed by Mozilla. "Thunderbird" is a trademark of the Mozilla Foundation, used here only to describe compatibility and the `mailnews/` sources credited in [NOTICE](NOTICE).
 
