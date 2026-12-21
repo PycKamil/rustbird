@@ -2751,6 +2751,12 @@ impl DesignApp {
                     }
                 } else {
                     self.pending_storage_format = None;
+                    if !res.attempted_accounts.is_empty() {
+                        // A failed sync may have refreshed credentials from
+                        // Thunderbird; pick up the saved account config.
+                        self.profile = Profile::load(&self.profile_dir);
+                        load_profile_env(&self.profile_dir);
+                    }
                     let raw = res.text.strip_prefix("ERR:").unwrap_or(&res.text);
                     let err = raw.split(" ERR:").last().unwrap_or(raw).trim().to_string();
                     self.set_status(format!("Failed: {}", err));

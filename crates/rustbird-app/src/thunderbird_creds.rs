@@ -528,6 +528,16 @@ pub fn import_credentials_from_roots(
     roots: &[PathBuf],
     overwrite: bool,
 ) -> CredentialImportReport {
+    import_credentials_from_roots_filtered(profile_dir, profile, roots, overwrite, None)
+}
+
+fn import_credentials_from_roots_filtered(
+    profile_dir: &Path,
+    profile: &mut Profile,
+    roots: &[PathBuf],
+    overwrite: bool,
+    only_account_id: Option<&str>,
+) -> CredentialImportReport {
     crate::backup::load_profile_env(profile_dir);
     let mut report = CredentialImportReport::default();
     let mut logins: Vec<ThunderbirdLogin> = Vec::new();
@@ -567,6 +577,11 @@ pub fn import_credentials_from_roots(
     let mut accounts_updated = 0usize;
 
     for account in &mut profile.accounts {
+        if let Some(id) = only_account_id {
+            if account.id != id {
+                continue;
+            }
+        }
         let mut touched = false;
         let provider = account_oauth_provider(account);
         let oauth_login = provider.and_then(|prov| {
@@ -718,6 +733,36 @@ pub fn import_credentials_from_roots(
     }
     report.accounts_updated = accounts_updated;
     report
+}
+
+/// Re-import credentials for one account from a signed-in Thunderbird
+/// profile, overwriting Rustbird's saved copy. Returns the updated account
+/// when a password or OAuth token was imported. Sync calls this after an
+/// authentication failure so credentials updated in Thunderbird are adopted
+/// automatically and the sync can retry without manual intervention.
+pub fn refresh_account_credentials_from_thunderbird(
+    profile_dir: &Path,
+    account_id: &str,
+) -> Option<Account> {
+    let mut profile = Profile::load(profile_dir);
+    if !profile.accounts.iter().any(|a| a.id == account_id) {
+        return None;
+    }
+    let roots = rustbird_core::discover_thunderbird_profile_dirs();
+    if roots.is_empty() {
+        return None;
+    }
+    let report = import_credentials_from_roots_filtered(
+        profile_dir,
+        &mut profile,
+        &roots,
+        true,
+        Some(account_id),
+    );
+    if report.passwords_imported == 0 && report.oauth_tokens_imported == 0 {
+        return None;
+    }
+    profile.accounts.into_iter().find(|a| a.id == account_id)
 }
 
 /// Auto-import signed-in Thunderbird credentials at startup when any

@@ -158,8 +158,9 @@ pub(crate) fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<Ac
 }
 
 /// Sync `accounts` (normally `profile.accounts`, or one selected
-/// account). Stops at the first failing account; `on_event` has
-/// already seen everything that succeeded before it.
+/// account). A rejected login is retried once after re-importing newer
+/// credentials from Thunderbird; per-account errors are emitted and
+/// returned after the remaining accounts have been attempted.
 pub fn sync_accounts(
     store: &Store,
     profile_dir: &Path,
@@ -174,86 +175,102 @@ pub fn sync_accounts(
     let rules = rustbird_core::filters::load_filters(profile_dir);
     let mut totals = SyncTotals::default();
     let mut errors: Vec<String> = Vec::new();
-    for acc in accounts {
-        let run = (|| -> AppResult<()> {
-            let _lock = lock_account(profile_dir, &acc.id)?;
-            let mut mail = |protocol: MailProtocol, c: NewMail| {
-                totals.new += c.new;
-                totals.junk += c.junk;
-                totals.filtered += c.filtered;
-                on_event(&SyncEvent::Mail {
-                    account: acc.id.clone(),
-                    protocol,
-                    new: c.new,
-                    junk: c.junk,
-                    filtered: c.filtered,
-                });
-            };
-            if opts.mail && !opts.explicit_pop3 {
-                if let Some(cfg) = &acc.imap {
-                    let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
-                        .map_err(|e| context("IMAP", &acc.id, e))?;
-                    mail(MailProtocol::Imap, r);
-                }
-            }
-            // POP3 only as fallback when IMAP isn't configured (or POP3 was
-            // asked for explicitly): both deliver the same mailbox, so
-            // syncing both duplicates Inbox. See Account::should_sync_pop3.
-            if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
-                if let Some(cfg) = &acc.pop3 {
-                    let r = sync_pop3(
-                        store,
-                        profile_dir,
-                        acc,
-                        cfg,
-                        junk,
-                        &rules,
-                        opts.delete_from_server,
-                    )
-                    .map_err(|e| context("POP3", &acc.id, e))?;
-                    mail(MailProtocol::Pop3, r);
-                }
-            }
-            let calendar = match opts.calendar {
-                CalendarSync::Off => false,
-                // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
-                // needed), so Microsoft-signed-in accounts skip calendar sync.
-                CalendarSync::OAuthAccounts => acc
-                    .imap
-                    .as_ref()
-                    .and_then(|c| c.oauth.as_ref())
-                    .is_some_and(|o| o.provider.is_google()),
-                CalendarSync::Required => true,
-            };
-            if calendar {
-                let result = rustbird_calendar::sync::sync_account(profile_dir, acc);
-                if opts.calendar == CalendarSync::Required {
-                    if let Err(e) = &result {
-                        return Err(AppError::Msg(format!(
-                            "CalDAV sync {} failed: {}",
-                            acc.id, e
-                        )));
+    for original in accounts {
+        let mut acc = original.clone();
+        let mut refreshed_from_thunderbird = false;
+        loop {
+            let run = (|| -> AppResult<()> {
+                let _lock = lock_account(profile_dir, &acc.id)?;
+                let mut mail = |protocol: MailProtocol, c: NewMail| {
+                    totals.new += c.new;
+                    totals.junk += c.junk;
+                    totals.filtered += c.filtered;
+                    on_event(&SyncEvent::Mail {
+                        account: acc.id.clone(),
+                        protocol,
+                        new: c.new,
+                        junk: c.junk,
+                        filtered: c.filtered,
+                    });
+                };
+                if opts.mail && !opts.explicit_pop3 {
+                    if let Some(cfg) = &acc.imap {
+                        let r = sync_imap(store, profile_dir, &acc, cfg, junk, &rules)
+                            .map_err(|e| context("IMAP", &acc.id, e))?;
+                        mail(MailProtocol::Imap, r);
                     }
                 }
-                on_event(&SyncEvent::Calendar {
-                    account: acc.id.clone(),
-                    result,
-                });
-            }
-            Ok(())
-        })();
-        if let Err(e) = run {
-            match e {
-                AppError::Locked(_) => return Err(e),
-                e => {
-                    let hint = credential_hint(acc, &format!("{}", e));
-                    on_event(&SyncEvent::Error {
+                // POP3 only as fallback when IMAP isn't configured (or POP3 was
+                // asked for explicitly): both deliver the same mailbox, so
+                // syncing both duplicates Inbox. See Account::should_sync_pop3.
+                if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
+                    if let Some(cfg) = &acc.pop3 {
+                        let r = sync_pop3(
+                            store,
+                            profile_dir,
+                            &acc,
+                            cfg,
+                            junk,
+                            &rules,
+                            opts.delete_from_server,
+                        )
+                        .map_err(|e| context("POP3", &acc.id, e))?;
+                        mail(MailProtocol::Pop3, r);
+                    }
+                }
+                let calendar = match opts.calendar {
+                    CalendarSync::Off => false,
+                    // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
+                    // needed), so Microsoft-signed-in accounts skip calendar sync.
+                    CalendarSync::OAuthAccounts => acc
+                        .imap
+                        .as_ref()
+                        .and_then(|c| c.oauth.as_ref())
+                        .is_some_and(|o| o.provider.is_google()),
+                    CalendarSync::Required => true,
+                };
+                if calendar {
+                    let result = rustbird_calendar::sync::sync_account(profile_dir, &acc);
+                    if opts.calendar == CalendarSync::Required {
+                        if let Err(e) = &result {
+                            return Err(AppError::Msg(format!(
+                                "CalDAV sync {} failed: {}",
+                                acc.id, e
+                            )));
+                        }
+                    }
+                    on_event(&SyncEvent::Calendar {
                         account: acc.id.clone(),
-                        error: hint.clone(),
+                        result,
                     });
-                    errors.push(hint);
+                }
+                Ok(())
+            })();
+            let Err(e) = run else {
+                break;
+            };
+            if matches!(&e, AppError::Locked(_)) {
+                return Err(e);
+            }
+            if !refreshed_from_thunderbird && is_auth_error(&e) {
+                refreshed_from_thunderbird = true;
+                if let Some(updated) =
+                    crate::thunderbird_creds::refresh_account_credentials_from_thunderbird(
+                        profile_dir,
+                        &acc.id,
+                    )
+                {
+                    acc = updated;
+                    continue;
                 }
             }
+            let hint = credential_hint(&acc, &format!("{}", e));
+            on_event(&SyncEvent::Error {
+                account: acc.id.clone(),
+                error: hint.clone(),
+            });
+            errors.push(hint);
+            break;
         }
     }
     if !errors.is_empty() {
@@ -291,6 +308,18 @@ fn context(kind: &str, account: &str, e: AppError) -> AppError {
         AppError::Locked(_) => e,
         e => AppError::Msg(format!("{} sync {} failed: {}", kind, account, e)),
     }
+}
+
+/// Whether a sync error means the saved credentials were rejected (or are
+/// unusable), so re-importing a newer Thunderbird sign-in can help.
+fn is_auth_error(e: &AppError) -> bool {
+    let msg = format!("{}", e).to_ascii_lowercase();
+    msg.contains("auth")
+        || msg.contains("login rejected")
+        || msg.contains("xoauth2")
+        || msg.contains("invalid_grant")
+        || msg.contains("password")
+        || msg.contains("token")
 }
 
 fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()> {
@@ -1017,6 +1046,20 @@ mod tests {
         drop(first);
         lock_account(&dir, "acct").expect("re-lock after release");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_errors_are_recognized() {
+        assert!(is_auth_error(&AppError::Msg(
+            "IMAP sync a failed: authentication failed: LOGIN rejected: NO authentication failed"
+                .into()
+        )));
+        assert!(is_auth_error(&AppError::Msg(
+            "IMAP sync a failed: authentication failed: XOAUTH2 rejected: NO".into()
+        )));
+        assert!(!is_auth_error(&AppError::Msg(
+            "IMAP sync a failed: IMAP NO: no such mailbox".into()
+        )));
     }
 
     #[test]
