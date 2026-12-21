@@ -5832,7 +5832,7 @@ impl DesignApp {
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.fg)
-                    .child("Rustbird Design"),
+                    .child("Rustbird"),
             )
             .child(div().text_sm().text_color(p.muted).child(
                 "A mail client in Rust - an independent reimplementation of a desktop mail engine.",
@@ -6724,7 +6724,7 @@ pub fn open_main_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(SharedString::from("Rustbird Design")),
+                title: Some(SharedString::from("Rustbird")),
                 ..TitleBar::title_bar_options()
             }),
             ..TitleBar::window_options()
