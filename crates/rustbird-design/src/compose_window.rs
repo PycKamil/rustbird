@@ -1523,7 +1523,7 @@ impl ComposeWindow {
                         Button::new("compose-send")
                             .primary()
                             .disabled(busy)
-                            .label(if busy { "Sending…" } else { "Send" })
+                            .label(if busy { "Sending..." } else { "Send" })
                             .on_click(cx.listener(|app, _ev, window, cx| {
                                 app.action(ComposeAction::Send, window, cx);
                                 if app.close_requested {

@@ -480,8 +480,8 @@ impl DesignApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = format!("{} sign-in.", provider.label());
-        self.set_status("Waiting for browser sign-in (complete it in your browser).");
+        self.pending_label = format!("{} sign-in...", provider.label());
+        self.set_status("Waiting for browser sign-in...");
         self.start_poll(cx);
     }
 
@@ -532,8 +532,8 @@ impl DesignApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = format!("{} sign-in.", kind);
-        self.set_status("Waiting for browser sign-in (complete it in your browser).");
+        self.pending_label = format!("{} sign-in...", kind);
+        self.set_status("Waiting for browser sign-in...");
         self.start_poll(cx);
     }
 
@@ -1724,7 +1724,7 @@ impl DesignApp {
                     .child(self.toggle_row(
                         "set-all-accounts",
                         "Show All accounts",
-                        "Group merged Inbox, Sent, Drafts and Trash folders from every account at the top of the folder pane.",
+                        "Group merged Inbox, Sent, Drafts and Trash folders from every account at the top of the folder pane, with all custom folders inside a collapsible Folders folder.",
                         s.show_all_accounts,
                         cx,
                         |app, cx| {
@@ -2735,7 +2735,7 @@ impl DesignApp {
                             .child(self.button(
                                 "acct-oauth",
                                 &format!(
-                                    "Sign in with {}.",
+                                    "Sign in with {}",
                                     form_oauth_provider(&self.account_form).label()
                                 ),
                                 BtnStyle::Normal,

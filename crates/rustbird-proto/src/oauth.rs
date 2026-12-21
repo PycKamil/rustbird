@@ -443,6 +443,21 @@ pub fn resolve_client_secret(
 /// Get a valid bearer token for `cfg`, refreshing if needed.
 /// Errors with a sign-in hint when no refresh token exists yet.
 pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<String> {
+    bearer_token_inner(cfg, profile_dir, false)
+}
+
+/// Force a refresh-token exchange, ignoring any cached access token.
+/// Used when a mail server rejects a cached token before its recorded
+/// expiry (revoked, password changed, or conditional-access reset).
+pub fn refresh_bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<String> {
+    bearer_token_inner(cfg, profile_dir, true)
+}
+
+fn bearer_token_inner(
+    cfg: &ServerConfig,
+    profile_dir: &Path,
+    force_refresh: bool,
+) -> ProtoResult<String> {
     let oauth = cfg
         .oauth
         .as_ref()
@@ -452,15 +467,17 @@ pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<Strin
     let key = key_for(cfg);
     let now = now_unix();
     let entry = store.entries.get(&key).cloned().unwrap_or_default();
+    if !force_refresh {
+        if let Some(tok) = entry.access_valid(now) {
+            return Ok(tok.to_string());
+        }
+    }
     if entry.refresh_token.is_empty() {
         return Err(ProtoError::Auth(format!(
             "no OAuth refresh token for {} — run `rustbird account oauth` (or Sign in with {} in the GUI) first",
             key,
             oauth.provider.label()
         )));
-    }
-    if let Some(tok) = entry.access_valid(now) {
-        return Ok(tok.to_string());
     }
     let secret = client_secret(cfg, Some(profile_dir))?;
     let mut params: Vec<(String, String)> = vec![
@@ -1163,6 +1180,46 @@ mod tests {
         assert_eq!(e.access_valid(3000), None);
         let e2 = TokenEntry::default();
         assert_eq!(e2.access_valid(0), None);
+    }
+
+    #[test]
+    fn forced_refresh_ignores_cached_access_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustbird-oauth-force-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            security: rustbird_core::Security::Tls,
+            username: "me@gmail.com".into(),
+            password_env: None,
+            password_keychain: None,
+            oauth: Some(rustbird_core::OAuthConfig {
+                provider: OAuthProvider::Google,
+                client_id: "cid".into(),
+                client_secret_env: "S".into(),
+            }),
+        };
+        let path = store_path(&dir);
+        let mut store = TokenStore::default();
+        store.put(
+            &cfg,
+            TokenEntry {
+                refresh_token: String::new(),
+                access_token: Some("cached-token".into()),
+                access_expires_at: now_unix() + 3600,
+            },
+        );
+        store.save(&path).unwrap();
+        // Normal lookup accepts the still-valid cached access token.
+        assert_eq!(bearer_token(&cfg, &dir).unwrap(), "cached-token");
+        // A rejected token must bypass the cache and require a refresh token.
+        let err = refresh_bearer_token(&cfg, &dir).unwrap_err();
+        assert!(err.to_string().contains("no OAuth refresh token"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

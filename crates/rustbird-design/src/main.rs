@@ -465,6 +465,8 @@ pub struct DesignApp {
     pub selected_folder: String,
     pub selected_account: Option<String>,
     pub collapsed_accounts: HashSet<String>,
+    /// Whether the virtual "Folders" group inside All accounts is expanded.
+    pub all_accounts_folders_open: bool,
     pub saved_searches: SavedSearches,
     pub selected_search: Option<String>,
     pub metas: Vec<MessageMeta>,
@@ -677,6 +679,7 @@ impl DesignApp {
             selected_folder: initial_folder,
             selected_account: initial_account,
             collapsed_accounts: initial_collapsed_accounts,
+            all_accounts_folders_open: false,
             saved_searches,
             selected_search: None,
             metas: Vec::new(),
@@ -691,7 +694,7 @@ impl DesignApp {
             sort_asc: initial_sort_asc,
             threaded: initial_threaded,
             collapsed_threads: initial_collapsed_threads,
-            status: "Loading…".to_string(),
+            status: "Loading...".to_string(),
             hovered_link: None,
             view: AppView::Mail,
             settings,
@@ -1967,7 +1970,7 @@ impl DesignApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Rotating key.".to_string();
+        self.pending_label = "Rotating key...".to_string();
         self.set_status(if rewrite {
             "Re-encrypting every folder with a fresh key..."
         } else {
@@ -2240,8 +2243,8 @@ impl DesignApp {
             });
         });
         self.pending = Some(rx);
-        self.pending_label = "Get Messages.".to_string();
-        self.set_status("Syncing.");
+        self.pending_label = "Syncing...".to_string();
+        self.set_status("Syncing...");
         self.start_poll(cx);
     }
 
@@ -2278,7 +2281,7 @@ impl DesignApp {
         });
         self.pending = Some(rx);
         self.pending_storage_format = Some(format);
-        self.pending_label = "Converting storage format.".to_string();
+        self.pending_label = "Converting storage format...".to_string();
         self.set_status("Converting all folders to the new storage format...");
         self.start_poll(cx);
     }
@@ -2593,7 +2596,7 @@ impl DesignApp {
                 ));
             } else if let Some(notice) = self.startup_notice.take() {
                 self.set_status(format!("{} · Ready", notice));
-            } else if self.status == "Loading…" {
+            } else if self.status == "Loading..." {
                 self.set_status("Ready");
             }
             if !self.quick_filter.trim().is_empty() {
@@ -3176,7 +3179,7 @@ impl DesignApp {
             } else {
                 self.metas.clear();
                 self.loading_list = true;
-                self.set_status("Searching all accounts…");
+                self.set_status("Searching all accounts...");
                 self.dispatch_search(gen, cx);
             }
         } else if field == FieldId::QuickFilter {
@@ -3213,7 +3216,7 @@ impl DesignApp {
             // rows off screen while the new query scans every account.
             self.metas.clear();
             self.loading_list = true;
-            self.set_status("Searching all accounts…");
+            self.set_status("Searching all accounts...");
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
@@ -5512,14 +5515,14 @@ impl DesignApp {
                 |app, _cx| app.act_selected("archive"),
             ))
             .child(
-                self.ctx_item("ctx-move", KitIcon::Folder, "Move To…", cx, |app, _cx| {
+                self.ctx_item("ctx-move", KitIcon::Folder, "Move To...", cx, |app, _cx| {
                     app.show_move_menu = true
                 }),
             )
             .child(self.ctx_item(
                 "ctx-save-eml",
                 KitIcon::Download,
-                "Save as .eml…",
+                "Save as .eml...",
                 cx,
                 |app, cx| app.save_message_eml(cx),
             ))
@@ -6342,6 +6345,8 @@ impl DesignApp {
                     || self.status.starts_with("ERR:");
                 let status_text = if link_left {
                     link.clone().unwrap_or_default()
+                } else if busy && self.status == self.pending_label {
+                    String::new()
                 } else {
                     self.status.clone()
                 };

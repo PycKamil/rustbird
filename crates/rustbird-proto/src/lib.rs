@@ -375,7 +375,16 @@ pub fn authenticate_imap(
 ) -> ProtoResult<()> {
     if cfg.oauth.is_some() {
         let tok = oauth::bearer_token(cfg, profile_dir)?;
-        c.login_xoauth2(&cfg.username, &tok)
+        match c.login_xoauth2(&cfg.username, &tok) {
+            Err(ProtoError::Auth(_)) => {
+                // Cached access tokens can be revoked or rejected before
+                // their recorded expiry; force a refresh-token exchange
+                // and retry once with the fresh token.
+                let tok = oauth::refresh_bearer_token(cfg, profile_dir)?;
+                c.login_xoauth2(&cfg.username, &tok)
+            }
+            other => other,
+        }
     } else {
         c.login(&cfg.username, &cfg.password().unwrap_or_default())
     }
@@ -389,7 +398,13 @@ pub fn authenticate_pop3(
 ) -> ProtoResult<()> {
     if cfg.oauth.is_some() {
         let tok = oauth::bearer_token(cfg, profile_dir)?;
-        c.auth_xoauth2(&cfg.username, &tok)
+        match c.auth_xoauth2(&cfg.username, &tok) {
+            Err(ProtoError::Auth(_)) => {
+                let tok = oauth::refresh_bearer_token(cfg, profile_dir)?;
+                c.auth_xoauth2(&cfg.username, &tok)
+            }
+            other => other,
+        }
     } else {
         c.login(&cfg.username, &cfg.password().unwrap_or_default())
     }
@@ -404,7 +419,13 @@ pub fn authenticate_smtp(
 ) -> ProtoResult<()> {
     if cfg.oauth.is_some() {
         let tok = oauth::bearer_token(cfg, profile_dir)?;
-        c.auth_xoauth2(&cfg.username, &tok)
+        match c.auth_xoauth2(&cfg.username, &tok) {
+            Err(ProtoError::Auth(_)) => {
+                let tok = oauth::refresh_bearer_token(cfg, profile_dir)?;
+                c.auth_xoauth2(&cfg.username, &tok)
+            }
+            other => other,
+        }
     } else {
         c.auth(&cfg.username, &cfg.password().unwrap_or_default())
     }

@@ -328,7 +328,25 @@ fn credential_hint(acc: &Account, msg: &str) -> String {
         && (msg.contains("AUTHENTICATIONFAILED") || lower.contains("invalid credentials"))
     {
         return format!(
-            "{} — Gmail IMAP requires an App Password (Google Account -> Security -> 2-Step Verification -> App passwords) or Sign in with Google in Settings -> Accounts",
+            "{} - Gmail IMAP requires an App Password (Google Account -> Security -> 2-Step Verification -> App passwords) or Sign in with Google in Settings -> Accounts",
+            msg
+        );
+    }
+    if lower.contains("xoauth2") || lower.contains("user is authenticated but not connected") {
+        return format!(
+            "{} - the saved sign-in token was rejected; re-sign in from Settings -> Accounts (and check that IMAP is enabled for this mailbox)",
+            msg
+        );
+    }
+    if lower.contains("login rejected") || lower.contains("authentication failed") {
+        if host.contains("mail.com") || host.contains("gmx.") || host.contains("web.de") {
+            return format!(
+                "{} - the mail provider rejected the saved password; check IMAP/POP3 access is enabled and use an app password if 2-step verification is on, then update it in Settings -> Accounts",
+                msg
+            );
+        }
+        return format!(
+            "{} - the server rejected the saved password; check or update it in Settings -> Accounts",
             msg
         );
     }
@@ -999,6 +1017,30 @@ mod tests {
         drop(first);
         lock_account(&dir, "acct").expect("re-lock after release");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_hints_explain_rejected_logins() {
+        let mut acc = test_account("a", None, None);
+        acc.imap = Some(ServerConfig {
+            host: "imap.mail.com".into(),
+            port: 993,
+            security: Security::Tls,
+            username: "user@example.com".into(),
+            password_env: None,
+            password_keychain: None,
+            oauth: None,
+        });
+        let msg =
+            "IMAP sync a failed: authentication failed: LOGIN rejected: NO authentication failed";
+        let hint = credential_hint(&acc, msg);
+        assert!(hint.contains("app password"), "{hint}");
+        assert!(hint.contains("Settings -> Accounts"), "{hint}");
+
+        let oauth_msg =
+            "IMAP sync a failed: authentication failed: XOAUTH2 rejected: a0001 NO User is authenticated but not connected";
+        let hint = credential_hint(&acc, oauth_msg);
+        assert!(hint.contains("re-sign in"), "{hint}");
     }
 
     #[test]

@@ -234,7 +234,7 @@ impl DesignApp {
             .child(Self::action_button(
                 "tb-get",
                 KitIcon::RefreshCw,
-                if busy { "Syncing…" } else { "Get Messages" },
+                if busy { "Syncing..." } else { "Get Messages" },
                 BtnStyle::Normal,
                 !busy && has_account,
                 cx,
@@ -340,7 +340,7 @@ impl DesignApp {
             .child(self.icon_button(
                 "tb-move",
                 KitIcon::Folder,
-                "Move To…",
+                "Move To...",
                 has_msg,
                 cx,
                 |app, _cx| app.show_move_menu = true,
@@ -675,6 +675,67 @@ impl DesignApp {
         row.into_any_element()
     }
 
+    fn all_accounts_folders_row(
+        &self,
+        open: bool,
+        count: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id("account-all-accounts-folders")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .w_full()
+            .min_w_0()
+            .pl(px(24.0))
+            .pr(px(6.0))
+            .h(px(22.0))
+            .flex_none()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .on_click(cx.listener(|app, _ev, _w, cx| {
+                app.all_accounts_folders_open = !app.all_accounts_folders_open;
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if open {
+                    KitIcon::ChevronDown
+                } else {
+                    KitIcon::ChevronRight
+                })
+                .size(px(11.0))
+                .flex_none()
+                .text_color(p.muted),
+            )
+            .child(
+                Icon::new(KitIcon::Folder)
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(p.muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.fg)
+                    .child("Folders"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(p.muted)
+                    .child(count.to_string()),
+            )
+            .into_any_element()
+    }
+
     fn all_accounts_custom_parts(&self, actual: &str) -> (String, Option<String>) {
         if let Some(acc) = self.account_for_folder(actual) {
             let prefix = acc.folder_prefix();
@@ -805,22 +866,35 @@ impl DesignApp {
                     .iter()
                     .filter(|f| special_folder(&f.name).is_none())
                     .collect();
-                custom.sort_by(|a, b| {
-                    self.all_accounts_custom_label(&a.name)
-                        .to_ascii_lowercase()
-                        .cmp(&self.all_accounts_custom_label(&b.name).to_ascii_lowercase())
-                });
-                for f in custom {
-                    let virtual_name = all_accounts_custom_virtual(&f.name);
-                    let info = FolderInfo {
-                        name: virtual_name.clone(),
-                        unread: f.unread,
-                        total: f.total,
-                    };
-                    let label = self.all_accounts_custom_label(&f.name);
-                    let selected =
-                        self.selected_search.is_none() && virtual_name == self.selected_folder;
-                    rows.push(self.folder_row(&info, &label, 0, selected, ALL_ACCOUNTS_ID, cx));
+                if !custom.is_empty() {
+                    custom.sort_by(|a, b| {
+                        self.all_accounts_custom_label(&a.name)
+                            .to_ascii_lowercase()
+                            .cmp(&self.all_accounts_custom_label(&b.name).to_ascii_lowercase())
+                    });
+                    let open = self.all_accounts_folders_open;
+                    rows.push(self.all_accounts_folders_row(open, custom.len(), &p, cx));
+                    if open {
+                        for f in custom {
+                            let virtual_name = all_accounts_custom_virtual(&f.name);
+                            let info = FolderInfo {
+                                name: virtual_name.clone(),
+                                unread: f.unread,
+                                total: f.total,
+                            };
+                            let label = self.all_accounts_custom_label(&f.name);
+                            let selected = self.selected_search.is_none()
+                                && virtual_name == self.selected_folder;
+                            rows.push(self.folder_row(
+                                &info,
+                                &label,
+                                1,
+                                selected,
+                                ALL_ACCOUNTS_ID,
+                                cx,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1822,9 +1896,9 @@ impl DesignApp {
     fn loading_placeholder(&self, searching: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let title = if searching {
-            "Searching all accounts…"
+            "Searching all accounts..."
         } else {
-            "Loading messages…"
+            "Loading messages..."
         };
         let sub = if searching {
             "Inbox, Sent, Drafts, Trash and custom folders in every account."
@@ -1913,7 +1987,7 @@ impl DesignApp {
         };
         if !self.search.is_empty() {
             sub = if self.loading_list {
-                "Searching all accounts…".to_string()
+                "Searching all accounts...".to_string()
             } else {
                 format!(
                     "{} matching “{}”",
@@ -2229,7 +2303,7 @@ impl DesignApp {
                         .gap(px(4.0))
                         .text_size(px(10.5))
                         .text_color(p.muted)
-                        .child("Loading images…")
+                        .child("Loading images...")
                         .into_any_element(),
                 );
             }
@@ -2391,7 +2465,7 @@ impl DesignApp {
             .child(self.icon_button(
                 "rp-move",
                 KitIcon::Folder,
-                "Move To…",
+                "Move To...",
                 true,
                 cx,
                 |app, _cx| app.show_move_menu = true,
@@ -2399,7 +2473,7 @@ impl DesignApp {
             .child(self.icon_button(
                 "rp-save-eml",
                 KitIcon::Download,
-                "Save as .eml…",
+                "Save as .eml...",
                 true,
                 cx,
                 |app, cx| app.save_message_eml(cx),
