@@ -12,6 +12,9 @@
 //!   quick-filter bar, resizable three-pane mail view with column headers,
 //!   sorting and threaded view, and compose in a separate window.
 
+// Release builds on Windows are GUI-subsystem apps (no console window).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod addressbook;
 mod backup;
 mod calendar_view;
