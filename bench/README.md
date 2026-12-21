@@ -145,6 +145,24 @@ soak cycles.
   UI's repaint path. Windows-only; the startup benchmark remains
   cross-platform.
 
+## Hyperbox comparison (Windows)
+
+The same Win32/mss sampler was also used to measure the official Hyperbox
+0.1.72 Windows release in its isolated `--demo` mode (its Windows package does
+not ship `hyperbox-bench`, and real mode needs an account server):
+
+```powershell
+$env:HYPERBOX_HOME = "$env:TEMP\hb-home"
+$env:HYPERBOX_NO_ANALYTICS = "1"
+$env:HYPERBOX_DEMO_COPIES = "1"      # 16 demo threads; use 300 for 4,800 threads
+& "$env:LOCALAPPDATA\Hyperbox\current\hyperbox.exe" --demo
+```
+
+Hyperbox's demo mail is lighter than the generated 5,000-message corpus, so
+the comparison is directional. Raw numbers, caveats and the scale memory
+sweep are in `bench/results/hyperbox-2026-12-21.md` and `.json`; Rustbird's
+same-harness numbers are in `bench/results/aspects-2026-12-21-1236.md`.
+
 ## Budgets
 
 `bench/budgets.json` holds upper limits for Rustbird (seconds, MiB, % of a

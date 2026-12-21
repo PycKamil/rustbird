@@ -364,6 +364,34 @@ impl Gloda {
         Ok(())
     }
 
+    /// Decrypt every message's plain-text body in one folder for the
+    /// in-memory quick-filter index. Returns `(key, lowercased_body)` pairs.
+    pub(crate) fn folder_body_texts(
+        &self,
+        store: &Store,
+        folder: &str,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, body FROM msgtext WHERE folder=?1")?;
+        let rows = stmt.query_map(params![folder], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, enc) = row?;
+            let plain = if secure::is_vault_data(&enc) {
+                secure::open_vault(&store.current_key(), &enc)?
+            } else {
+                enc
+            };
+            let body = String::from_utf8(plain)
+                .map_err(|_| StoreError::Invalid("gloda field is not UTF-8".into()))?;
+            out.push((key, body.to_lowercase()));
+        }
+        Ok(out)
+    }
+
     /// Search one fresh folder using only the index. Returns `None` when
     /// the query needs a feature the FTS index cannot narrow (regex/short
     /// terms), so the caller falls back to the Parquet scan.

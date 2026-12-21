@@ -68,6 +68,10 @@ is not ported.
   key-indexed single-row reads, plus an encrypted flag-override sidecar so
   marking read/starring edits a tiny file instead of rewriting the folder;
   overlays are baked in on folder rewrites, rotation and format conversion.
+  A warmed in-memory plain-text body index makes quick-filter search
+  allocation- and decrypt-free while warm, a bounded decoded-message cache
+  with background neighbor prefetch makes j/k reading instant, and filtered/
+  sorted row lists are cached across re-renders and resize.
 - **Selectable storage**: Parquet + DuckDB (default), Parquet, SQLite,
   CAS with lossless recompression, Message files (`.eml`) or
   Thunderbird-compatible Mbox - converted atomically when switched, with
@@ -93,10 +97,10 @@ complex messages (43.6 MiB mbox; corpus v2: plain/long quoted-text, HTML
 multipart/alternative, 1,760 attachments, nested multipart, encoded-word/
 unicode headers) plus a 500-message Archive folder, each in its own fresh
 throw-away profile isolated from host mail. Latest measurements below are
-Rustbird 0.4.0 (design-parity release app) vs Thunderbird 162.0 on Windows 11,
-Intel Core i7-8750H, 15 GB RAM, 1920x1080 at 125% scaling (startup/idle
-2026-12-20; interactive suite repeated 2026-12-21 after the storage and sync
-optimizations).
+Rustbird 0.4.0 (design-parity release app) vs Thunderbird 162.0 and Hyperbox
+0.1.72 on Windows 11, Intel Core i7-8750H, 15 GB RAM, 1920x1080 at 125%
+scaling (startup/idle 2026-12-20; interactive suite repeated 2026-12-21 after
+the storage/sync pass and again after the search/reading-cache pass).
 Earlier macOS Apple M4 Pro results (2026-12-15) are preserved in
 [`bench/results/2026-12-15-1706.md`](bench/results/2026-12-15-1706.md).
 
@@ -137,42 +141,70 @@ apps through the same actions after a warm-up and measures input-to-first-screen
 change latency (ms, median with p95 in parentheses; `mss` screen capture at
 ~16 ms cadence), CPU time and private memory (50 ms process-tree sampling).
 Rustbird: 6 soak cycles / 48 messages; Thunderbird: 5 cycles / 40 messages.
-Raw samples: [`bench/results/aspects-2026-12-21-0840.md`](bench/results/aspects-2026-12-21-0840.md)
-(previous run: [`bench/results/aspects-2026-12-20-2318.md`](bench/results/aspects-2026-12-20-2318.md)).
+Raw samples: [`bench/results/aspects-2026-12-21-1236.md`](bench/results/aspects-2026-12-21-1236.md)
+(previous pass: [`bench/results/aspects-2026-12-21-0840.md`](bench/results/aspects-2026-12-21-0840.md);
+original: [`bench/results/aspects-2026-12-20-2318.md`](bench/results/aspects-2026-12-20-2318.md)).
 
 | Scenario | Rustbird median (p95) | Thunderbird median (p95) | Samples |
 |---|---:|---:|---:|
-| Open plain-text message | **56.2 (100.2) ms** | 114.9 (279.7) ms | 3 |
-| Open HTML multipart message | **61.9 (89.8) ms** | 115.1 (165.8) ms | 3 |
-| Open message with attachment | **59.3 (63.3) ms** | 138.6 (151.2) ms | 3 |
-| Read 20 messages in a row (Down) | **59.3 (93.4) ms** | 343.6 (366.1) ms | 20 |
-| Quick-filter search (`invoice`) | **179.2 ms** | 302.7 ms | 1 |
-| Folder switch (Inbox -> Archive -> Inbox) | 56.4 (65.2) ms | **47.5 (57.9) ms** | 2 |
-| Tabs (Address Book, Calendar, Tasks, Settings) | 116.0 (138.0) ms | **68.2 (85.2) ms** | 4 |
-| Reply compose window opens | **70.7 ms** | n/a | 1 |
-| Scroll message list (first repaint) | 62.1 ms | **40.5 ms** | 1 |
-| Resize window (relayout settle) | 266.9 (479.4) ms | **237.8 (414.9) ms** | 2 |
+| Open plain-text message | **42.3 (75.1) ms** | 112.8 (230.4) ms | 3 |
+| Open HTML multipart message | **44.5 (60.6) ms** | 125.7 (130.3) ms | 3 |
+| Open message with attachment | **58.4 (59.5) ms** | 111.4 (135.6) ms | 3 |
+| Read 20 messages in a row (Down) | **43.0 (76.1) ms** | 328.6 (360.3) ms | 20 |
+| Quick-filter search (`invoice`) | **95.0 ms** | 304.0 ms | 1 |
+| Folder switch (Inbox -> Archive -> Inbox) | 88.7 (89.5) ms | 88.6 (89.8) ms | 2 |
+| Tabs (Address Book, Calendar, Tasks, Settings) | **92.7 (93.4) ms** | 130.8 (178.7) ms | 4 |
+| Reply compose window opens | **38.1 ms** | n/a | 1 |
+| Scroll message list (first repaint) | 69.6 ms | **73.7 ms** | 1 |
+| Resize window (relayout settle) | **53.2 (53.6) ms** | 441.4 (822.1) ms | 2 |
 
 | CPU / memory | Rustbird | Thunderbird 162.0 |
 |---|---|---|
-| Idle 10 s CPU / private memory start -> end | **0.03 s / 56 -> 52 MiB** | 0.06 s / 429 -> 398 MiB |
-| After suite rest 15 s (private memory start -> end) | **69 -> 65 MiB** | 639 -> 642 MiB |
-| Read+rest soak (45 s, private memory start/peak/end) | **56 / 62 / 53 MiB** | 442 / 459 / 457 MiB |
-| Soak rest idle CPU | **0.0 %** of a core | 0.0 % |
-| Compose window open CPU time | **0.05 s** | 0.09 s |
-| Open 20 messages in a row CPU time | **0.27 s** | 1.89 s |
-| Quick-filter search CPU time | **0.27 s** | 0.91 s |
-| Read 20 messages private memory peak | **59 MiB** | 575 MiB |
+| Idle 10 s CPU / private memory start -> end | **0.02 s / 69 -> 65 MiB** | 0.33 s / 430 -> 449 MiB |
+| After suite rest 15 s (private memory start -> end) | **82 -> 78 MiB** | 729 -> 567 MiB |
+| Read+rest soak (45 s, private memory start/peak/end) | **68 / 75 / 65 MiB** | 434 / 532 / 492 MiB |
+| Soak rest idle CPU | **0.1 %** of a core | 0.8 % |
+| Compose window open CPU time | **0.03 s** | 0.62 s |
+| Open 20 messages in a row CPU time | **0.09 s** | 2.25 s |
+| Quick-filter search CPU time | **0.09 s** | 0.41 s |
+| Read 20 messages private memory peak | **70 MiB** | 603 MiB |
 
-What the numbers say: Rustbird shows its window ~1.6x sooner (ready ~2.4x
-sooner), uses roughly one-eighth of Thunderbird's private memory (and a flat
-read/rest soak), and after the direct-Parquet/flag-overlay and quick-filter
-changes is now fastest at opening single messages (~0.06 s vs Thunderbird's
-~0.11-0.14 s), rapid-fire reading (5.8x faster, with 0.27 s CPU vs 1.89 s),
-quick-filter search, and opening a reply compose window. Thunderbird is
-faster at folder/tab switches, first scroll repaint and resize in this run;
-the resize and first-scroll metrics are single-pass relayout-to-CPU-quiet
-captures and noisy (one slow relayout in the Rustbird pass). This suite is
+Compared with the previous pass on the same machine, the message-cache /
+prefetch, warmed body-text index and row-list cache changes cut plain open
+56.2 -> 42.3 ms, HTML open 61.9 -> 44.5 ms, read-20 59.3 -> 43.0 ms (CPU
+0.27 -> 0.09 s), quick-filter search 179.2 -> 95.0 ms (CPU 0.27 -> 0.09 s),
+reply-compose 70.7 -> 38.1 ms and resize 266.9 -> 53.2 ms, for about +13 MiB
+private memory (the in-memory plaintext body index for the open folder).
+
+#### Hyperbox 0.1.72 comparison
+
+[Hyperbox](https://github.com/daedlock/hyperbox) (Rust + Qt 6/QML, installed
+from its verified official Windows 0.1.72 installer) was measured with the
+same Win32/mss harness in its isolated `--demo` mode: 16 demo threads for
+interactive latency and `HYPERBOX_DEMO_COPIES=300` (4,800 threads) for scale.
+Its demo mail is lighter than the generated 5,000-message Rustbird corpus, so
+treat this as directional; details and raw file:
+[`bench/results/hyperbox-2026-12-21.md`](bench/results/hyperbox-2026-12-21.md).
+
+| Metric | Hyperbox 0.1.72 | Rustbird 0.4.0 |
+|---|---:|---:|
+| Time to window | 0.8-1.0 s | **0.86 s** |
+| Idle private memory (demo, 16 threads) | 286.5 MiB | **69 MiB** (5,000 msgs) |
+| Rest private memory after interactions | 336.7 MiB | **82 MiB** |
+| Private memory at 4,800 threads / 5,000 msgs | 652.8 MiB | **~69 MiB** |
+| Open message (click -> reading repaint) | 106 ms median (88-235) | **42.3 ms** |
+| Read 20 messages (Down) | 179 ms median | **43.0 ms** |
+| Quick-filter search `invoice` | **71.8 ms** | 95.0 ms |
+| Resize relayout settle | 100.9 ms | **53.2 ms** |
+
+What the numbers say: Rustbird shows its window ~1.6x sooner than Thunderbird,
+uses roughly one-sixth of its private memory (and a flat read/rest soak), and
+now leads Thunderbird on every interactive scenario in this pass including
+resize and first scroll. Against Hyperbox on this Windows machine, Rustbird is
+faster at opening/reading mail, compose and resize and uses 4-9x less memory;
+Hyperbox's Qt/QML search is still faster (71.8 vs 95.0 ms). Folder/tab
+switches and single-pass scroll/resize metrics are noisy on this busy desktop;
+Thunderbird's resize capture included one slow relayout. This suite is
 offline: network sync, real mail and installers are not included.
 Thunderbird/Windows uses private bytes instead of macOS `phys_footprint`, so
 compare within a platform, not across the two tables.

@@ -7,6 +7,7 @@
 //! reading pane).
 
 use super::*;
+use std::hash::{Hash, Hasher};
 
 /// Empty tooltip view: hovering a link reports its URL to the status bar
 /// instead of drawing a popup near the pointer.
@@ -24,8 +25,50 @@ pub enum MailRow {
     Message(usize),
 }
 
+/// Fingerprint of every input that determines the filtered/sorted row list.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RowsKey {
+    quick_key: String,
+    quick_content_rev: u64,
+    filter_unread: bool,
+    filter_starred: bool,
+    filter_attachments: bool,
+    sort_key: SortKey,
+    sort_asc: bool,
+    threaded: bool,
+    collapsed_hash: u64,
+    metas_rev: u64,
+}
+
+fn hash_strings(set: &HashSet<String>) -> u64 {
+    let mut acc = 0u64;
+    for s in set {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        acc ^= h.finish();
+    }
+    acc
+}
+
 /// Ranking for quick-filter matches: 0 = subject/title match, 1 = other
 /// header match, 2 = content/body-only match (None = no match).
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack
+        .to_lowercase()
+        .contains(&needle_lower.to_lowercase())
+}
+
 pub fn quick_filter_rank(
     m: &MessageMeta,
     q_lower: &str,
@@ -34,12 +77,11 @@ pub fn quick_filter_rank(
     if q_lower.is_empty() {
         return Some(0);
     }
-    let subject_match = m.subject.to_ascii_lowercase().contains(q_lower);
+    let subject_match = contains_ci(&m.subject, q_lower);
     if subject_match {
         return Some(0);
     }
-    let header_match = m.from.to_ascii_lowercase().contains(q_lower)
-        || m.to.to_ascii_lowercase().contains(q_lower);
+    let header_match = contains_ci(&m.from, q_lower) || contains_ci(&m.to, q_lower);
     if header_match {
         return Some(1);
     }
@@ -1128,7 +1170,7 @@ impl DesignApp {
         col.into_any_element()
     }
 
-    pub fn visible_rows(&self) -> Vec<MailRow> {
+    pub fn visible_rows(&mut self) -> Arc<Vec<MailRow>> {
         let q = self.quick_filter.trim().to_ascii_lowercase();
         let quick_key = format!(
             "{}\u{0}{}\u{0}{}",
@@ -1136,6 +1178,23 @@ impl DesignApp {
             self.selected_search.as_deref().unwrap_or(""),
             q
         );
+        let cache_key = RowsKey {
+            quick_key: quick_key.clone(),
+            quick_content_rev: self.quick_content_rev,
+            filter_unread: self.filter_unread,
+            filter_starred: self.filter_starred,
+            filter_attachments: self.filter_attachments,
+            sort_key: self.sort_key,
+            sort_asc: self.sort_asc,
+            threaded: self.threaded,
+            collapsed_hash: hash_strings(&self.collapsed_threads),
+            metas_rev: self.metas_rev,
+        };
+        if let Some((key, rows)) = &self.rows_cache {
+            if *key == cache_key {
+                return Arc::clone(rows);
+            }
+        }
         let content_ids = if q.is_empty() || self.quick_content_key != quick_key {
             None
         } else {
@@ -1158,74 +1217,94 @@ impl DesignApp {
         }
         let asc = self.sort_asc;
         let key = self.sort_key;
-        ranked.sort_by(|&(a, ra), &(b, rb)| {
-            let ma = &self.metas[a];
-            let mb = &self.metas[b];
-            let ord = match key {
-                SortKey::Date => ma.effective_date().cmp(&mb.effective_date()),
-                SortKey::From => ma
-                    .from
-                    .to_ascii_lowercase()
-                    .cmp(&mb.from.to_ascii_lowercase()),
-                SortKey::Subject => ma
-                    .subject
-                    .to_ascii_lowercase()
-                    .cmp(&mb.subject.to_ascii_lowercase()),
-                SortKey::Size => ma.size.cmp(&mb.size),
-                SortKey::Read => ma.is_unread().cmp(&mb.is_unread()),
-                SortKey::Star => ma
-                    .flags
-                    .contains(Flags::FLAGGED)
-                    .cmp(&mb.flags.contains(Flags::FLAGGED)),
-            };
-            let ord = if asc { ord } else { ord.reverse() };
-            ra.cmp(&rb).then(ord)
-        });
-        let indices: Vec<usize> = ranked.into_iter().map(|(i, _)| i).collect();
-        if !self.threaded {
-            return indices.into_iter().map(MailRow::Message).collect();
-        }
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut pos: HashMap<String, usize> = HashMap::new();
-        for idx in indices {
-            let key = normalize_subject(&self.metas[idx].subject);
-            match pos.get(&key) {
-                Some(&p) => groups[p].1.push(idx),
-                None => {
-                    pos.insert(key.clone(), groups.len());
-                    groups.push((key, vec![idx]));
+        let indices: Vec<usize> = match key {
+            SortKey::From | SortKey::Subject => {
+                let lowered: Vec<(usize, u8, String)> = ranked
+                    .iter()
+                    .map(|&(i, r)| {
+                        let text = if key == SortKey::From {
+                            self.metas[i].from.to_ascii_lowercase()
+                        } else {
+                            self.metas[i].subject.to_ascii_lowercase()
+                        };
+                        (i, r, text)
+                    })
+                    .collect();
+                let mut lowered = lowered;
+                lowered.sort_by(|a, b| {
+                    let ord = a.2.cmp(&b.2);
+                    a.1.cmp(&b.1).then(if asc { ord } else { ord.reverse() })
+                });
+                lowered.into_iter().map(|(i, _, _)| i).collect()
+            }
+            _ => {
+                ranked.sort_by(|&(a, ra), &(b, rb)| {
+                    let ma = &self.metas[a];
+                    let mb = &self.metas[b];
+                    let ord = match key {
+                        SortKey::Date => ma.effective_date().cmp(&mb.effective_date()),
+                        SortKey::Size => ma.size.cmp(&mb.size),
+                        SortKey::Read => ma.is_unread().cmp(&mb.is_unread()),
+                        SortKey::Star => ma
+                            .flags
+                            .contains(Flags::FLAGGED)
+                            .cmp(&mb.flags.contains(Flags::FLAGGED)),
+                        SortKey::From | SortKey::Subject => std::cmp::Ordering::Equal,
+                    };
+                    let ord = if asc { ord } else { ord.reverse() };
+                    ra.cmp(&rb).then(ord)
+                });
+                ranked.into_iter().map(|(i, _)| i).collect()
+            }
+        };
+        let rows: Vec<MailRow> = if !self.threaded {
+            indices.into_iter().map(MailRow::Message).collect()
+        } else {
+            let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+            let mut pos: HashMap<String, usize> = HashMap::new();
+            for idx in indices {
+                let key = normalize_subject(&self.metas[idx].subject);
+                match pos.get(&key) {
+                    Some(&p) => groups[p].1.push(idx),
+                    None => {
+                        pos.insert(key.clone(), groups.len());
+                        groups.push((key, vec![idx]));
+                    }
                 }
             }
-        }
-        groups.sort_by(|a, b| {
-            let da =
-                a.1.iter()
-                    .map(|&i| self.metas[i].effective_date())
-                    .max()
-                    .unwrap_or(0);
-            let db =
-                b.1.iter()
-                    .map(|&i| self.metas[i].effective_date())
-                    .max()
-                    .unwrap_or(0);
-            db.cmp(&da)
-        });
-        let mut out = Vec::new();
-        for (key, members) in groups {
-            if members.len() > 1 {
-                let collapsed = self.collapsed_threads.contains(&key);
-                out.push(MailRow::Thread {
-                    key: key.clone(),
-                    members: members.clone(),
-                });
-                if !collapsed {
+            groups.sort_by(|a, b| {
+                let da =
+                    a.1.iter()
+                        .map(|&i| self.metas[i].effective_date())
+                        .max()
+                        .unwrap_or(0);
+                let db =
+                    b.1.iter()
+                        .map(|&i| self.metas[i].effective_date())
+                        .max()
+                        .unwrap_or(0);
+                db.cmp(&da)
+            });
+            let mut out = Vec::new();
+            for (key, members) in groups {
+                if members.len() > 1 {
+                    let collapsed = self.collapsed_threads.contains(&key);
+                    out.push(MailRow::Thread {
+                        key: key.clone(),
+                        members: members.clone(),
+                    });
+                    if !collapsed {
+                        out.extend(members.into_iter().map(MailRow::Message));
+                    }
+                } else {
                     out.extend(members.into_iter().map(MailRow::Message));
                 }
-            } else {
-                out.extend(members.into_iter().map(MailRow::Message));
             }
-        }
-        out
+            out
+        };
+        let rows = Arc::new(rows);
+        self.rows_cache = Some((cache_key, Arc::clone(&rows)));
+        rows
     }
 
     pub fn col_width(&self, key: SortKey) -> f32 {
@@ -1806,7 +1885,7 @@ impl DesignApp {
         col.into_any_element()
     }
 
-    pub fn message_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub fn message_list(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let folder_info = self.folder_info_for(&self.selected_folder);
         let (total, unread) = folder_info

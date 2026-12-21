@@ -27,7 +27,7 @@ use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
 use rustbird_core::secure;
 use rustbird_core::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -2013,6 +2013,63 @@ struct FlagOverlayCache {
     map: Arc<FlagOverlayMap>,
 }
 
+/// Cached decoded message for instant keyboard navigation. Bounded so a
+/// long reading session cannot retain an entire mailbox in memory.
+#[derive(Debug)]
+struct CachedMessage {
+    fingerprint: FolderFingerprint,
+    tag_stamp: TagStamp,
+    message: Arc<Message>,
+}
+
+#[derive(Debug, Default)]
+struct MessageCache {
+    entries: HashMap<(String, String), CachedMessage>,
+    order: VecDeque<(String, String)>,
+}
+
+const MESSAGE_CACHE_CAP: usize = 64;
+
+impl MessageCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn insert(&mut self, folder: &str, id: String, entry: CachedMessage) {
+        let key = (folder.to_string(), id);
+        if self.entries.insert(key.clone(), entry).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > MESSAGE_CACHE_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn get(
+        &self,
+        folder: &str,
+        id: &str,
+        fingerprint: &FolderFingerprint,
+        tag_stamp: TagStamp,
+    ) -> Option<Arc<Message>> {
+        self.entries
+            .get(&(folder.to_string(), id.to_string()))
+            .filter(|c| &c.fingerprint == fingerprint && c.tag_stamp == tag_stamp)
+            .map(|c| Arc::clone(&c.message))
+    }
+}
+
+/// Lowercased decoded plain-text body per message for one folder. Kept only
+/// in memory while the profile key is unlocked; never written to disk.
+#[derive(Debug)]
+struct TextIndexEntry {
+    fingerprint: FolderFingerprint,
+    entries: Arc<Vec<(String, String)>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
@@ -2025,6 +2082,8 @@ pub struct Store {
     storage_format: Arc<AtomicU8>,
     tags: Arc<Mutex<TagCache>>,
     flag_overlay: Arc<Mutex<FlagOverlayCache>>,
+    message_cache: Arc<Mutex<MessageCache>>,
+    text_index: Arc<Mutex<HashMap<String, TextIndexEntry>>>,
 }
 
 /// File (under the store root) holding per-message tag keywords,
@@ -2055,6 +2114,8 @@ impl Store {
             storage_format: Arc::new(AtomicU8::new(StorageFormat::ParquetDuckDb.code())),
             tags: Arc::new(Mutex::new(TagCache::default())),
             flag_overlay: Arc::new(Mutex::new(FlagOverlayCache::default())),
+            message_cache: Arc::new(Mutex::new(MessageCache::default())),
+            text_index: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2180,6 +2241,12 @@ impl Store {
         if let Ok(mut index) = self.parquet_index.lock() {
             index.clear();
         }
+        if let Ok(mut cache) = self.message_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut index) = self.text_index.lock() {
+            index.clear();
+        }
     }
 
     /// Clear derived caches that depend on a folder's archive. Flag-overlay
@@ -2190,6 +2257,13 @@ impl Store {
             cache.remove(folder);
         }
         if let Ok(mut index) = self.parquet_index.lock() {
+            index.remove(folder);
+        }
+        if let Ok(mut cache) = self.message_cache.lock() {
+            cache.entries.retain(|(f, _), _| f != folder);
+            cache.order.retain(|(f, _)| f != folder);
+        }
+        if let Ok(mut index) = self.text_index.lock() {
             index.remove(folder);
         }
     }
@@ -3784,6 +3858,17 @@ impl Store {
             let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
             self.resolve_folder(folder)?
         };
+        let fingerprint = Self::fingerprint_path(&path, format)
+            .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
+        let tag_stamp = self.tag_file_stamp();
+        if let Some(cached) = self
+            .message_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(folder, id, &fingerprint, tag_stamp)
+        {
+            return Ok((*cached).clone());
+        }
         let row = if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
@@ -3803,7 +3888,35 @@ impl Store {
         m.flags = row.flags;
         m.size = row.raw.len() as u64;
         m.internal_date = Some(row.date);
+        let cached = Arc::new(m.clone());
+        self.message_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                folder,
+                id.to_string(),
+                CachedMessage {
+                    fingerprint,
+                    tag_stamp,
+                    message: cached,
+                },
+            );
         Ok(m)
+    }
+
+    /// Warm the decoded-message cache for a small list of keys (normally the
+    /// neighbors of the selected row) so keyboard navigation is instant.
+    pub fn prefetch_messages(&self, folder: &str, ids: &[String]) {
+        for id in ids {
+            let _ = self.read_message(folder, id);
+        }
+    }
+
+    fn update_cached_message_flags(&self, folder: &str, id: &str, flags: Flags) {
+        let mut cache = self.message_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache.entries.get_mut(&(folder.to_string(), id.to_string())) {
+            Arc::make_mut(&mut entry.message).flags = flags;
+        }
     }
 
     /// Decode exactly one attachment (by `part_index` from a lazy
@@ -3861,6 +3974,88 @@ impl Store {
         Ok(self
             .search_folder_inner(folder, q, None, Some(cancel), false)?
             .0)
+    }
+
+    /// Build (or refresh) the in-memory lowercased body-text index for one
+    /// folder from the Gloda index. Returns the number of indexed messages.
+    /// The caller normally runs this on a background thread after reconcile.
+    pub fn prewarm_search_text_index(&self, folder: &str) -> StoreResult<usize> {
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        let fingerprint = Self::fingerprint_path(&path, format)
+            .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
+        if let Some(entry) = self
+            .text_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(folder)
+        {
+            if entry.fingerprint == fingerprint {
+                return Ok(entry.entries.len());
+            }
+        }
+        let db_path = gloda::gloda_db_path(&self.root);
+        let gloda = gloda::Gloda::open(&db_path)?;
+        if !gloda.is_fresh(self, folder) {
+            return Err(StoreError::Invalid("gloda index not fresh".into()));
+        }
+        let entries = Arc::new(gloda.folder_body_texts(self, folder)?);
+        let len = entries.len();
+        self.text_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                folder.to_string(),
+                TextIndexEntry {
+                    fingerprint,
+                    entries,
+                },
+            );
+        Ok(len)
+    }
+
+    /// Fast body-text match for the quick filter using the warmed in-memory
+    /// index. Returns `None` when the index is missing or stale so the caller
+    /// falls back to the exact folder search scan.
+    pub fn search_text_ids_cancellable(
+        &self,
+        folder: &str,
+        needle_lower: &str,
+        cancel: &AtomicBool,
+    ) -> StoreResult<Option<HashSet<String>>> {
+        if needle_lower.is_empty() {
+            return Ok(Some(HashSet::new()));
+        }
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        let Some(fingerprint) = Self::fingerprint_path(&path, format) else {
+            return Ok(None);
+        };
+        let entries = {
+            let cache = self.text_index.lock().unwrap_or_else(|p| p.into_inner());
+            cache
+                .get(folder)
+                .filter(|e| e.fingerprint == fingerprint)
+                .map(|e| Arc::clone(&e.entries))
+        };
+        let Some(entries) = entries else {
+            return Ok(None);
+        };
+        let needle = needle_lower.to_lowercase();
+        let mut ids = HashSet::new();
+        for (i, (key, body)) in entries.iter().enumerate() {
+            if i & 255 == 0 && cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if body.contains(&needle) {
+                ids.insert(key.clone());
+            }
+        }
+        Ok(Some(ids))
     }
 
     /// Like [`Store::search_folder`] but stops once `cap` matches are
@@ -4188,6 +4383,7 @@ impl Store {
                 let change = [(id.to_string(), flags)];
                 self.mutate_flag_overlay(folder, &change, false)?;
                 self.update_cached_meta_flags(folder, &change);
+                self.update_cached_message_flags(folder, id, flags);
                 let db_path = gloda::gloda_db_path(&self.root);
                 if db_path.is_file() {
                     if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -4206,6 +4402,7 @@ impl Store {
         f(&mut row.flags);
         let flags = row.flags;
         self.write_rows(folder, &rows)?;
+        self.update_cached_message_flags(folder, id, flags);
         let db_path = gloda::gloda_db_path(&self.root);
         if db_path.is_file() {
             if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -4262,6 +4459,9 @@ impl Store {
             }
             self.mutate_flag_overlay(folder, &changed, false)?;
             self.update_cached_meta_flags(folder, &changed);
+            for (id, flags) in &changed {
+                self.update_cached_message_flags(folder, id, *flags);
+            }
             let db_path = gloda::gloda_db_path(&self.root);
             if db_path.is_file() {
                 if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -4287,6 +4487,9 @@ impl Store {
             return Ok(0);
         }
         self.write_rows(folder, &rows)?;
+        for (id, flags) in &changed {
+            self.update_cached_message_flags(folder, id, *flags);
+        }
         let db_path = gloda::gloda_db_path(&self.root);
         if db_path.is_file() {
             if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -6205,6 +6408,66 @@ mod tests {
                 String::from_utf8_lossy(needle)
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_text_index_and_message_cache_work() {
+        let root = temp_root("text-index");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let k1 = s
+            .add_message(
+                "Inbox",
+                &raw("alpha needle body", "alice@example.com"),
+                Flags::default(),
+            )
+            .unwrap();
+        let k2 = s
+            .add_message(
+                "Inbox",
+                &raw("beta other body", "bob@example.com"),
+                Flags::default(),
+            )
+            .unwrap();
+        s.reconcile_gloda().unwrap();
+        let cancel = AtomicBool::new(false);
+        // Before prewarm there is no in-memory body index.
+        assert!(s
+            .search_text_ids_cancellable("Inbox", "needle", &cancel)
+            .unwrap()
+            .is_none());
+        assert_eq!(s.prewarm_search_text_index("Inbox").unwrap(), 2);
+        let ids = s
+            .search_text_ids_cancellable("Inbox", "needle", &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains(&k1));
+        let ids = s
+            .search_text_ids_cancellable("Inbox", "other", &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains(&k2));
+        // Cancellation stops the scan cleanly.
+        cancel.store(true, Ordering::Relaxed);
+        let _ = s
+            .search_text_ids_cancellable("Inbox", "body", &cancel)
+            .unwrap();
+        cancel.store(false, Ordering::Relaxed);
+
+        // Decoded message cache returns the current flags after an overlay edit.
+        let m1 = s.read_message("Inbox", &k1).unwrap();
+        assert!(!m1.flags.contains(Flags::SEEN));
+        s.toggle_flags("Inbox", &k1, Flags::SEEN).unwrap();
+        let m2 = s.read_message("Inbox", &k1).unwrap();
+        assert!(m2.flags.contains(Flags::SEEN));
+        s.prefetch_messages("Inbox", std::slice::from_ref(&k2));
+        assert_eq!(
+            s.read_message("Inbox", &k2).unwrap().subject,
+            "beta other body"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

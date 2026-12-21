@@ -544,7 +544,12 @@ pub struct DesignApp {
     pub quick_cancel: Option<Arc<AtomicBool>>,
     pub quick_content_key: String,
     pub quick_content_ids: HashSet<String>,
+    pub quick_content_rev: u64,
     pub quick_loading: bool,
+    /// Cached filtered/sorted rows; invalidated by the state fingerprint in
+    /// `RowsKey` so re-renders (resize, scroll, hover) do not re-sort 5k rows.
+    pub rows_cache: Option<(crate::mail::RowsKey, Arc<Vec<crate::mail::MailRow>>)>,
+    pub metas_rev: u64,
     pub gloda_reconciling: Arc<AtomicBool>,
     pub sync_errors: HashMap<String, String>,
     pub sync_details: Vec<String>,
@@ -749,7 +754,10 @@ impl DesignApp {
             quick_cancel: None,
             quick_content_key: String::new(),
             quick_content_ids: HashSet::new(),
+            quick_content_rev: 0,
             quick_loading: false,
+            rows_cache: None,
+            metas_rev: 0,
             gloda_reconciling: Arc::new(AtomicBool::new(false)),
             sync_errors: HashMap::new(),
             sync_details: Vec::new(),
@@ -1368,6 +1376,7 @@ impl DesignApp {
     pub fn apply_metas_inner(&mut self, metas: Vec<MessageMeta>) -> bool {
         self.loading_list = false;
         self.metas = metas;
+        self.metas_rev = self.metas_rev.wrapping_add(1);
         let still = self
             .selected_id
             .as_ref()
@@ -1561,6 +1570,7 @@ impl DesignApp {
         self.list_scroll
             .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
         self.refresh_messages();
+        self.prewarm_search_text_async();
     }
 
     pub fn select_folder_async(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -1575,6 +1585,19 @@ impl DesignApp {
         self.list_scroll
             .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
         self.reload_visible_async(cx, true);
+        self.prewarm_search_text_async();
+    }
+
+    /// Warm the quick-filter body index for the folders backing the current
+    /// list, on a background thread, without touching the UI thread.
+    pub fn prewarm_search_text_async(&self) {
+        let store = self.store.clone();
+        let sources = self.current_list_sources();
+        thread::spawn(move || {
+            for src in &sources {
+                let _ = store.prewarm_search_text_index(src);
+            }
+        });
     }
 
     pub fn load_selected(&mut self, mark_seen: bool) {
@@ -1599,6 +1622,7 @@ impl DesignApp {
                             meta.flags.insert(Flags::SEEN);
                         }
                     }
+                    self.metas_rev = self.metas_rev.wrapping_add(1);
                 }
                 if self
                     .remote
@@ -1616,6 +1640,54 @@ impl DesignApp {
                 self.message = None;
             }
         }
+        if self.message.is_some() {
+            self.prefetch_around_selection();
+        }
+    }
+
+    /// Warm the decoded-message cache for nearby list rows in the background
+    /// so rapid j/k/arrow navigation never waits on disk or decryption.
+    pub fn prefetch_around_selection(&mut self) {
+        let folder = self.selected_message_folder();
+        let rows = self.visible_rows();
+        let mut ids: Vec<String> = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            match row {
+                crate::mail::MailRow::Message(i) => {
+                    if let Some(m) = self.metas.get(*i) {
+                        ids.push(m.id.clone());
+                    }
+                }
+                crate::mail::MailRow::Thread { members, .. } => {
+                    if let Some(&i) = members.first() {
+                        if let Some(m) = self.metas.get(i) {
+                            ids.push(m.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let pos = self
+            .selected_id
+            .as_ref()
+            .and_then(|id| ids.iter().position(|x| x == id))
+            .unwrap_or(0);
+        let start = pos.saturating_sub(8);
+        let end = (pos + 9).min(ids.len());
+        let selected = self.selected_id.clone();
+        let prefetch: Vec<String> = ids[start..end]
+            .iter()
+            .filter(|id| Some(*id) != selected.as_ref())
+            .cloned()
+            .collect();
+        if prefetch.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        thread::spawn(move || store.prefetch_messages(&folder, &prefetch));
     }
 
     pub fn select_message(&mut self, id: &str) {
@@ -1729,6 +1801,7 @@ impl DesignApp {
                             meta.flags.toggle(Flags::FLAGGED);
                         }
                     }
+                    self.metas_rev = self.metas_rev.wrapping_add(1);
                 } else if op == "read" {
                     if let Some(m) = &mut self.message {
                         m.flags.toggle(Flags::SEEN);
@@ -1738,6 +1811,7 @@ impl DesignApp {
                             meta.flags.toggle(Flags::SEEN);
                         }
                     }
+                    self.metas_rev = self.metas_rev.wrapping_add(1);
                     self.refresh_folders();
                 } else {
                     self.selected_id = None;
@@ -2544,6 +2618,7 @@ impl DesignApp {
             self.quick_loading = false;
             if gen == self.quick_gen && key == self.quick_content_key {
                 self.quick_content_ids = ids;
+                self.quick_content_rev = self.quick_content_rev.wrapping_add(1);
             }
             return true;
         }
@@ -2607,6 +2682,7 @@ impl DesignApp {
                         self.message = Some(m);
                         self.reading_cache = None;
                         self.show_html_source = self.settings.show_html_default;
+                        self.prefetch_around_selection();
                     }
                     Err(e) => {
                         self.set_status(format!("Cannot read message: {}", e));
@@ -2810,7 +2886,7 @@ impl DesignApp {
 
     pub fn start_poll(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let mut wait = Duration::from_millis(16);
+            let mut wait = Duration::from_millis(4);
             loop {
                 cx.background_executor().timer(wait).await;
                 let (done, fast) = this
@@ -2838,7 +2914,7 @@ impl DesignApp {
                     break;
                 }
                 wait = if fast {
-                    Duration::from_millis(16)
+                    Duration::from_millis(8)
                 } else {
                     Duration::from_millis(200)
                 };
@@ -3124,6 +3200,7 @@ impl DesignApp {
             self.reading_cache = None;
             self.quick_content_key.clear();
             self.quick_content_ids.clear();
+            self.quick_content_rev = self.quick_content_rev.wrapping_add(1);
             if self.search.trim().is_empty() {
                 self.set_status("Ready");
                 self.reload_visible_async(cx, false);
@@ -3177,6 +3254,7 @@ impl DesignApp {
         }
         self.quick_content_key.clear();
         self.quick_content_ids.clear();
+        self.quick_content_rev = self.quick_content_rev.wrapping_add(1);
         let store = self.store.clone();
         let saved = self.active_saved_search().cloned();
         let saved_sources = saved
@@ -3231,6 +3309,7 @@ impl DesignApp {
         if q.is_empty() {
             self.quick_content_key.clear();
             self.quick_content_ids.clear();
+            self.quick_content_rev = self.quick_content_rev.wrapping_add(1);
             self.quick_loading = false;
             return;
         }
@@ -3242,6 +3321,7 @@ impl DesignApp {
         );
         self.quick_content_key = key.clone();
         self.quick_content_ids.clear();
+        self.quick_content_rev = self.quick_content_rev.wrapping_add(1);
         self.quick_loading = true;
         let cancel = Arc::new(AtomicBool::new(false));
         self.quick_cancel = Some(cancel.clone());
@@ -3252,7 +3332,7 @@ impl DesignApp {
         self.quick_rx = Some(rx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(35))
+                .timer(Duration::from_millis(8))
                 .await;
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -3262,17 +3342,28 @@ impl DesignApp {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let query = SearchQuery {
-                    terms: vec![SearchTerm::Text(q)],
-                };
                 let mut ids = HashSet::new();
                 for src in &sources {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(metas) = store.search_folder_cancellable(src, &query, &cancel) {
-                        for m in metas {
-                            ids.insert(m.id);
+                    // Fast path: scan the warmed in-memory plain-text body
+                    // index (no SQLite decrypt pass per keystroke). Fall back
+                    // to the exact folder scan while the index is warming.
+                    match store.search_text_ids_cancellable(src, &q, &cancel) {
+                        Ok(Some(found)) => {
+                            ids.extend(found);
+                        }
+                        _ => {
+                            let query = SearchQuery {
+                                terms: vec![SearchTerm::Text(q.clone())],
+                            };
+                            if let Ok(metas) = store.search_folder_cancellable(src, &query, &cancel)
+                            {
+                                for m in metas {
+                                    ids.insert(m.id);
+                                }
+                            }
                         }
                     }
                 }
@@ -3289,8 +3380,14 @@ impl DesignApp {
         }
         let store = self.store.clone();
         let flag = self.gloda_reconciling.clone();
+        let sources = self.current_list_sources();
         thread::spawn(move || {
             let _ = store.reconcile_gloda();
+            // Warm the quick-filter body index after the index is fresh so
+            // typing in the filter never has to decrypt thousands of bodies.
+            for src in &sources {
+                let _ = store.prewarm_search_text_index(src);
+            }
             flag.store(false, Ordering::SeqCst);
         });
     }
