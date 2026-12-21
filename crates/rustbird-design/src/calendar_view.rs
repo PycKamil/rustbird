@@ -592,7 +592,7 @@ impl DesignApp {
 
     /// Fire desktop notifications for VALARM reminders that became due in
     /// the last five minutes (each occurrence once).
-    pub(crate) fn cal_check_reminders(&mut self, now: i64) {
+    pub(crate) fn cal_check_reminders(&mut self, now: i64, cx: &mut Context<Self>) {
         let mut due: Vec<(String, String, String)> = Vec::new();
         for cal in &self.calendars {
             if !self.cal_visible(&cal.id) {
@@ -626,7 +626,7 @@ impl DesignApp {
         }
         for (key, title, body) in due {
             self.reminded.insert(key);
-            post_new_mail_notification(&title, &body);
+            self.notify_desktop(cx, "rustbird-reminder", &title, &body);
             self.set_status(format!("Reminder: {}", body));
         }
     }

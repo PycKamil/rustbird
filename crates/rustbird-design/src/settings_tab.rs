@@ -1501,6 +1501,41 @@ impl DesignApp {
                         },
                     ))
                     .child(self.toggle_row(
+                        "set-tray",
+                        "Minimize to tray",
+                        "Minimizing or closing the window keeps Rustbird running in the notification area. Restore it from the tray icon; quit from the tray menu or Ctrl+Q.",
+                        s.minimize_to_tray,
+                        cx,
+                        |app, _cx| {
+                            app.settings.minimize_to_tray = !app.settings.minimize_to_tray;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-notifications",
+                        "Show desktop notifications",
+                        "Notify when a sync downloads new mail or a calendar reminder is due.",
+                        s.notifications_enabled,
+                        cx,
+                        |app, _cx| {
+                            app.settings.notifications_enabled =
+                                !app.settings.notifications_enabled;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-notification-sound",
+                        "Play notification sound",
+                        "Play a sound alongside new-mail and calendar reminder notifications.",
+                        s.notification_sound,
+                        cx,
+                        |app, _cx| {
+                            app.settings.notification_sound =
+                                !app.settings.notification_sound;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
                         "set-mcp",
                         "Enable MCP server",
                         &format!(

@@ -492,7 +492,12 @@ fn sync_imap(
         if !store.folder_exists(&local) {
             store.create_folder(&local)?;
         }
-        let info = match client.select(rf) {
+        let has_condstore = caps.iter().any(|c| c.eq_ignore_ascii_case("CONDSTORE"));
+        let info = match if has_condstore {
+            client.select_condstore(rf).or_else(|_| client.select(rf))
+        } else {
+            client.select(rf)
+        } {
             Ok(info) => info,
             Err(e) => {
                 // Some servers list folders they cannot open (for example
@@ -604,8 +609,9 @@ fn sync_imap(
         // Push local flag changes (e.g. read/star in the GUI) before
         // pulling server changes, so the pull cannot clobber a
         // not-yet-uploaded local toggle. Best-effort, like the pull.
+        let mut pushed_local = false;
         if info.read_write {
-            let _ = rustbird_store::condstore::push_folder_flags(
+            let pushed = rustbird_store::condstore::push_folder_flags(
                 store,
                 &mut client,
                 rf,
@@ -614,9 +620,13 @@ fn sync_imap(
                 &mut cond_state,
                 info.uidvalidity.unwrap_or(0),
                 &uids,
-            );
+            )
+            .unwrap_or(0);
+            if pushed > 0 {
+                pushed_local = true;
+            }
             // Tags travel as IMAP keywords, diffed the same way.
-            let _ = rustbird_store::condstore::push_folder_keywords(
+            let pushed_kw = rustbird_store::condstore::push_folder_keywords(
                 store,
                 &mut client,
                 rf,
@@ -625,8 +635,15 @@ fn sync_imap(
                 &mut cond_state,
                 &info,
                 &uids,
-            );
+            )
+            .unwrap_or(0);
+            if pushed_kw > 0 {
+                pushed_local = true;
+            }
         }
+        // Reuse the SELECT we already did unless local STOREs changed the
+        // folder's HIGHESTMODSEQ, so a routine sync saves a round trip.
+        let selected = if pushed_local { None } else { Some(&info) };
         let _ = rustbird_store::condstore::sync_folder(
             store,
             &mut client,
@@ -636,6 +653,7 @@ fn sync_imap(
             &mut cond_state,
             &uids,
             &caps,
+            selected,
         );
         // Server-side removals: UIDs this folder is known to hold
         // locally that the server no longer lists (deleted or moved by
@@ -664,18 +682,25 @@ fn sync_imap(
                 missing.push(u);
             }
         }
-        // Size prefetch (no literals), then byte-bounded batches
-        // (≤8 MiB; oversized messages alone) fetched one literal at a
-        // time straight into Maildir tmp/.
-        let sizes: std::collections::HashMap<u32, u64> = client
-            .fetch_uids(&missing, "(UID FLAGS RFC822.SIZE)")?
-            .iter()
-            .filter_map(|m| m.uid.map(|u| (u, m.size.unwrap_or(0))))
-            .collect();
+        // For a handful of new messages skip the size-prefetch round trip
+        // and fetch the bodies directly in one command. For larger
+        // backlogs prefetch RFC822.SIZE (no literals) to bound batches;
+        // 16 MiB batches keep the socket busy while capping peak memory.
+        const SMALL_FETCH_COUNT: usize = 16;
+        const FETCH_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+        let sizes: std::collections::HashMap<u32, u64> = if missing.len() <= SMALL_FETCH_COUNT {
+            std::collections::HashMap::new()
+        } else {
+            client
+                .fetch_uids(&missing, "(UID FLAGS RFC822.SIZE)")?
+                .iter()
+                .filter_map(|m| m.uid.map(|u| (u, m.size.unwrap_or(0))))
+                .collect()
+        };
         for batch in rustbird_proto::batches_by_bytes(
             &missing,
             |u| sizes.get(&u).copied().unwrap_or(0),
-            8 * 1024 * 1024,
+            FETCH_BATCH_BYTES,
         ) {
             let rf_key = rf.to_string();
             let uv = info.uidvalidity.unwrap_or(0);
@@ -684,10 +709,14 @@ fn sync_imap(
                 Vec::with_capacity(batch.len());
             client.fetch_uids_each(
                 &batch,
-                "(UID FLAGS INTERNALDATE BODY.PEEK[])",
+                "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])",
                 |meta, reader| {
                     let Some(uid) = meta.uid else { return Ok(()) };
-                    let mut raw = Vec::new();
+                    let hint = meta.size.or_else(|| sizes.get(&uid).copied()).unwrap_or(0);
+                    // RFC822.SIZE is only a capacity hint; cap a hostile
+                    // value so it cannot force a huge upfront allocation.
+                    let cap = usize::try_from(hint).unwrap_or(0).min(64 * 1024 * 1024);
+                    let mut raw = Vec::with_capacity(cap);
                     std::io::Read::read_to_end(reader, &mut raw)
                         .map_err(rustbird_proto::ProtoError::Io)?;
                     payload.push((raw, meta.flags));
@@ -696,7 +725,7 @@ fn sync_imap(
                 },
             )?;
             let keys = store
-                .add_messages_raw(&local, &payload)
+                .add_messages_raw_owned(&local, payload)
                 .map_err(|e| rustbird_proto::ProtoError::Protocol(e.to_string()))?;
             for ((uid, meta), key) in fetched.into_iter().zip(keys) {
                 // Server keywords become tags before filters run, so
@@ -727,6 +756,40 @@ fn sync_imap(
     Ok(counts)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn flush_pop3_batch(
+    store: &Store,
+    client: &mut rustbird_proto::Pop3Client,
+    inbox: &str,
+    account: &str,
+    junk: Junk,
+    rules: &[FilterRule],
+    delete_from_server: bool,
+    map_path: &Path,
+    uidmap: &mut UidMap,
+    counts: &mut NewMail,
+    payload: &mut Vec<(Vec<u8>, Flags)>,
+    entries: &mut Vec<(u32, String)>,
+) -> AppResult<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(payload);
+    let batch_entries = std::mem::take(entries);
+    let keys = store.add_messages_raw_owned(inbox, batch)?;
+    for ((num, uidl), key) in batch_entries.into_iter().zip(keys) {
+        process_new_message(store, account, junk, rules, inbox, &key, counts);
+        uidmap.entries.insert(uidl, key);
+        if delete_from_server {
+            let _ = client.dele(num);
+        }
+    }
+    // Persist after each batch, like IMAP sync, so an interrupted POP3
+    // download does not fetch the same messages again.
+    uidmap.save(map_path)?;
+    Ok(())
+}
+
 fn sync_pop3(
     store: &Store,
     profile_dir: &Path,
@@ -749,18 +812,53 @@ fn sync_pop3(
     authenticate_pop3(&mut client, cfg, profile_dir)?;
     let uidls = client.uidl()?;
     let mut counts = NewMail::default();
+    // POP3 RETR is one message per command, but storage writes must not
+    // rewrite the whole Parquet folder once per message.
+    const POP3_BATCH_MESSAGES: usize = 32;
+    const POP3_BATCH_BYTES: usize = 8 * 1024 * 1024;
+    let mut payload: Vec<(Vec<u8>, Flags)> = Vec::new();
+    let mut entries: Vec<(u32, String)> = Vec::new();
+    let mut pending_bytes = 0usize;
     for (num, uidl) in &uidls {
         if uidmap.entries.contains_key(uidl) {
             continue;
         }
         let raw = client.retr(*num)?;
-        let key = store.add_message(&inbox, &raw, Flags::default())?;
-        process_new_message(store, &acc.id, junk, rules, &inbox, &key, &mut counts);
-        uidmap.entries.insert(uidl.clone(), key);
-        if delete_from_server {
-            let _ = client.dele(*num);
+        pending_bytes += raw.len();
+        payload.push((raw, Flags::default()));
+        entries.push((*num, uidl.clone()));
+        if payload.len() >= POP3_BATCH_MESSAGES || pending_bytes >= POP3_BATCH_BYTES {
+            flush_pop3_batch(
+                store,
+                &mut client,
+                &inbox,
+                &acc.id,
+                junk,
+                rules,
+                delete_from_server,
+                &map_path,
+                &mut uidmap,
+                &mut counts,
+                &mut payload,
+                &mut entries,
+            )?;
+            pending_bytes = 0;
         }
     }
+    flush_pop3_batch(
+        store,
+        &mut client,
+        &inbox,
+        &acc.id,
+        junk,
+        rules,
+        delete_from_server,
+        &map_path,
+        &mut uidmap,
+        &mut counts,
+        &mut payload,
+        &mut entries,
+    )?;
     uidmap.save(&map_path)?;
     let _ = client.quit();
     Ok(counts)
@@ -819,6 +917,7 @@ pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Se
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn vanished_uids_drop_mapping_and_local_copy() {
@@ -928,5 +1027,312 @@ mod tests {
             result: Ok(2),
         };
         assert_eq!(e.to_string(), "CalDAV a: 2 calendar change(s) applied");
+    }
+
+    fn test_account(id: &str, imap: Option<ServerConfig>, pop3: Option<ServerConfig>) -> Account {
+        Account {
+            id: id.to_string(),
+            name: "Test Account".to_string(),
+            email: "user@example.com".to_string(),
+            imap,
+            pop3,
+            smtp: None,
+            signature: None,
+            sync_exclude_folders: Vec::new(),
+            folder_prefix: None,
+        }
+    }
+
+    fn test_server_cfg(port: u16, password_env: &str) -> ServerConfig {
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            security: Security::Plain,
+            username: "user".to_string(),
+            password_env: Some(password_env.to_string()),
+            password_keychain: None,
+            oauth: None,
+        }
+    }
+
+    fn imap_mock_server(
+        listener: std::net::TcpListener,
+        commands: Arc<Mutex<Vec<String>>>,
+        messages: Vec<Vec<u8>>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, Write};
+        std::thread::spawn(move || {
+            let (stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let mut w = stream.try_clone().unwrap();
+            let mut r = std::io::BufReader::new(stream);
+            let _ = w.write_all(b"* OK mock IMAP ready\r\n");
+            let _ = w.flush();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let cmd = line.trim().to_string();
+                let mut parts = cmd.splitn(2, ' ');
+                let tag = parts.next().unwrap_or("x").to_string();
+                let body = parts.next().unwrap_or("");
+                let upper = body.to_ascii_uppercase();
+                commands.lock().unwrap().push(body.to_string());
+                if upper.starts_with("CAPABILITY") {
+                    let _ = w.write_all(b"* CAPABILITY IMAP4rev1 CONDSTORE\r\n");
+                    let _ = w.write_all(format!("{tag} OK CAPABILITY done\r\n").as_bytes());
+                } else if upper.starts_with("LOGIN") {
+                    let _ = w.write_all(format!("{tag} OK LOGIN done\r\n").as_bytes());
+                } else if upper.starts_with("LIST") {
+                    let _ = w.write_all(b"* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n");
+                    let _ = w.write_all(format!("{tag} OK LIST done\r\n").as_bytes());
+                } else if upper.starts_with("SELECT") {
+                    let _ = w.write_all(
+                        b"* 2 EXISTS\r\n* OK [UIDVALIDITY 7] UIDs valid\r\n* OK [HIGHESTMODSEQ 100] Highest\r\n* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Answered \\*)] flags\r\n",
+                    );
+                    let _ =
+                        w.write_all(format!("{tag} OK [READ-WRITE] SELECT done\r\n").as_bytes());
+                } else if upper.starts_with("UID SEARCH") {
+                    let uids: Vec<String> =
+                        (0..messages.len()).map(|i| (101 + i).to_string()).collect();
+                    let _ = w.write_all(
+                        format!("* SEARCH {}\r\n{tag} OK SEARCH done\r\n", uids.join(" "))
+                            .as_bytes(),
+                    );
+                } else if upper.starts_with("UID FETCH") {
+                    if upper.contains("BODY.PEEK[]") || upper.contains("BODY[]") {
+                        let set = body
+                            .split_whitespace()
+                            .nth(2)
+                            .unwrap_or_default()
+                            .to_string();
+                        for (seq, uid_str) in set.split(',').enumerate() {
+                            let Ok(uid) = uid_str.parse::<u32>() else {
+                                continue;
+                            };
+                            let idx = uid.saturating_sub(101) as usize;
+                            let Some(raw) = messages.get(idx) else {
+                                continue;
+                            };
+                            let flags = if uid % 2 == 1 { "\\Seen" } else { "" };
+                            let head = format!(
+                                "* {} FETCH (UID {} FLAGS ({}) INTERNALDATE \"21-Dec-2026 10:00:00 +0000\" RFC822.SIZE {} BODY[] {{{}}}\r\n",
+                                seq + 1,
+                                uid,
+                                flags,
+                                raw.len(),
+                                raw.len()
+                            );
+                            let _ = w.write_all(head.as_bytes());
+                            let _ = w.write_all(raw);
+                            let _ = w.write_all(b")\r\n");
+                        }
+                    }
+                    let _ = w.write_all(format!("{tag} OK FETCH done\r\n").as_bytes());
+                } else if upper.starts_with("LOGOUT") {
+                    let _ = w.write_all(b"* BYE closing\r\n");
+                    let _ = w.write_all(format!("{tag} OK LOGOUT done\r\n").as_bytes());
+                    let _ = w.flush();
+                    break;
+                } else {
+                    let _ = w.write_all(format!("{tag} OK done\r\n").as_bytes());
+                }
+                let _ = w.flush();
+            }
+        })
+    }
+
+    #[test]
+    fn imap_small_batch_skips_size_prefetch_and_reuses_select() {
+        let root =
+            std::env::temp_dir().join(format!("rustbird-app-imap-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile_dir = root.join("profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let store = Store::new(profile_dir.join("Mail"));
+        store.init().unwrap();
+        let raw_a = b"From: alice@example.com\r\nTo: user@example.com\r\nSubject: first\r\nMessage-ID: <a@example.com>\r\n\r\nfirst body\r\n".to_vec();
+        let raw_b = b"From: bob@example.com\r\nTo: user@example.com\r\nSubject: second\r\nMessage-ID: <b@example.com>\r\n\r\nsecond body\r\n".to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = imap_mock_server(
+            listener,
+            Arc::clone(&commands),
+            vec![raw_a.clone(), raw_b.clone()],
+        );
+        let pass_var = format!("RUSTBIRD_TEST_IMAP_PASS_{}", std::process::id());
+        std::env::set_var(&pass_var, "secret");
+        let acc = test_account("imapfetch", Some(test_server_cfg(port, &pass_var)), None);
+        let res = sync_imap(
+            &store,
+            &profile_dir,
+            &acc,
+            acc.imap.as_ref().unwrap(),
+            None,
+            &[],
+        );
+        std::env::remove_var(&pass_var);
+        server.join().unwrap();
+        let counts = res.expect("imap sync");
+        assert_eq!(counts.new, 2, "{counts:?}");
+        let inbox = account_special_folder(&acc, FOLDER_INBOX);
+        let list = store.list_messages(&inbox).unwrap();
+        assert_eq!(list.len(), 2);
+        let raws: Vec<Vec<u8>> = list
+            .iter()
+            .map(|m| store.read_raw(&inbox, &m.id).unwrap())
+            .collect();
+        assert!(raws.iter().any(|r| r == &raw_a), "{raws:?}");
+        assert!(raws.iter().any(|r| r == &raw_b));
+        let seen = list.iter().find(|m| m.subject == "first").unwrap();
+        assert!(seen.flags.contains(Flags::SEEN));
+        assert!(list
+            .iter()
+            .find(|m| m.subject == "second")
+            .unwrap()
+            .flags
+            .is_unread());
+        let cmds = commands.lock().unwrap();
+        let selects = cmds
+            .iter()
+            .filter(|c| c.to_ascii_uppercase().starts_with("SELECT"))
+            .count();
+        assert_eq!(selects, 1, "SELECT should be reused: {cmds:?}");
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.starts_with("UID FETCH") && c.contains("RFC822.SIZE)")),
+            "small batches must skip the size-prefetch round trip: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.starts_with("UID FETCH") && c.contains("BODY.PEEK[]")),
+            "body fetch expected: {cmds:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.starts_with("UID FETCH") && c.contains("RFC822.SIZE")),
+            "body fetch should request RFC822.SIZE as an allocation hint: {cmds:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn pop3_mock_server(
+        listener: std::net::TcpListener,
+        events: Arc<Mutex<Vec<String>>>,
+        count: u32,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, Write};
+        std::thread::spawn(move || {
+            let (stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let mut w = stream.try_clone().unwrap();
+            let mut r = std::io::BufReader::new(stream);
+            let _ = w.write_all(b"+OK mock POP3 ready\r\n");
+            let _ = w.flush();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let cmd = line.trim().to_string();
+                let upper = cmd.to_ascii_uppercase();
+                events.lock().unwrap().push(cmd.clone());
+                if upper.starts_with("USER")
+                    || upper.starts_with("PASS")
+                    || upper.starts_with("DELE")
+                {
+                    let _ = w.write_all(b"+OK\r\n");
+                } else if upper.starts_with("UIDL") {
+                    let _ = w.write_all(b"+OK\r\n");
+                    for i in 1..=count {
+                        let _ = w.write_all(format!("{i} uidl-{i}\r\n").as_bytes());
+                    }
+                    let _ = w.write_all(b".\r\n");
+                } else if upper.starts_with("RETR") {
+                    let num: u32 = cmd
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    let _ = w.write_all(b"+OK\r\n");
+                    let body = format!(
+                        "From: alice@example.com\r\nTo: user@example.com\r\nSubject: pop3 {num:02}\r\nMessage-ID: <pop{num}@example.com>\r\n\r\npop body {num}\r\n"
+                    );
+                    let _ = w.write_all(body.as_bytes());
+                    let _ = w.write_all(b".\r\n");
+                } else if upper.starts_with("QUIT") {
+                    let _ = w.write_all(b"+OK bye\r\n");
+                    let _ = w.flush();
+                    break;
+                } else {
+                    let _ = w.write_all(b"+OK\r\n");
+                }
+                let _ = w.flush();
+            }
+        })
+    }
+
+    #[test]
+    fn pop3_batches_storage_and_deletes_with_progress_persisted() {
+        let root =
+            std::env::temp_dir().join(format!("rustbird-app-pop3-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile_dir = root.join("profile");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let store = Store::new(profile_dir.join("Mail"));
+        store.init().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let total = 35u32;
+        let server = pop3_mock_server(listener, Arc::clone(&events), total);
+        let pass_var = format!("RUSTBIRD_TEST_POP3_PASS_{}", std::process::id());
+        std::env::set_var(&pass_var, "secret");
+        let acc = test_account("popfetch", None, Some(test_server_cfg(port, &pass_var)));
+        let res = sync_pop3(
+            &store,
+            &profile_dir,
+            &acc,
+            acc.pop3.as_ref().unwrap(),
+            None,
+            &[],
+            true,
+        );
+        std::env::remove_var(&pass_var);
+        server.join().unwrap();
+        let counts = res.expect("pop3 sync");
+        assert_eq!(counts.new, total as usize, "{counts:?}");
+        let inbox = account_special_folder(&acc, FOLDER_INBOX);
+        let list = store.list_messages(&inbox).unwrap();
+        assert_eq!(list.len(), total as usize);
+        let map = UidMap::load(&profile_dir.join("sync").join("popfetch-pop3.json"));
+        assert_eq!(map.entries.len(), total as usize);
+        for i in 1..=total {
+            assert!(map.entries.contains_key(&format!("uidl-{i}")));
+        }
+        let ev = events.lock().unwrap();
+        let retr33 = ev.iter().position(|e| e == "RETR 33").unwrap();
+        let dele1 = ev.iter().position(|e| e == "DELE 1").unwrap();
+        let dele32 = ev.iter().position(|e| e == "DELE 32").unwrap();
+        let dele33 = ev.iter().position(|e| e == "DELE 33").unwrap();
+        let retr35 = ev.iter().position(|e| e == "RETR 35").unwrap();
+        assert!(
+            dele1 < retr33 && dele32 < retr33,
+            "first 32 messages should be flushed as one batch before RETR 33: {ev:?}"
+        );
+        assert!(
+            retr35 < dele33,
+            "last partial batch should flush after all retrievals: {ev:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -759,14 +759,17 @@ pub fn sync_folder(
     state: &mut CondstoreState,
     current_uids: &[u32],
     caps: &[String],
+    selected: Option<&rustbird_proto::SelectInfo>,
 ) -> StoreResult<(usize, usize)> {
     if !has_cap(caps, "CONDSTORE") {
         return Ok((0, 0));
     }
     let prev = state.folders.get(remote).cloned();
+    let mut qresync_tried = false;
     if has_cap(caps, "QRESYNC") {
         if let Some(prev) = &prev {
             if !prev.modseqs.is_empty() {
+                qresync_tried = true;
                 let known_max = *prev.modseqs.keys().max().unwrap();
                 if let Ok((info, delta)) =
                     client.select_qresync(remote, prev.uidvalidity, known_max, prev.highest_modseq)
@@ -827,7 +830,14 @@ pub fn sync_folder(
         }
     }
 
-    let info = client.select_condstore(remote).map_err(proto_err)?;
+    let info = if !qresync_tried {
+        match selected {
+            Some(info) => info.clone(),
+            None => client.select_condstore(remote).map_err(proto_err)?,
+        }
+    } else {
+        client.select_condstore(remote).map_err(proto_err)?
+    };
     let Some(uidvalidity) = info.uidvalidity else {
         return Ok((0, 0));
     };

@@ -20,6 +20,7 @@ mod compose_window;
 mod mail;
 mod settings_tab;
 mod tasks_tab;
+mod tray;
 mod util;
 
 extern crate gpui_kit as gpui;
@@ -573,6 +574,10 @@ pub struct DesignApp {
     pub compose_dirty: Arc<AtomicBool>,
     pub compose_status: Arc<Mutex<Option<String>>>,
     pub compose_windows: usize,
+    /// Raw Windows HWND of the main window (for tray show/hide).
+    pub main_hwnd: Option<isize>,
+    pub tray_available: bool,
+    pub tray_hidden: bool,
     // GPUI state
     pub focus_handle: FocusHandle,
     pub active_field: Option<FieldId>,
@@ -774,6 +779,9 @@ impl DesignApp {
             compose_dirty: Arc::new(AtomicBool::new(false)),
             compose_status: Arc::new(Mutex::new(None)),
             compose_windows: 0,
+            main_hwnd: None,
+            tray_available: false,
+            tray_hidden: false,
             focus_handle: cx.focus_handle(),
             active_field: None,
             inputs: HashMap::new(),
@@ -818,6 +826,7 @@ impl DesignApp {
         app.start_startup_load(cx, startup_rx);
         app.restart_sync_timer(cx);
         app.start_compose_watcher(cx);
+        app.start_tray_poll(cx);
         if app.settings.mcp_enabled {
             app.start_mcp();
         }
@@ -2664,8 +2673,43 @@ impl DesignApp {
                     let err = raw.split(" ERR:").last().unwrap_or(raw).trim().to_string();
                     self.set_status(format!("Failed: {}", err));
                 }
-                let _ = res.new_mail;
-                let _ = res.notify;
+                if is_ok
+                    && res.notify
+                    && self.settings.notifications_enabled
+                    && !res.new_mail.is_empty()
+                {
+                    let total: usize = res.new_mail.iter().map(|(_, n)| *n).sum();
+                    let title = if total == 1 {
+                        "New message".to_string()
+                    } else {
+                        format!("{} new messages", total)
+                    };
+                    let single = res.new_mail.len() == 1;
+                    let parts: Vec<String> = res
+                        .new_mail
+                        .iter()
+                        .map(|(id, n)| {
+                            let name = self
+                                .profile
+                                .accounts
+                                .iter()
+                                .find(|a| &a.id == id)
+                                .map(|a| a.name.clone())
+                                .filter(|n| !n.trim().is_empty())
+                                .unwrap_or_else(|| id.clone());
+                            if single {
+                                if *n == 1 {
+                                    format!("1 new message in {}", name)
+                                } else {
+                                    format!("{} new messages in {}", n, name)
+                                }
+                            } else {
+                                format!("{}: {}", name, n)
+                            }
+                        })
+                        .collect();
+                    self.notify_desktop(cx, "rustbird-mail", &title, &parts.join(", "));
+                }
                 if is_ok {
                     if let Some(account_id) = res.sync_account {
                         self.start_sync_for(Some(vec![account_id]), cx, false);
@@ -2681,6 +2725,86 @@ impl DesignApp {
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    /// Post a native desktop notification when enabled, with optional sound.
+    pub fn notify_desktop(&self, cx: &mut Context<Self>, tag: &str, title: &str, body: &str) {
+        if !self.settings.notifications_enabled {
+            return;
+        }
+        show_desktop_notification(cx, tag, title, body, self.settings.notification_sound);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn start_tray_poll(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = tray::take_receiver() else {
+            return;
+        };
+        self.tray_available = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            if events.is_empty() {
+                continue;
+            }
+            let alive = this
+                .update(cx, |app, cx| {
+                    for ev in events {
+                        match ev {
+                            tray::TrayEvent::Show => app.show_from_tray(cx),
+                            tray::TrayEvent::Quit => cx.quit(),
+                        }
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn start_tray_poll(&mut self, _cx: &mut Context<Self>) {}
+
+    pub fn show_from_tray(&mut self, cx: &mut Context<Self>) {
+        self.tray_hidden = false;
+        if let Some(hwnd) = self.main_hwnd {
+            tray::show_window(hwnd);
+        }
+        cx.activate(true);
+        cx.notify();
+    }
+
+    /// Returns true when the close request was vetoed and the window was
+    /// hidden in the notification area instead of closing.
+    pub fn handle_close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.settings.minimize_to_tray && self.tray_available {
+            if let Some(hwnd) = self.main_hwnd {
+                tray::hide_window(hwnd);
+                self.tray_hidden = true;
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn handle_window_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.settings.minimize_to_tray && self.tray_available && !self.tray_hidden {
+            if let Some(hwnd) = self.main_hwnd {
+                if tray::window_is_minimized(hwnd) {
+                    tray::hide_window(hwnd);
+                    self.tray_hidden = true;
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -2849,6 +2973,23 @@ impl DesignApp {
     }
 
     pub fn init_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.main_hwnd = tray::window_hwnd(window);
+        tray::remember_main_window(self.main_hwnd);
+        let close_entity = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let hidden = close_entity
+                .update(cx, |app, cx| app.handle_close_requested(cx))
+                .unwrap_or(false);
+            !hidden
+        });
+        let vis_entity = cx.weak_entity();
+        let visibility_sub = window.observe_window_visibility(move |visibility, _window, cx| {
+            let _ = vis_entity.update(cx, |app, cx| match visibility {
+                gpui::WindowVisibility::Hidden => app.handle_window_hidden(cx),
+                gpui::WindowVisibility::Visible => app.tray_hidden = false,
+            });
+        });
+        self._input_subs.push(visibility_sub);
         const MAIN_FIELDS: [FieldId; 34] = [
             FieldId::Search,
             FieldId::QuickFilter,
@@ -3111,7 +3252,7 @@ impl DesignApp {
         self.quick_rx = Some(rx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(150))
+                .timer(Duration::from_millis(35))
                 .await;
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -6215,7 +6356,7 @@ impl Render for DesignApp {
             .unwrap_or(0);
         if now_secs - self.last_reminder_check >= 30 {
             self.last_reminder_check = now_secs;
-            self.cal_check_reminders(now_secs);
+            self.cal_check_reminders(now_secs, cx);
         }
         let p = palette(cx);
         let content: gpui::AnyElement = match self.view {
@@ -6535,6 +6676,14 @@ fn main() {
     });
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);
+        // Stable identity for Windows toast notifications and their settings.
+        cx.set_app_identity("Rustbird.Mail", "Rustbird");
+        cx.on_system_notification_response(|response, cx| {
+            if response.tag.starts_with("rustbird-") {
+                tray::show_main_window();
+                cx.activate(true);
+            }
+        });
         Theme::update(cx, |theme| {
             theme.primary = rgb(0x0060df).into();
             theme.button_primary = rgb(0x0060df).into();

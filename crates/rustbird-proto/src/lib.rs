@@ -320,6 +320,9 @@ fn connect_stream_tls(
     tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
 ) -> ProtoResult<ConnectedStream> {
     let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+    // Sync issues many small command/response round trips; Nagle plus
+    // delayed ACK can add tens of milliseconds to each one.
+    let _ = stream.set_nodelay(true);
     match cfg.security {
         Security::Tls => {
             let connector = native_tls::TlsConnector::new()?;

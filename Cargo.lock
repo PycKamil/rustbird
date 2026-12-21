@@ -7155,6 +7155,7 @@ dependencies = [
  "embed-resource",
  "gpui-base",
  "gpui-kit",
+ "raw-window-handle",
  "rfd",
  "rustbird-app",
  "rustbird-calendar",
@@ -7166,6 +7167,7 @@ dependencies = [
  "rustbird-store",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

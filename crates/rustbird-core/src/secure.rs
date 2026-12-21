@@ -302,6 +302,7 @@ pub fn encrypt_known_profile_files(profile_dir: &Path) {
         "signatures.json",
         ".env",
         "Mail/message-tags.json",
+        "Mail/message-flags.json",
     ] {
         upgrade(profile_dir, &profile_dir.join(name));
     }

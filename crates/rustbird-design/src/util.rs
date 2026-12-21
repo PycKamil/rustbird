@@ -19,9 +19,20 @@ use std::path::Path;
 
 pub const APP_ICON: &[u8] = include_bytes!("../assets/icon-small.png");
 
-/// Desktop notification hook. The design app currently surfaces reminders in
-/// the status bar; the functional app posts OS notifications on macOS.
-pub fn post_new_mail_notification(_title: &str, _body: &str) {}
+/// Post a native desktop notification and optionally play the notification
+/// sound. The tag lets the platform coalesce repeated updates.
+pub fn show_desktop_notification(cx: &App, tag: &str, title: &str, body: &str, sound: bool) {
+    let clip = |s: &str, max: usize| -> String { s.chars().take(max).collect() };
+    cx.show_system_notification(gpui::SystemNotification {
+        tag: SharedString::from(tag.to_string()),
+        title: SharedString::from(clip(title, 120)),
+        body: SharedString::from(clip(body, 400)),
+        actions: Vec::new(),
+    });
+    if sound {
+        crate::tray::play_notification_sound();
+    }
+}
 
 pub struct AppAssets;
 
@@ -603,6 +614,16 @@ pub struct GuiSettings {
     pub junk_filter_enabled: bool,
     #[serde(default = "default_true")]
     pub idle_watch_enabled: bool,
+    /// Minimizing or closing the window keeps Rustbird running in the
+    /// notification area instead of quitting.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// Show native desktop notifications for new mail and calendar reminders.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    /// Play a sound alongside desktop notifications.
+    #[serde(default = "default_true")]
+    pub notification_sound: bool,
     #[serde(default)]
     pub theme: ThemePref,
     #[serde(default)]
@@ -734,6 +755,9 @@ impl Default for GuiSettings {
             body_as_plain_text: false,
             junk_filter_enabled: true,
             idle_watch_enabled: true,
+            minimize_to_tray: true,
+            notifications_enabled: true,
+            notification_sound: true,
             theme: ThemePref::System,
             cal_mode: crate::calendar_view::CalMode::Month,
             hidden_calendars: Vec::new(),
@@ -965,6 +989,9 @@ mod tests {
         s.window_bounds = Some([10.0, 20.0, 1280.0, 820.0]);
         s.storage_format = StorageFormat::Cas;
         s.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        s.minimize_to_tray = false;
+        s.notifications_enabled = false;
+        s.notification_sound = false;
         s.save(&dir);
         let raw = std::fs::read(dir.join("settings.json")).unwrap();
         assert!(rustbird_core::secure::is_vault_data(&raw));
@@ -987,6 +1014,18 @@ mod tests {
         assert_eq!(loaded.window_bounds, Some([10.0, 20.0, 1280.0, 820.0]));
         assert_eq!(loaded.storage_format, StorageFormat::Cas);
         assert_eq!(loaded.encryption_mode(), EncryptionMode::Aes128Gcm);
+        assert!(!loaded.minimize_to_tray);
+        assert!(!loaded.notifications_enabled);
+        assert!(!loaded.notification_sound);
+        let defaults = GuiSettings::default();
+        assert!(defaults.minimize_to_tray);
+        assert!(defaults.notifications_enabled);
+        assert!(defaults.notification_sound);
+        // Older settings.json files without the new keys get the defaults.
+        let legacy: GuiSettings = serde_json::from_str("{}").unwrap();
+        assert!(
+            legacy.minimize_to_tray && legacy.notifications_enabled && legacy.notification_sound
+        );
 
         let mut reset = loaded;
         reset.reset_layout();

@@ -17,11 +17,11 @@
 //! and kept aside as `*.maildir-backup`.
 
 use parquet::basic::Compression;
-use parquet::column::reader::get_typed_column_reader;
+use parquet::column::reader::{get_typed_column_reader, ColumnReader};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;
-use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
@@ -97,6 +97,20 @@ const ROTATION_BACKUP_TAG: &str = ".rotold-";
 const RAW_MAGIC: &[u8] = b"RBENC1\0";
 const RAW_MAGIC_AES128: &[u8] = b"RBENC2\0";
 const ROTATION_META_FILE: &str = ".rustbird-rotation.json";
+/// Per-folder Parquet layout used for fast single-message reads.  Row groups
+/// stay small and the raw column uses bounded pages so skipping to one row
+/// only decompresses one small page instead of a whole folder.
+const PARQUET_ROW_GROUP_ROWS: usize = 64;
+const PARQUET_PAGE_BYTES: usize = 128 * 1024;
+const PARQUET_WRITE_BATCH: usize = 16;
+
+fn parquet_writer_properties() -> WriterProperties {
+    WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .set_data_page_size_limit(PARQUET_PAGE_BYTES)
+        .set_write_batch_size(PARQUET_WRITE_BATCH)
+        .build()
+}
 
 fn encryption_mode_label(mode: EncryptionMode) -> &'static str {
     match mode {
@@ -536,11 +550,7 @@ fn write_parquet(
         })
         .map_err(pq_err)?,
     );
-    let props = Arc::new(
-        WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build(),
-    );
+    let props = Arc::new(parquet_writer_properties());
     let base_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -549,7 +559,9 @@ fn write_parquet(
     let res: StoreResult<()> = (|| {
         let file = std::fs::File::create(&tmp)?;
         let mut writer = SerializedFileWriter::new(file, schema, props).map_err(pq_err)?;
-        write_parquet_row_group(&mut writer, rows, key, duckdb)?;
+        for chunk in rows.chunks(PARQUET_ROW_GROUP_ROWS) {
+            write_parquet_row_group(&mut writer, chunk, key, duckdb)?;
+        }
         writer.close().map_err(pq_err)?;
         Ok(())
     })();
@@ -725,11 +737,7 @@ fn rewrite_parquet_streaming(
         })
         .map_err(pq_err)?,
     );
-    let props = Arc::new(
-        WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build(),
-    );
+    let props = Arc::new(parquet_writer_properties());
     let base_name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -740,7 +748,7 @@ fn rewrite_parquet_streaming(
         let file = std::fs::File::create(&tmp)?;
         let mut writer = SerializedFileWriter::new(file, schema, props).map_err(pq_err)?;
         let iter = old_reader.get_row_iter(None).map_err(pq_err)?;
-        let mut chunk: Vec<StoredMessage> = Vec::with_capacity(64);
+        let mut chunk: Vec<StoredMessage> = Vec::with_capacity(PARQUET_ROW_GROUP_ROWS);
         for row in iter {
             let row = row.map_err(pq_err)?;
             let (mut k, mut fl, mut dt, mut raw_enc) =
@@ -772,7 +780,7 @@ fn rewrite_parquet_streaming(
                 date: dt,
                 raw,
             });
-            if chunk.len() >= 64 {
+            if chunk.len() >= PARQUET_ROW_GROUP_ROWS {
                 write_parquet_row_group(&mut writer, &chunk, key, duckdb)?;
                 chunk.clear();
             }
@@ -780,7 +788,7 @@ fn rewrite_parquet_streaming(
         if !chunk.is_empty() {
             write_parquet_row_group(&mut writer, &chunk, key, duckdb)?;
         }
-        for add_chunk in additions.chunks(64) {
+        for add_chunk in additions.chunks(PARQUET_ROW_GROUP_ROWS) {
             write_parquet_row_group(&mut writer, add_chunk, key, duckdb)?;
         }
         writer.close().map_err(pq_err)?;
@@ -970,42 +978,113 @@ fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<M
     Ok(Some(out))
 }
 
-/// Read one row from a large Parquet folder by streaming rows (one raw
-/// message at a time) instead of collecting every row in memory.
-fn read_parquet_row_stream(
-    path: &Path,
-    store_key: &[u8; 32],
-    id: &str,
-) -> StoreResult<Option<StoredMessage>> {
+fn parquet_column_index(
+    schema: &parquet::schema::types::SchemaDescriptor,
+    name: &str,
+) -> Option<usize> {
+    schema.columns().iter().position(|c| c.name() == name)
+}
+
+/// Decode one BYTE_ARRAY value from a row group, skipping earlier records
+/// without decompressing their data pages.
+fn read_parquet_byte_array_at(
+    rg: &dyn RowGroupReader,
+    col_idx: usize,
+    row_in_group: usize,
+) -> StoreResult<Option<Vec<u8>>> {
+    let reader = rg.get_column_reader(col_idx).map_err(pq_err)?;
+    match reader {
+        ColumnReader::ByteArrayColumnReader(mut typed) => {
+            let skipped = typed.skip_records(row_in_group).map_err(pq_err)?;
+            if skipped < row_in_group {
+                return Ok(None);
+            }
+            let mut values: Vec<ByteArray> = Vec::with_capacity(1);
+            let (records, values_read, _) = typed
+                .read_records(1, None, None, &mut values)
+                .map_err(pq_err)?;
+            if records == 0 || values_read == 0 || values.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(values[0].data().to_vec()))
+        }
+        _ => Err(StoreError::Invalid("parquet column type mismatch".into())),
+    }
+}
+
+fn read_parquet_i64_at(
+    rg: &dyn RowGroupReader,
+    col_idx: usize,
+    row_in_group: usize,
+) -> StoreResult<Option<i64>> {
+    let reader = rg.get_column_reader(col_idx).map_err(pq_err)?;
+    match reader {
+        ColumnReader::Int64ColumnReader(mut typed) => {
+            let skipped = typed.skip_records(row_in_group).map_err(pq_err)?;
+            if skipped < row_in_group {
+                return Ok(None);
+            }
+            let mut values: Vec<i64> = Vec::with_capacity(1);
+            let (records, values_read, _) = typed
+                .read_records(1, None, None, &mut values)
+                .map_err(pq_err)?;
+            if records == 0 || values_read == 0 || values.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(values[0]))
+        }
+        _ => Err(StoreError::Invalid("parquet column type mismatch".into())),
+    }
+}
+
+/// Build key -> (row group, row in group) without reading the raw column.
+fn read_parquet_key_index(path: &Path) -> StoreResult<HashMap<String, (usize, usize)>> {
     let file = std::fs::File::open(path)?;
     let reader = SerializedFileReader::new(file).map_err(pq_err)?;
-    let iter = reader.get_row_iter(None).map_err(pq_err)?;
-    for row in iter {
-        let row = row.map_err(pq_err)?;
-        let (mut key, mut fl, mut dt, mut raw_enc) =
-            (String::new(), String::new(), 0i64, Vec::new());
-        for (name, field) in row.get_column_iter() {
-            match (name.as_str(), field) {
-                ("key", Field::Bytes(b)) => key = String::from_utf8_lossy(b.data()).into_owned(),
-                ("key", Field::Str(v)) => key = v.clone(),
-                ("flags", Field::Bytes(b)) => fl = String::from_utf8_lossy(b.data()).into_owned(),
-                ("flags", Field::Str(v)) => fl = v.clone(),
-                ("date", Field::Long(v)) => dt = *v,
-                ("raw", Field::Bytes(b)) => raw_enc = b.data().to_vec(),
-                _ => {}
+    let schema = reader.metadata().file_metadata().schema_descr();
+    let key_idx = parquet_column_index(schema, "key")
+        .ok_or_else(|| StoreError::Invalid("parquet key column missing".into()))?;
+    let mut index = HashMap::new();
+    for rg_idx in 0..reader.metadata().num_row_groups() {
+        let rg = reader.get_row_group(rg_idx).map_err(pq_err)?;
+        let col_reader = rg.get_column_reader(key_idx).map_err(pq_err)?;
+        let mut typed = get_typed_column_reader::<ByteArrayType>(col_reader);
+        let mut row_in_group = 0usize;
+        loop {
+            let mut values: Vec<ByteArray> = Vec::new();
+            let (records_read, values_read, _) = typed
+                .read_records(1024, None, None, &mut values)
+                .map_err(pq_err)?;
+            if records_read == 0 && values_read == 0 {
+                break;
+            }
+            for value in values.iter().take(values_read) {
+                let key = String::from_utf8_lossy(value.data()).into_owned();
+                index.insert(key, (rg_idx, row_in_group));
+                row_in_group += 1;
+            }
+            if records_read == 0 {
+                break;
             }
         }
-        if key == id {
-            let raw = decrypt_raw(store_key, &raw_enc)?;
-            return Ok(Some(StoredMessage {
-                key,
-                flags: Flags::from_maildir(&fl),
-                date: dt,
-                raw,
-            }));
-        }
     }
-    Ok(None)
+    Ok(index)
+}
+
+/// Base flags column for a Parquet folder (key -> flags), no raw reads.
+fn read_parquet_flags_map(path: &Path) -> StoreResult<HashMap<String, Flags>> {
+    let Some(mut cols) = read_parquet_string_columns(path, &["key", "flags"])? else {
+        return Err(StoreError::Invalid(
+            "parquet key/flags columns missing".into(),
+        ));
+    };
+    let flags = cols.pop().unwrap_or_default();
+    let keys = cols.pop().unwrap_or_default();
+    let mut out = HashMap::with_capacity(keys.len());
+    for (key, value) in keys.into_iter().zip(flags) {
+        out.insert(key, Flags::from_maildir(&value));
+    }
+    Ok(out)
 }
 
 fn read_parquet(
@@ -1907,6 +1986,12 @@ struct CachedFolder {
     metas: Arc<Vec<MessageMeta>>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedParquetIndex {
+    fingerprint: FolderFingerprint,
+    by_key: Arc<HashMap<String, (usize, usize)>>,
+}
+
 /// mtime (sec, nanos) + length of the tag sidecar; `None` when absent.
 type TagStamp = Option<(i64, u32, u64)>;
 
@@ -1919,22 +2004,40 @@ struct TagCache {
     map: Arc<TagMap>,
 }
 
+type FlagOverlayMap = HashMap<String, HashMap<String, Flags>>;
+
+#[derive(Debug, Default)]
+struct FlagOverlayCache {
+    stamp: TagStamp,
+    loaded: bool,
+    map: Arc<FlagOverlayMap>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
     cache: Arc<Mutex<HashMap<String, CachedFolder>>>,
+    parquet_index: Arc<Mutex<HashMap<String, CachedParquetIndex>>>,
     master_key: Arc<RwLock<[u8; 32]>>,
     key: Arc<RwLock<[u8; 32]>>,
     io_lock: Arc<RwLock<()>>,
     encrypt_mode: Arc<AtomicU8>,
     storage_format: Arc<AtomicU8>,
     tags: Arc<Mutex<TagCache>>,
+    flag_overlay: Arc<Mutex<FlagOverlayCache>>,
 }
 
 /// File (under the store root) holding per-message tag keywords,
 /// keyed by Maildir key. Keys survive moves between folders, so tags
 /// follow a message without rewriting the file.
 pub const MESSAGE_TAGS_FILE: &str = "message-tags.json";
+
+/// Encrypted overlay of flag edits on Parquet folders. Parquet files are
+/// immutable row-oriented archives; marking a message read/starred used to
+/// rewrite and re-encrypt the whole folder. The overlay makes those common
+/// edits small atomic writes; full folder rewrites and format conversions
+/// bake the current flags into the archive and clear the folder's entry.
+pub const MESSAGE_FLAGS_FILE: &str = "message-flags.json";
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -1944,12 +2047,14 @@ impl Store {
         Store {
             root,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            parquet_index: Arc::new(Mutex::new(HashMap::new())),
             master_key: Arc::new(RwLock::new(master)),
             key: Arc::new(RwLock::new(key)),
             io_lock: Arc::new(RwLock::new(())),
             encrypt_mode: Arc::new(AtomicU8::new(EncryptionMode::Aes256Gcm.code())),
             storage_format: Arc::new(AtomicU8::new(StorageFormat::ParquetDuckDb.code())),
             tags: Arc::new(Mutex::new(TagCache::default())),
+            flag_overlay: Arc::new(Mutex::new(FlagOverlayCache::default())),
         }
     }
 
@@ -1979,7 +2084,7 @@ impl Store {
         let folders = self.list_folders_locked()?;
         let key = self.current_key();
         let mode = self.encryption_mode();
-        let mut converted: Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)> = Vec::new();
+        let mut converted: Vec<(String, PathBuf, Vec<PathBuf>, Option<PathBuf>)> = Vec::new();
         let mut messages = 0usize;
         let result: StoreResult<()> = (|| {
             for folder in &folders {
@@ -1999,7 +2104,7 @@ impl Store {
                     // Already only in the target format.
                     continue;
                 }
-                let rows = self.read_rows_format_locked(format, &path, true)?;
+                let rows = self.read_rows_format_locked(folder, format, &path, true)?;
                 messages += rows.len();
                 let mut backup: Option<PathBuf> = None;
                 if target.exists() {
@@ -2027,14 +2132,14 @@ impl Store {
                     }
                     return Err(e);
                 }
-                converted.push((target, others, backup));
+                converted.push((folder.clone(), target, others, backup));
             }
             Ok(())
         })();
         match result {
             Ok(()) => {
                 let converted_folders = converted.len();
-                for (target, others, backup) in converted {
+                for (folder, target, others, backup) in converted {
                     for old in others {
                         if old != target {
                             Self::remove_folder_path(&old);
@@ -2043,6 +2148,7 @@ impl Store {
                     if let Some(b) = backup {
                         Self::remove_folder_path(&b);
                     }
+                    let _ = self.clear_flag_overlay(&folder);
                 }
                 self.storage_format
                     .store(new_format.code(), Ordering::Relaxed);
@@ -2053,7 +2159,7 @@ impl Store {
                 })
             }
             Err(e) => {
-                for (target, _, backup) in converted.into_iter().rev() {
+                for (_folder, target, _, backup) in converted.into_iter().rev() {
                     if let Some(b) = backup {
                         Self::remove_folder_path(&target);
                         let _ = std::fs::rename(&b, &target);
@@ -2070,6 +2176,21 @@ impl Store {
     fn invalidate_all_cache(&self) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut index) = self.parquet_index.lock() {
+            index.clear();
+        }
+    }
+
+    /// Clear derived caches that depend on a folder's archive. Flag-overlay
+    /// edits do not call this for the Parquet meta cache (they update it in
+    /// place), but full file replacements do.
+    fn clear_folder_caches(&self, folder: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(folder);
+        }
+        if let Ok(mut index) = self.parquet_index.lock() {
+            index.remove(folder);
         }
     }
 
@@ -2138,7 +2259,7 @@ impl Store {
                 Err(StoreError::NotFound(_)) => continue,
                 Err(e) => return Err(e),
             };
-            let rows = self.read_rows_format(format, &path, true)?;
+            let rows = self.read_rows_format(folder, format, &path, true)?;
             scope.messages += rows.len();
             scope.bytes += rows.iter().map(|r| r.raw.len() as u64).sum::<u64>();
         }
@@ -2273,12 +2394,13 @@ impl Store {
 
     fn read_rows_format_locked(
         &self,
+        folder: &str,
         format: StorageFormat,
         path: &Path,
         with_raw: bool,
     ) -> StoreResult<Vec<StoredMessage>> {
         let key = self.current_key();
-        match format {
+        let mut rows = match format {
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb => {
                 read_parquet(path, &key, with_raw)
             }
@@ -2286,23 +2408,31 @@ impl Store {
             StorageFormat::Mbox => format_read_mbox(path, &key, with_raw),
             StorageFormat::Sqlite => format_read_sqlite(path, &key, with_raw),
             StorageFormat::Cas => format_read_cas(path, &key, with_raw),
+        }?;
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) {
+            self.apply_flag_overlay_rows(folder, &mut rows);
         }
+        Ok(rows)
     }
 
     fn read_rows_format(
         &self,
+        folder: &str,
         format: StorageFormat,
         path: &Path,
         with_raw: bool,
     ) -> StoreResult<Vec<StoredMessage>> {
         let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
-        self.read_rows_format_locked(format, path, with_raw)
+        self.read_rows_format_locked(folder, format, path, with_raw)
     }
 
     pub(crate) fn read_rows(&self, folder: &str) -> StoreResult<Vec<StoredMessage>> {
         let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
-        self.read_rows_format_locked(format, &path, true)
+        self.read_rows_format_locked(folder, format, &path, true)
     }
 
     /// Cheap folder fingerprint (file length + mtime, or content hash for
@@ -2372,10 +2502,10 @@ impl Store {
                 Self::remove_folder_path(&other_path);
             }
         }
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.remove(folder);
-        }
+        self.clear_folder_caches(folder);
+        // The rewritten file above baked the current flags; drop any old
+        // overlay for this folder so it cannot shadow the new archive.
+        let _ = self.clear_flag_overlay(folder);
         gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
         Ok(())
     }
@@ -2487,7 +2617,7 @@ impl Store {
                     Err(StoreError::NotFound(_)) => continue,
                     Err(e) => return Err(e),
                 };
-                let rows = self.read_rows_format_locked(format, &path, true)?;
+                let rows = self.read_rows_format_locked(folder, format, &path, true)?;
                 let folder_bytes: u64 = rows.iter().map(|r| r.raw.len() as u64).sum();
                 messages += rows.len();
                 bytes += folder_bytes;
@@ -2537,6 +2667,9 @@ impl Store {
                     *key = new_dek;
                 }
                 self.invalidate_all_cache();
+                // Every folder was rewritten with the current flag overlay
+                // baked in under the new DEK; the old-key sidecar is obsolete.
+                self.clear_all_flag_overlays();
                 for (_, backup) in &backups {
                     remove_disk_path(backup);
                 }
@@ -2602,8 +2735,222 @@ impl Store {
     }
 
     fn invalidate_cache(&self, folder: &str) {
+        self.clear_folder_caches(folder);
+    }
+
+    fn parquet_index_for(
+        &self,
+        folder: &str,
+        path: &Path,
+        fp: &FolderFingerprint,
+    ) -> StoreResult<Arc<HashMap<String, (usize, usize)>>> {
+        {
+            let index = self.parquet_index.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = index.get(folder) {
+                if &cached.fingerprint == fp {
+                    return Ok(Arc::clone(&cached.by_key));
+                }
+            }
+        }
+        let built = Arc::new(read_parquet_key_index(path)?);
+        let mut index = self.parquet_index.lock().unwrap_or_else(|p| p.into_inner());
+        index.insert(
+            folder.to_string(),
+            CachedParquetIndex {
+                fingerprint: fp.clone(),
+                by_key: Arc::clone(&built),
+            },
+        );
+        Ok(built)
+    }
+
+    /// Read one Parquet row by key without materialising or decrypting any
+    /// other message. Falls back to `None` when the key is not in the index.
+    fn read_parquet_row_by_id(
+        &self,
+        folder: &str,
+        path: &Path,
+        id: &str,
+        with_raw: bool,
+    ) -> StoreResult<Option<StoredMessage>> {
+        let fp = Self::fingerprint(path)
+            .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
+        let index = self.parquet_index_for(folder, path, &fp)?;
+        let Some(&(rg_idx, row_idx)) = index.get(id) else {
+            return Ok(None);
+        };
+        let file = std::fs::File::open(path)?;
+        let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+        let schema = reader.metadata().file_metadata().schema_descr();
+        let flags_idx = parquet_column_index(schema, "flags")
+            .ok_or_else(|| StoreError::Invalid("parquet flags column missing".into()))?;
+        let date_idx = parquet_column_index(schema, "date")
+            .ok_or_else(|| StoreError::Invalid("parquet date column missing".into()))?;
+        let rg = reader.get_row_group(rg_idx).map_err(pq_err)?;
+        let flags_bytes = read_parquet_byte_array_at(rg.as_ref(), flags_idx, row_idx)?
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+        let date = read_parquet_i64_at(rg.as_ref(), date_idx, row_idx)?.unwrap_or(0);
+        let raw = if with_raw {
+            let raw_idx = parquet_column_index(schema, "raw")
+                .ok_or_else(|| StoreError::Invalid("parquet raw column missing".into()))?;
+            let enc = read_parquet_byte_array_at(rg.as_ref(), raw_idx, row_idx)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+            decrypt_raw(&self.current_key(), &enc)?
+        } else {
+            Vec::new()
+        };
+        let mut flags = Flags::from_maildir(&String::from_utf8_lossy(&flags_bytes));
+        if let Some(over) = self
+            .flag_overlay_snapshot()
+            .0
+            .get(folder)
+            .and_then(|m| m.get(id))
+            .copied()
+        {
+            flags = over;
+        }
+        Ok(Some(StoredMessage {
+            key: id.to_string(),
+            flags,
+            date,
+            raw,
+        }))
+    }
+
+    // ------------------------------------------------------------ flags overlay
+
+    fn flags_path(&self) -> PathBuf {
+        self.root.join(MESSAGE_FLAGS_FILE)
+    }
+
+    fn file_stamp(path: &Path) -> TagStamp {
+        let md = std::fs::metadata(path).ok()?;
+        let d = md
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((d.as_secs() as i64, d.subsec_nanos(), md.len()))
+    }
+
+    fn read_flag_overlay_file(&self) -> FlagOverlayMap {
+        let path = self.flags_path();
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            return FlagOverlayMap::default();
+        };
+        if secure::is_vault_data(&bytes) {
+            if let Ok(plain) = secure::open_vault(&self.current_key(), &bytes) {
+                bytes = plain;
+            } else {
+                return FlagOverlayMap::default();
+            }
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn flag_overlay_snapshot(&self) -> (Arc<FlagOverlayMap>, TagStamp) {
+        let stamp = Self::file_stamp(&self.flags_path());
+        let mut c = self.flag_overlay.lock().unwrap_or_else(|p| p.into_inner());
+        if !c.loaded || c.stamp != stamp {
+            c.map = Arc::new(self.read_flag_overlay_file());
+            c.stamp = stamp;
+            c.loaded = true;
+        }
+        (Arc::clone(&c.map), c.stamp)
+    }
+
+    fn apply_flag_overlay_rows(&self, folder: &str, rows: &mut [StoredMessage]) {
+        let (map, _) = self.flag_overlay_snapshot();
+        let Some(overrides) = map.get(folder) else {
+            return;
+        };
+        if overrides.is_empty() {
+            return;
+        }
+        for row in rows {
+            if let Some(flags) = overrides.get(&row.key) {
+                row.flags = *flags;
+            }
+        }
+    }
+
+    fn apply_flag_overlay_metas(&self, folder: &str, metas: &mut [MessageMeta]) {
+        let (map, _) = self.flag_overlay_snapshot();
+        let Some(overrides) = map.get(folder) else {
+            return;
+        };
+        if overrides.is_empty() {
+            return;
+        }
+        for meta in metas {
+            if let Some(flags) = overrides.get(&meta.id) {
+                meta.flags = *flags;
+            }
+        }
+    }
+
+    fn mutate_flag_overlay(
+        &self,
+        folder: &str,
+        changes: &[(String, Flags)],
+        clear_folder: bool,
+    ) -> StoreResult<()> {
+        let mut c = self.flag_overlay.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.read_flag_overlay_file();
+        if clear_folder {
+            if map.remove(folder).is_none() {
+                return Ok(());
+            }
+        } else {
+            let entry = map.entry(folder.to_string()).or_default();
+            for (key, flags) in changes {
+                entry.insert(key.clone(), *flags);
+            }
+        }
+        let path = self.flags_path();
+        if map.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            c.map = Arc::new(FlagOverlayMap::new());
+            c.stamp = None;
+            c.loaded = true;
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.root)?;
+        let plain = serde_json::to_vec(&map).unwrap_or_default();
+        let sealed = secure::seal_vault(&self.current_key(), &plain)?;
+        write_atomic(&path, &sealed)?;
+        c.map = Arc::new(map);
+        c.stamp = Self::file_stamp(&path);
+        c.loaded = true;
+        Ok(())
+    }
+
+    fn clear_flag_overlay(&self, folder: &str) -> StoreResult<()> {
+        self.mutate_flag_overlay(folder, &[], true)
+    }
+
+    fn clear_all_flag_overlays(&self) {
+        let _ = std::fs::remove_file(self.flags_path());
+        let mut c = self.flag_overlay.lock().unwrap_or_else(|p| p.into_inner());
+        c.map = Arc::new(FlagOverlayMap::new());
+        c.stamp = None;
+        c.loaded = true;
+    }
+
+    fn update_cached_meta_flags(&self, folder: &str, changes: &[(String, Flags)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let wanted: HashMap<&str, Flags> = changes.iter().map(|(k, f)| (k.as_str(), *f)).collect();
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.remove(folder);
+        if let Some(entry) = cache.get_mut(folder) {
+            let metas = Arc::make_mut(&mut entry.metas);
+            for meta in metas.iter_mut() {
+                if let Some(flags) = wanted.get(meta.id.as_str()) {
+                    meta.flags = *flags;
+                }
+            }
+        }
     }
 
     fn cached_metas(
@@ -2643,13 +2990,7 @@ impl Store {
     }
 
     fn tag_file_stamp(&self) -> TagStamp {
-        let md = std::fs::metadata(self.tags_path()).ok()?;
-        let d = md
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        Some((d.as_secs() as i64, d.subsec_nanos(), md.len()))
+        Self::file_stamp(&self.tags_path())
     }
 
     /// Current tag map and the sidecar stamp it was read at; re-read
@@ -3112,6 +3453,7 @@ impl Store {
         if !self.remove_folder_all_formats(name)? {
             return Err(StoreError::NotFound(format!("folder {}", name)));
         }
+        let _ = self.clear_flag_overlay(name);
         let db_path = gloda::gloda_db_path(&self.root);
         if db_path.is_file() {
             if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -3164,7 +3506,7 @@ impl Store {
     /// (total, unread) from row flags only.
     pub fn folder_stats(&self, folder: &str) -> StoreResult<(usize, usize)> {
         let (format, path) = self.resolve_folder(folder)?;
-        let rows = self.read_rows_format(format, &path, false)?;
+        let rows = self.read_rows_format(folder, format, &path, false)?;
         let total = rows.len();
         let unread = rows.iter().filter(|r| r.flags.is_unread()).count();
         Ok((total, unread))
@@ -3196,6 +3538,22 @@ impl Store {
         folder: &str,
         messages: &[(Vec<u8>, Flags)],
     ) -> StoreResult<Vec<String>> {
+        self.add_messages_raw_owned(
+            folder,
+            messages
+                .iter()
+                .map(|(raw, flags)| (raw.clone(), *flags))
+                .collect(),
+        )
+    }
+
+    /// Owned-buffer variant for sync: fetched literals move straight into
+    /// the batch instead of being copied again.
+    pub fn add_messages_raw_owned(
+        &self,
+        folder: &str,
+        messages: Vec<(Vec<u8>, Flags)>,
+    ) -> StoreResult<Vec<String>> {
         if messages.is_empty() {
             return Ok(Vec::new());
         }
@@ -3206,9 +3564,9 @@ impl Store {
             let key = unique_name();
             additions.push(StoredMessage {
                 key: key.clone(),
-                flags: *flags,
+                flags,
                 date,
-                raw: raw.clone(),
+                raw,
             });
             keys.push(key);
         }
@@ -3230,10 +3588,14 @@ impl Store {
                 EncryptionMode::None => None,
                 mode => Some((&key, mode)),
             };
-            rewrite_parquet_streaming(&path, &additions, &[], &key, wk)?;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.remove(folder);
-            }
+            let (overlay, _) = self.flag_overlay_snapshot();
+            let flag_updates: Vec<(String, Flags)> = overlay
+                .get(folder)
+                .map(|m| m.iter().map(|(k, f)| (k.clone(), *f)).collect())
+                .unwrap_or_default();
+            rewrite_parquet_streaming(&path, &additions, &flag_updates, &key, wk)?;
+            self.clear_folder_caches(folder);
+            let _ = self.clear_flag_overlay(folder);
             gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
             return Ok(keys);
         }
@@ -3323,10 +3685,11 @@ impl Store {
         } else {
             None
         };
-        let mut out: Vec<MessageMeta> = if let Some(metas) = fast {
+        let mut out: Vec<MessageMeta> = if let Some(mut metas) = fast {
+            self.apply_flag_overlay_metas(folder, &mut metas);
             metas
         } else {
-            let rows = self.read_rows_format_locked(format, &path, true)?;
+            let rows = self.read_rows_format_locked(folder, format, &path, true)?;
             rows.iter().map(|r| self.meta_for_row(folder, r)).collect()
         };
         out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
@@ -3424,9 +3787,8 @@ impl Store {
         let row = if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
-        ) && parquet_is_large(&path)
-        {
-            read_parquet_row_stream(&path, &self.current_key(), id)?
+        ) {
+            self.read_parquet_row_by_id(folder, &path, id, true)?
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
         } else {
             let rows = self.read_rows(folder)?;
@@ -3466,9 +3828,9 @@ impl Store {
         if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
-        ) && parquet_is_large(&path)
-        {
-            return read_parquet_row_stream(&path, &self.current_key(), id)?
+        ) {
+            return self
+                .read_parquet_row_by_id(folder, &path, id, true)?
                 .map(|r| r.raw)
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
         }
@@ -3717,18 +4079,20 @@ impl Store {
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
         ) {
-            if let Some(mut cols) = read_parquet_string_columns(&path, &["key", "flags"])? {
-                let flags = cols.pop().unwrap_or_default();
-                let keys = cols.pop().unwrap_or_default();
-                return Ok(keys
-                    .into_iter()
-                    .zip(flags)
-                    .map(|(k, f)| (k, Flags::from_maildir(&f)))
-                    .collect());
+            if let Ok(mut map) = read_parquet_flags_map(&path) {
+                let (overlay, _) = self.flag_overlay_snapshot();
+                if let Some(overrides) = overlay.get(folder) {
+                    for (key, flags) in overrides {
+                        if let Some(slot) = map.get_mut(key) {
+                            *slot = *flags;
+                        }
+                    }
+                }
+                return Ok(map);
             }
         }
         let mut out = HashMap::new();
-        for row in self.read_rows_format_locked(format, &path, false)? {
+        for row in self.read_rows_format_locked(folder, format, &path, false)? {
             out.insert(row.key, row.flags);
         }
         Ok(out)
@@ -3751,7 +4115,7 @@ impl Store {
             }
             return read_parquet_message_ids_stream(&path, &self.current_key());
         }
-        let rows = self.read_rows_format_locked(format, &path, true)?;
+        let rows = self.read_rows_format_locked(folder, format, &path, true)?;
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -3785,10 +4149,14 @@ impl Store {
             EncryptionMode::None => None,
             mode => Some((&store_key, mode)),
         };
-        rewrite_parquet_streaming(&path, &[], &[], &store_key, wk)?;
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.remove(folder);
-        }
+        let (overlay, _) = self.flag_overlay_snapshot();
+        let flag_updates: Vec<(String, Flags)> = overlay
+            .get(folder)
+            .map(|m| m.iter().map(|(k, f)| (k.clone(), *f)).collect())
+            .unwrap_or_default();
+        rewrite_parquet_streaming(&path, &[], &flag_updates, &store_key, wk)?;
+        self.clear_folder_caches(folder);
+        let _ = self.clear_flag_overlay(folder);
         gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
         Ok(true)
     }
@@ -3803,44 +4171,41 @@ impl Store {
             let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
             self.resolve_folder(folder)?
         };
-        let (flags, large_streaming) = if matches!(
+        if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
-        ) && parquet_is_large(&path)
+        ) && format == self.storage_format()
         {
-            let row = read_parquet_row_stream(&path, &self.current_key(), id)?
+            // Read only this row's small flag/date columns; the raw bodies
+            // are not touched, and the edit goes to the encrypted overlay
+            // instead of rewriting the whole Parquet folder.
+            let row = self
+                .read_parquet_row_by_id(folder, &path, id, false)?
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
             let mut flags = row.flags;
             f(&mut flags);
-            (flags, true)
-        } else {
-            let mut rows = self.read_rows(folder)?;
-            let row = rows
-                .iter_mut()
-                .find(|r| r.key == id)
-                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
-            f(&mut row.flags);
-            let flags = row.flags;
-            self.write_rows(folder, &rows)?;
-            (flags, false)
-        };
-        if large_streaming {
-            let store_key = self.current_key();
-            let mode = self.encryption_mode();
-            let wk = match mode {
-                EncryptionMode::None => None,
-                mode => Some((&store_key, mode)),
-            };
-            rewrite_parquet_streaming(&path, &[], &[(id.to_string(), flags)], &store_key, wk)?;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.remove(folder);
+            if flags != row.flags {
+                let change = [(id.to_string(), flags)];
+                self.mutate_flag_overlay(folder, &change, false)?;
+                self.update_cached_meta_flags(folder, &change);
+                let db_path = gloda::gloda_db_path(&self.root);
+                if db_path.is_file() {
+                    if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                        let _ = g.update_folder_flags(self, folder, id, flags);
+                    }
+                }
             }
-            gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
+            return Ok(flags);
         }
-        // Flag edits are the common write path (opening/starring mail).
-        // Refresh the already-built index entry and fingerprint directly so
-        // the folder stays on the fast indexed path instead of forcing a
-        // full reindex of a huge Parquet file.
+        let rows = self.read_rows(folder)?;
+        let mut rows = rows;
+        let row = rows
+            .iter_mut()
+            .find(|r| r.key == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+        f(&mut row.flags);
+        let flags = row.flags;
+        self.write_rows(folder, &rows)?;
         let db_path = gloda::gloda_db_path(&self.root);
         if db_path.is_file() {
             if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -3855,9 +4220,10 @@ impl Store {
         Ok(())
     }
 
-    /// Apply flag updates for many keys in one folder rewrite. Used by
-    /// CONDSTORE sync so refreshing a large folder does not rewrite the
-    /// whole file once per message.
+    /// Apply flag updates for many keys in one folder rewrite (non-Parquet)
+    /// or one encrypted overlay batch (Parquet). Used by CONDSTORE sync so
+    /// refreshing a large folder does not rewrite the whole file once per
+    /// message.
     pub fn set_flags_many(&self, folder: &str, updates: &[(String, Flags)]) -> StoreResult<usize> {
         if updates.is_empty() {
             return Ok(0);
@@ -3869,20 +4235,42 @@ impl Store {
         if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
-        ) && parquet_is_large(&path)
+        ) && format == self.storage_format()
         {
-            let store_key = self.current_key();
-            let mode = self.encryption_mode();
-            let wk = match mode {
-                EncryptionMode::None => None,
-                mode => Some((&store_key, mode)),
-            };
-            rewrite_parquet_streaming(&path, &[], updates, &store_key, wk)?;
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.remove(folder);
+            // Only the tiny key/flags columns are decoded; current overlay
+            // values shadow base flags so repeated edits stay correct.
+            let mut current = read_parquet_flags_map(&path)?;
+            let (overlay, _) = self.flag_overlay_snapshot();
+            if let Some(overrides) = overlay.get(folder) {
+                for (key, flags) in overrides {
+                    if let Some(slot) = current.get_mut(key) {
+                        *slot = *flags;
+                    }
+                }
             }
-            gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
-            return Ok(updates.len());
+            let mut changed: Vec<(String, Flags)> = Vec::new();
+            for (id, flags) in updates {
+                if let Some(slot) = current.get_mut(id) {
+                    if *slot != *flags {
+                        *slot = *flags;
+                        changed.push((id.clone(), *flags));
+                    }
+                }
+            }
+            if changed.is_empty() {
+                return Ok(0);
+            }
+            self.mutate_flag_overlay(folder, &changed, false)?;
+            self.update_cached_meta_flags(folder, &changed);
+            let db_path = gloda::gloda_db_path(&self.root);
+            if db_path.is_file() {
+                if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                    for (id, flags) in &changed {
+                        let _ = g.update_folder_flags(self, folder, id, *flags);
+                    }
+                }
+            }
+            return Ok(changed.len());
         }
         let wanted: HashMap<&str, Flags> = updates.iter().map(|(k, f)| (k.as_str(), *f)).collect();
         let mut rows = self.read_rows(folder)?;
@@ -5817,6 +6205,123 @@ mod tests {
                 String::from_utf8_lossy(needle)
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parquet_targeted_reads_and_flag_overlay_persist_across_reload_rotation_conversion() {
+        let root = temp_root("parquet-overlay");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let mut items = Vec::new();
+        for i in 0..150u32 {
+            let msg = raw(&format!("overlay message {i:03}"), "alice@example.com");
+            let flags = if i % 2 == 0 {
+                Flags::SEEN
+            } else {
+                Flags::default()
+            };
+            let key = s.add_message("Inbox", &msg, flags).unwrap();
+            items.push((key, msg, flags));
+        }
+        let parquet_path = root.join("Inbox.parquet");
+        {
+            let file = std::fs::File::open(&parquet_path).unwrap();
+            let reader = SerializedFileReader::new(file).unwrap();
+            assert!(
+                reader.metadata().num_row_groups() > 1,
+                "expected multiple row groups for targeted reads"
+            );
+        }
+        // Direct key -> row reads work across row-group boundaries.
+        for idx in [0usize, 10, 63, 64, 127, 149] {
+            let (key, raw_msg, flags) = &items[idx];
+            let msg = s.read_message("Inbox", key).unwrap();
+            assert_eq!(s.read_raw("Inbox", key).unwrap(), *raw_msg);
+            assert_eq!(msg.flags, *flags);
+            assert_eq!(msg.subject, format!("overlay message {idx:03}"));
+        }
+
+        // A flag change is tiny and leaves the Parquet archive untouched.
+        let before = std::fs::read(&parquet_path).unwrap();
+        let target = items[75].0.clone();
+        let new_flags = Flags::SEEN | Flags::FLAGGED | Flags::ANSWERED;
+        s.set_flags("Inbox", &target, new_flags).unwrap();
+        assert_eq!(std::fs::read(&parquet_path).unwrap(), before);
+        let overlay_path = root.join(MESSAGE_FLAGS_FILE);
+        assert!(overlay_path.is_file());
+        let sealed = std::fs::read(&overlay_path).unwrap();
+        assert!(secure::is_vault_data(&sealed));
+        assert!(
+            !sealed.windows(target.len()).any(|w| w == target.as_bytes()),
+            "overlay must not leak message keys in plaintext"
+        );
+        assert_eq!(s.read_message("Inbox", &target).unwrap().flags, new_flags);
+        assert_eq!(s.flags_by_key("Inbox").unwrap()[&target], new_flags);
+        let meta = s
+            .list_messages("Inbox")
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == target)
+            .unwrap();
+        assert_eq!(meta.flags, new_flags);
+        assert_eq!(s.read_raw("Inbox", &target).unwrap(), items[75].1);
+
+        // A fresh Store on the same folder reloads the encrypted overlay.
+        let s2 = Store::new(&root);
+        assert_eq!(s2.read_message("Inbox", &target).unwrap().flags, new_flags);
+        assert_eq!(s2.read_raw("Inbox", &target).unwrap(), items[75].1);
+        let second = items[10].0.clone();
+        let second_flags = Flags::SEEN | Flags::FLAGGED;
+        assert_eq!(
+            s2.set_flags_many("Inbox", &[(second.clone(), second_flags)])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            s2.read_message("Inbox", &second).unwrap().flags,
+            second_flags
+        );
+
+        // Adding a message bakes the overlay into the new archive and clears
+        // the sidecar; a reload still sees both edits in the Parquet flags.
+        s2.add_message(
+            "Inbox",
+            &raw("overlay trigger rewrite", "bob@example.com"),
+            Flags::default(),
+        )
+        .unwrap();
+        assert!(!overlay_path.exists());
+        let s3 = Store::new(&root);
+        assert_eq!(s3.read_message("Inbox", &target).unwrap().flags, new_flags);
+        assert_eq!(
+            s3.read_message("Inbox", &second).unwrap().flags,
+            second_flags
+        );
+
+        // Full key rotation bakes pending overlay flags and removes the sidecar.
+        let k3 = items[100].0.clone();
+        let f3 = Flags::SEEN | Flags::ANSWERED;
+        s3.set_flags("Inbox", &k3, f3).unwrap();
+        assert!(overlay_path.is_file());
+        let rot = s3.rotate_key_rewrite().unwrap();
+        assert!(!rot.envelope_only);
+        assert!(!overlay_path.exists());
+        assert_eq!(s3.read_message("Inbox", &k3).unwrap().flags, f3);
+        let s4 = Store::new(&root);
+        assert_eq!(s4.read_message("Inbox", &k3).unwrap().flags, f3);
+        assert_eq!(s4.read_raw("Inbox", &k3).unwrap(), items[100].1);
+
+        // Format conversion carries overlay flags into the new format.
+        let k4 = items[120].0.clone();
+        let f4 = Flags::FLAGGED | Flags::DRAFT;
+        s4.set_flags("Inbox", &k4, f4).unwrap();
+        assert!(overlay_path.is_file());
+        s4.convert_storage_format(StorageFormat::Mbox).unwrap();
+        assert!(!overlay_path.exists());
+        let s5 = Store::new(&root);
+        assert_eq!(s5.read_message("Inbox", &k4).unwrap().flags, f4);
+        assert_eq!(s5.read_raw("Inbox", &k4).unwrap(), items[120].1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

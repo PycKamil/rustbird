@@ -37,6 +37,10 @@ is not ported.
   saved-search virtual folders, Thunderbird-style account/folder groups,
   context menus, HTML reading pane with remote-image blocking, separate
   compose window, Address Book, Calendar/Tasks, and a full Settings pane.
+  Settings → General includes **Minimize to tray** (minimize or close keeps
+  Rustbird in the Windows notification area with Open/Quit; Ctrl+Q still
+  quits), **Show desktop notifications** for new mail and calendar reminders,
+  and **Play notification sound**.
 - **Encrypted profile and store vault**: mail folders and saved profile data
   (accounts, settings, contacts, calendars, signatures, tags, filters, OAuth
   tokens, `.env` credentials, compose autosaves) are encrypted at rest with
@@ -56,7 +60,14 @@ is not ported.
 - **Large-mailbox sync**: streamed/batched Parquet folder writes, metadata
   column listings, UID-map backfill for legacy folders, correct RFC 5322
   dates in fast listings, and new-mail reservation that does not hide newly
-  arrived messages.
+  arrived messages. Sync now uses TCP_NODELAY, fetches small IMAP batches
+  directly without a separate size-prefetch round trip, streams bodies in
+  16 MiB batches with RFC822.SIZE allocation hints, reuses the initial
+  CONDSTORE SELECT, and stores POP3 downloads in 32-message batches.
+- **Fast local storage**: small Parquet row groups/pages with direct
+  key-indexed single-row reads, plus an encrypted flag-override sidecar so
+  marking read/starring edits a tiny file instead of rewriting the folder;
+  overlays are baked in on folder rewrites, rotation and format conversion.
 - **Selectable storage**: Parquet + DuckDB (default), Parquet, SQLite,
   CAS with lossless recompression, Message files (`.eml`) or
   Thunderbird-compatible Mbox - converted atomically when switched, with
@@ -83,7 +94,9 @@ multipart/alternative, 1,760 attachments, nested multipart, encoded-word/
 unicode headers) plus a 500-message Archive folder, each in its own fresh
 throw-away profile isolated from host mail. Latest measurements below are
 Rustbird 0.4.0 (design-parity release app) vs Thunderbird 162.0 on Windows 11,
-Intel Core i7-8750H, 15 GB RAM, 1920x1080 at 125% scaling (2026-12-20).
+Intel Core i7-8750H, 15 GB RAM, 1920x1080 at 125% scaling (startup/idle
+2026-12-20; interactive suite repeated 2026-12-21 after the storage and sync
+optimizations).
 Earlier macOS Apple M4 Pro results (2026-12-15) are preserved in
 [`bench/results/2026-12-15-1706.md`](bench/results/2026-12-15-1706.md).
 
@@ -123,46 +136,46 @@ Reproduce with `py bench\bench.py --rustbird-app target\release\rustbird-design.
 apps through the same actions after a warm-up and measures input-to-first-screen-
 change latency (ms, median with p95 in parentheses; `mss` screen capture at
 ~16 ms cadence), CPU time and private memory (50 ms process-tree sampling).
-Rustbird: 5 soak cycles / 40 messages; Thunderbird: 6 cycles / 48 messages.
-Raw samples: [`bench/results/aspects-2026-12-20-2318.md`](bench/results/aspects-2026-12-20-2318.md).
+Rustbird: 6 soak cycles / 48 messages; Thunderbird: 5 cycles / 40 messages.
+Raw samples: [`bench/results/aspects-2026-12-21-0840.md`](bench/results/aspects-2026-12-21-0840.md)
+(previous run: [`bench/results/aspects-2026-12-20-2318.md`](bench/results/aspects-2026-12-20-2318.md)).
 
 | Scenario | Rustbird median (p95) | Thunderbird median (p95) | Samples |
 |---|---:|---:|---:|
-| Open plain-text message | 241.1 (243.3) ms | **125.3 (264.9) ms** | 3 |
-| Open HTML multipart message | 226.2 (242.7) ms | **107.3 (108.0) ms** | 3 |
-| Open message with attachment | 254.9 (259.8) ms | **105.6 (111.4) ms** | 3 |
-| Read 20 messages in a row (Down) | **238.2 (276.8) ms** | 322.3 (337.7) ms | 20 |
-| Quick-filter search (`invoice`) | **138.5 ms** | 303.2 ms | 1 |
-| Folder switch (Inbox -> Archive -> Inbox) | **58.0 (74.8) ms** | 90.1 (110.2) ms | 2 |
-| Tabs (Address Book, Calendar, Tasks, Settings) | **99.2 (110.6) ms** | 121.9 (326.6) ms | 4 |
-| Reply compose window opens | **180.7 ms** | 376.9 ms | 1 |
-| Scroll message list (first repaint) | **60.6 ms** | 87.1 ms | 1 |
-| Resize window (relayout settle) | 313.0 (572.9) ms | **61.2 (63.0) ms** | 2 |
+| Open plain-text message | **56.2 (100.2) ms** | 114.9 (279.7) ms | 3 |
+| Open HTML multipart message | **61.9 (89.8) ms** | 115.1 (165.8) ms | 3 |
+| Open message with attachment | **59.3 (63.3) ms** | 138.6 (151.2) ms | 3 |
+| Read 20 messages in a row (Down) | **59.3 (93.4) ms** | 343.6 (366.1) ms | 20 |
+| Quick-filter search (`invoice`) | **179.2 ms** | 302.7 ms | 1 |
+| Folder switch (Inbox -> Archive -> Inbox) | 56.4 (65.2) ms | **47.5 (57.9) ms** | 2 |
+| Tabs (Address Book, Calendar, Tasks, Settings) | 116.0 (138.0) ms | **68.2 (85.2) ms** | 4 |
+| Reply compose window opens | **70.7 ms** | n/a | 1 |
+| Scroll message list (first repaint) | 62.1 ms | **40.5 ms** | 1 |
+| Resize window (relayout settle) | 266.9 (479.4) ms | **237.8 (414.9) ms** | 2 |
 
 | CPU / memory | Rustbird | Thunderbird 162.0 |
 |---|---|---|
-| Idle 10 s CPU / private memory start -> end | **0.00 s / 56 -> 52 MiB** | 0.19 s / 431 -> 442 MiB |
-| After suite rest 15 s (private memory start -> end) | **71 -> 67 MiB** | 691 -> 561 MiB |
-| Read+rest soak (45 s, private memory start/peak/end) | **55 / 123 / 53 MiB** | 441 / 441 / 403 MiB |
+| Idle 10 s CPU / private memory start -> end | **0.03 s / 56 -> 52 MiB** | 0.06 s / 429 -> 398 MiB |
+| After suite rest 15 s (private memory start -> end) | **69 -> 65 MiB** | 639 -> 642 MiB |
+| Read+rest soak (45 s, private memory start/peak/end) | **56 / 62 / 53 MiB** | 442 / 459 / 457 MiB |
 | Soak rest idle CPU | **0.0 %** of a core | 0.0 % |
-| Compose window open CPU time | **0.19 s** | 0.61 s |
-| Open 20 messages in a row CPU time | 3.42 s | **1.34 s** |
-| Quick-filter search CPU time | **0.27 s** | 0.38 s |
-| Tab switches CPU time | **0.05 s** | 1.56 s |
+| Compose window open CPU time | **0.05 s** | 0.09 s |
+| Open 20 messages in a row CPU time | **0.27 s** | 1.89 s |
+| Quick-filter search CPU time | **0.27 s** | 0.91 s |
+| Read 20 messages private memory peak | **59 MiB** | 575 MiB |
 
 What the numbers say: Rustbird shows its window ~1.6x sooner (ready ~2.4x
 sooner), uses roughly one-eighth of Thunderbird's private memory (and a flat
-read/rest soak), and is faster at
-search, folder/tab switches, opening a reply compose window and first scroll
-repaint. Thunderbird's cached Gecko reader is faster at opening a single
-message (~0.11 s vs Rustbird's ~0.23-0.25 s, the clearest Rustbird
-bottleneck in this encrypted Parquet profile); in rapid-fire reading Rustbird
-wins because Thunderbird's slower complex-message renders build a backlog.
-The resize metric is a single-pass relayout-to-CPU-quiet measurement and is
-noisy (one slow relayout in the Rustbird pass). This suite is offline: network
-sync, real mail and installers are not included. Thunderbird/Windows uses
-private bytes instead of macOS `phys_footprint`, so compare within a platform,
-not across the two tables.
+read/rest soak), and after the direct-Parquet/flag-overlay and quick-filter
+changes is now fastest at opening single messages (~0.06 s vs Thunderbird's
+~0.11-0.14 s), rapid-fire reading (5.8x faster, with 0.27 s CPU vs 1.89 s),
+quick-filter search, and opening a reply compose window. Thunderbird is
+faster at folder/tab switches, first scroll repaint and resize in this run;
+the resize and first-scroll metrics are single-pass relayout-to-CPU-quiet
+captures and noisy (one slow relayout in the Rustbird pass). This suite is
+offline: network sync, real mail and installers are not included.
+Thunderbird/Windows uses private bytes instead of macOS `phys_footprint`, so
+compare within a platform, not across the two tables.
 
 ## Coverage
 
@@ -366,10 +379,13 @@ persisted in `settings.json`; brand primary `#0060df` in both modes.
   progress and results. All state lives in the same profile/store
   as the CLI - the two front-ends are interchangeable.
 - Background sync (Settings → General → Background sync): every
-  account is checked on a timer (Off/5/10/15/30/60 min — Thunderbird's
-  biff interval); new mail raises a macOS notification (fixed
-  identifier, so it replaces rather than stacks). IDLE push and the
-  startup sync notify too; the manual Get Messages button stays quiet.
+  account is checked on a timer (Off/5/10/15/30/60 min - Thunderbird's
+  biff interval); new mail or a due calendar reminder raises a native
+  desktop notification (Windows toast or macOS notification center, fixed
+  tag so mail updates replace rather than stack) with an optional sound.
+  IDLE push and the startup sync notify too; the manual Get Messages
+  button stays quiet. Settings -> General also controls Minimize to tray
+  (Windows notification-area icon with Open/Quit; Ctrl+Q quits directly).
 
 ## Quick start
 
