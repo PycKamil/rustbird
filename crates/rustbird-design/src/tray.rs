@@ -127,6 +127,26 @@ pub fn show_main_window() {
     }
 }
 
+/// If another Rustbird main window is already open, restore/foreground it
+/// and return true. Used to prevent two GUI processes writing one profile.
+pub fn focus_existing_window() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let title: Vec<u16> = "Rustbird\0".encode_utf16().collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if hwnd.is_null() {
+            return false;
+        }
+        show_window(hwnd as isize);
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Play the user's notification sound asynchronously. Windows uses the
 /// system "SystemNotification" sound scheme alias and falls back to the
 /// default beep if that alias is not configured.

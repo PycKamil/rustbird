@@ -201,28 +201,45 @@ pub fn spawn_startup_load(
         let metas = store.list_messages(&folder).unwrap_or_default();
         let sel_total = metas.len();
         let sel_unread = metas.iter().filter(|m| m.is_unread()).count();
+        // Bounded worker pool: a profile with 100+ folders used to spawn one
+        // OS thread per folder, which could saturate disk I/O and memory on
+        // startup. Keep at most a handful of readers in flight.
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(names.len().max(1));
+        let chunk_size = names.len().div_ceil(worker_count).max(1);
         let folders: Vec<FolderInfo> = std::thread::scope(|scope| {
             let handles: Vec<_> = names
-                .iter()
-                .map(|n| {
+                .chunks(chunk_size)
+                .map(|chunk| {
                     let store = &store;
                     let folder = &folder;
-                    let name = n.clone();
+                    let chunk = chunk.to_vec();
                     scope.spawn(move || {
-                        let (total, unread) = if &name == folder {
-                            (sel_total, sel_unread)
-                        } else {
-                            store.folder_stats(&name).unwrap_or((0, 0))
-                        };
-                        FolderInfo {
-                            name,
-                            unread,
-                            total,
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for name in chunk {
+                            let (total, unread) = if name == *folder {
+                                (sel_total, sel_unread)
+                            } else {
+                                store.folder_stats(&name).unwrap_or((0, 0))
+                            };
+                            out.push(FolderInfo {
+                                name,
+                                unread,
+                                total,
+                            });
                         }
+                        out
                     })
                 })
                 .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .flatten()
+                .collect()
         });
         let cal_store = CalendarStore::new(&profile_dir);
         let mut calendars = cal_store.list();
@@ -535,6 +552,8 @@ pub struct DesignApp {
     pub account_drag_target: Option<String>,
     pub pending: Option<Receiver<PendingResult>>,
     pub pending_label: String,
+    /// Whether the shared background-poll task is currently running.
+    pub poll_active: bool,
     pub sync_timer_gen: u64,
     pub reading_cache: Option<ReadingCache>,
     pub pending_mailto: Arc<Mutex<Option<String>>>,
@@ -746,6 +765,7 @@ impl DesignApp {
             account_drag_target: None,
             pending: None,
             pending_label: String::new(),
+            poll_active: false,
             sync_timer_gen: 0,
             reading_cache: None,
             pending_mailto: Default::default(),
@@ -2525,12 +2545,24 @@ impl DesignApp {
             return true;
         }
         let mut startup_hit = None;
+        let mut startup_failed = false;
         let startup_held = !self.first_frame_rendered;
         if !startup_held {
             if let Some(rx) = &self.startup_rx {
-                if let Ok(v) = rx.try_recv() {
-                    startup_hit = Some(v);
+                match rx.try_recv() {
+                    Ok(v) => startup_hit = Some(v),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => startup_failed = true,
                 }
+            }
+        }
+        if startup_failed {
+            // The startup worker panicked or failed before sending data:
+            // clear the receiver so polling does not spin at 60 Hz forever
+            // with the UI stuck on "Loading...".
+            self.startup_rx = None;
+            if self.status == "Loading..." {
+                self.set_status("Ready");
             }
         }
         if let Some(data) = startup_hit {
@@ -2897,6 +2929,10 @@ impl DesignApp {
     }
 
     pub fn start_poll(&mut self, cx: &mut Context<Self>) {
+        if self.poll_active {
+            return;
+        }
+        self.poll_active = true;
         cx.spawn(async move |this, cx| {
             let mut wait = Duration::from_millis(4);
             loop {
@@ -2913,6 +2949,9 @@ impl DesignApp {
                             && app.idle_rx.is_none()
                             && app.message_rx.is_none()
                             && app.key_scope_rx.is_none();
+                        if done {
+                            app.poll_active = false;
+                        }
                         let fast = app.pending.is_some()
                             || app.search_rx.is_some()
                             || app.quick_rx.is_some()
@@ -2926,7 +2965,7 @@ impl DesignApp {
                     break;
                 }
                 wait = if fast {
-                    Duration::from_millis(8)
+                    Duration::from_millis(16)
                 } else {
                     Duration::from_millis(200)
                 };
@@ -6752,6 +6791,39 @@ pub fn open_main_window(
     .detach_and_log_err(cx);
 }
 
+fn install_panic_log(profile_dir: &std::path::Path) {
+    let dir = profile_dir.to_path_buf();
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic".to_string()
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("panic.log"))
+        {
+            let _ = writeln!(f, "[{ts}] panic at {location}: {payload}");
+            let _ = f.flush();
+        }
+        default(info);
+    }));
+}
+
 fn main() {
     let mut profile_arg: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
@@ -6761,6 +6833,29 @@ fn main() {
         }
     }
     let profile_dir = resolve_profile_dir(profile_arg.as_deref());
+    install_panic_log(&profile_dir);
+    // Guard the GUI profile against a second simultaneous window/process
+    // (two writers would race encrypted profile files and flag overlays).
+    let _instance_lock = match std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(profile_dir.join(".rustbird-instance.lock"))
+    {
+        Ok(f) => match f.try_lock() {
+            Ok(()) => Some(f),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Another instance owns the profile; restore its window if
+                // found and exit without starting a second writer.
+                tray::focus_existing_window();
+                return;
+            }
+            Err(_) => Some(f),
+        },
+        // If the lock file cannot be created (read-only profile), continue
+        // without the guard rather than refusing to start.
+        Err(_) => None,
+    };
     let app = gpui_kit::application().with_assets(AppAssets);
     let early_settings = GuiSettings::load(&profile_dir);
     let early_store = Store::new(profile_dir.join("Mail"));

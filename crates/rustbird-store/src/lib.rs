@@ -2068,6 +2068,54 @@ impl MessageCache {
 struct TextIndexEntry {
     fingerprint: FolderFingerprint,
     entries: Arc<Vec<(String, String)>>,
+    bytes: usize,
+}
+
+/// Bounded LRU of per-folder body-text indexes. Large mailboxes otherwise
+/// accumulate every folder's decoded bodies in RAM as the user browses.
+#[derive(Debug, Default)]
+struct TextIndexCache {
+    entries: HashMap<String, TextIndexEntry>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+const TEXT_INDEX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+impl TextIndexCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    fn remove(&mut self, folder: &str) {
+        if let Some(entry) = self.entries.remove(folder) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+            self.order.retain(|k| k != folder);
+        }
+    }
+
+    fn insert(&mut self, folder: String, entry: TextIndexEntry) {
+        self.remove(&folder);
+        // A single oversized folder should not evict everything else and
+        // then still blow the budget; skip caching it and let quick-filter
+        // fall back to the exact store scan.
+        if entry.bytes > TEXT_INDEX_BUDGET_BYTES {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(entry.bytes);
+        self.entries.insert(folder.clone(), entry);
+        self.order.push_back(folder);
+        while self.bytes > TEXT_INDEX_BUDGET_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2083,7 +2131,7 @@ pub struct Store {
     tags: Arc<Mutex<TagCache>>,
     flag_overlay: Arc<Mutex<FlagOverlayCache>>,
     message_cache: Arc<Mutex<MessageCache>>,
-    text_index: Arc<Mutex<HashMap<String, TextIndexEntry>>>,
+    text_index: Arc<Mutex<TextIndexCache>>,
 }
 
 /// File (under the store root) holding per-message tag keywords,
@@ -2115,7 +2163,7 @@ impl Store {
             tags: Arc::new(Mutex::new(TagCache::default())),
             flag_overlay: Arc::new(Mutex::new(FlagOverlayCache::default())),
             message_cache: Arc::new(Mutex::new(MessageCache::default())),
-            text_index: Arc::new(Mutex::new(HashMap::new())),
+            text_index: Arc::new(Mutex::new(TextIndexCache::default())),
         }
     }
 
@@ -2247,6 +2295,73 @@ impl Store {
         if let Ok(mut index) = self.text_index.lock() {
             index.clear();
         }
+    }
+
+    /// Visit every row in `folder` without materialising the whole folder
+    /// (Parquet/ParquetDuckDb stream one row at a time; other formats fall
+    /// back to their existing decoder). The callback returns `false` to stop
+    /// early. Flag-overlay edits are applied to each row.
+    pub(crate) fn for_each_row(
+        &self,
+        folder: &str,
+        mut visit: impl FnMut(StoredMessage) -> StoreResult<bool>,
+    ) -> StoreResult<()> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+        let (format, path) = self.resolve_folder(folder)?;
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) {
+            let store_key = self.current_key();
+            let (overlay, _) = self.flag_overlay_snapshot();
+            let overrides = overlay.get(folder);
+            let file = std::fs::File::open(&path)?;
+            let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+            let iter = reader.get_row_iter(None).map_err(pq_err)?;
+            for row in iter {
+                let row = row.map_err(pq_err)?;
+                let (mut key, mut flags_txt, mut date, mut raw) =
+                    (String::new(), String::new(), 0i64, Vec::new());
+                for (name, field) in row.get_column_iter() {
+                    match (name.as_str(), field) {
+                        ("key", Field::Bytes(b)) => {
+                            key = String::from_utf8_lossy(b.data()).into_owned()
+                        }
+                        ("key", Field::Str(s)) => key = s.clone(),
+                        ("flags", Field::Bytes(b)) => {
+                            flags_txt = String::from_utf8_lossy(b.data()).into_owned()
+                        }
+                        ("flags", Field::Str(s)) => flags_txt = s.clone(),
+                        ("date", Field::Long(v)) => date = *v,
+                        ("raw", Field::Bytes(b)) => raw = decrypt_raw(&store_key, b.data())?,
+                        _ => {}
+                    }
+                }
+                if key.is_empty() {
+                    continue;
+                }
+                let mut flags = Flags::from_maildir(&flags_txt);
+                if let Some(ov) = overrides.and_then(|m| m.get(&key)) {
+                    flags = *ov;
+                }
+                if !visit(StoredMessage {
+                    key,
+                    flags,
+                    date,
+                    raw,
+                })? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let rows = self.read_rows_format_locked(folder, format, &path, true)?;
+        for row in rows {
+            if !visit(row)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Clear derived caches that depend on a folder's archive. Flag-overlay
@@ -3579,8 +3694,27 @@ impl Store {
 
     /// (total, unread) from row flags only.
     pub fn folder_stats(&self, folder: &str) -> StoreResult<(usize, usize)> {
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
-        let rows = self.read_rows_format(folder, format, &path, false)?;
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) {
+            if let Ok(mut map) = read_parquet_flags_map(&path) {
+                let (overlay, _) = self.flag_overlay_snapshot();
+                if let Some(overrides) = overlay.get(folder) {
+                    for (key, flags) in overrides {
+                        if let Some(slot) = map.get_mut(key) {
+                            *slot = *flags;
+                        }
+                    }
+                }
+                let total = map.len();
+                let unread = map.values().filter(|f| f.is_unread()).count();
+                return Ok((total, unread));
+            }
+        }
+        let rows = self.read_rows_format_locked(folder, format, &path, false)?;
         let total = rows.len();
         let unread = rows.iter().filter(|r| r.flags.is_unread()).count();
         Ok((total, unread))
@@ -3591,16 +3725,10 @@ impl Store {
         if !self.folder_exists(folder) {
             return Err(StoreError::NotFound(format!("folder {}", folder)));
         }
-        let key = unique_name();
-        let mut rows = self.read_rows(folder)?;
-        rows.push(StoredMessage {
-            key: key.clone(),
-            flags,
-            date: rustbird_mime::now_unix(),
-            raw: raw.to_vec(),
-        });
-        self.write_rows(folder, &rows)?;
-        Ok(key)
+        // Route through the batch path so appending to a large Parquet
+        // folder streams instead of materialising the whole mailbox.
+        let keys = self.add_messages_raw_owned(folder, vec![(raw.to_vec(), flags)])?;
+        Ok(keys.into_iter().next().unwrap_or_default())
     }
 
     /// Append a batch of raw messages in one folder rewrite. IMAP sync
@@ -3990,6 +4118,7 @@ impl Store {
             .text_index
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .entries
             .get(folder)
         {
             if entry.fingerprint == fingerprint {
@@ -4003,6 +4132,9 @@ impl Store {
         }
         let entries = Arc::new(gloda.folder_body_texts(self, folder)?);
         let len = entries.len();
+        let bytes = entries.iter().fold(0usize, |acc, (key, body)| {
+            acc.saturating_add(key.len()).saturating_add(body.len())
+        });
         self.text_index
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4011,6 +4143,7 @@ impl Store {
                 TextIndexEntry {
                     fingerprint,
                     entries,
+                    bytes,
                 },
             );
         Ok(len)
@@ -4038,6 +4171,7 @@ impl Store {
         let entries = {
             let cache = self.text_index.lock().unwrap_or_else(|p| p.into_inner());
             cache
+                .entries
                 .get(folder)
                 .filter(|e| e.fingerprint == fingerprint)
                 .map(|e| Arc::clone(&e.entries))
@@ -4104,18 +4238,17 @@ impl Store {
         let mut out: Vec<MessageMeta> = Vec::new();
         let mut truncated = false;
         let tag_map = self.tag_map();
-        let rows = self.read_rows(folder)?;
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok((out, true));
         }
-        for row in rows {
+        self.for_each_row(folder, |row| {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 truncated = true;
-                break;
+                return Ok(false);
             }
             if cap.is_some_and(|c| out.len() >= c) {
                 truncated = true;
-                break;
+                return Ok(false);
             }
             let mut meta = self.meta_for_row(folder, &row);
             meta.tags = tag_map.get(&meta.id).cloned().unwrap_or_default();
@@ -4123,10 +4256,10 @@ impl Store {
                 if q.matches_meta(&meta) {
                     out.push(meta);
                 }
-                continue;
+                return Ok(true);
             }
             if !q.matches_meta_lenient(&meta) {
-                continue;
+                return Ok(true);
             }
             let full = rustbird_mime::parse_message_lazy_attachments(&row.raw);
             meta.has_attachments = !full.attachments.is_empty();
@@ -4136,7 +4269,8 @@ impl Store {
             if q.matches_message(&view) {
                 out.push(meta);
             }
-        }
+            Ok(true)
+        })?;
         out.sort_by_key(|m| std::cmp::Reverse(m.effective_date()));
         Ok((out, truncated))
     }

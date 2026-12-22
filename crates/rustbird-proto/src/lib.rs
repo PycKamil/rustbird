@@ -19,7 +19,14 @@
 use rustbird_core::*;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+/// Upper bound for opening a mail server TCP connection (per resolved address).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default socket read/write timeout for mail protocol commands. Individual
+/// operations (e.g. IMAP IDLE) override this while they run.
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub mod caldav;
 pub mod oauth;
@@ -86,10 +93,39 @@ impl Io for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 }
 impl Io for io::Empty {}
 
+/// Connect to `host:port` with a bounded connect timeout (trying each
+/// resolved address) and bounded socket read/write timeouts so a stalled
+/// server cannot block a background worker indefinitely.
+pub(crate) fn connect_tcp(host: &str, port: u16) -> ProtoResult<TcpStream> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no addresses for {host}:{port}"),
+        )
+        .into());
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT))?;
+                stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT))?;
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| io::Error::other("connect failed"))
+        .into())
+}
+
 /// Connect per server config: TLS (implicit) when security == Tls, plain
-/// otherwise plain (not for starttls configs — use the `connect_*` helpers).
+/// otherwise plain (not for starttls configs - use the `connect_*` helpers).
 pub fn connect(cfg: &ServerConfig) -> ProtoResult<Box<dyn Io>> {
-    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+    let stream = connect_tcp(&cfg.host, cfg.port)?;
     if cfg.security == Security::Tls {
         let connector = native_tls::TlsConnector::new()?;
         let tls = connector.connect(&cfg.host, stream)?;
@@ -319,10 +355,9 @@ fn connect_stream_tls(
     kind: ProtoKind,
     tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
 ) -> ProtoResult<ConnectedStream> {
-    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
-    // Sync issues many small command/response round trips; Nagle plus
-    // delayed ACK can add tens of milliseconds to each one.
-    let _ = stream.set_nodelay(true);
+    // connect_tcp bounds connect and handshake I/O timeouts and disables
+    // Nagle (many small command/response round trips).
+    let stream = connect_tcp(&cfg.host, cfg.port)?;
     match cfg.security {
         Security::Tls => {
             let connector = native_tls::TlsConnector::new()?;
@@ -1300,7 +1335,7 @@ impl ImapClient {
                 }
             }
         }
-        let _ = self.ch.set_read_timeout(None);
+        let _ = self.ch.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
         // Always try to end IDLE cleanly, even after a read error.
         let _ = self.ch.write_line("DONE");
         match result {

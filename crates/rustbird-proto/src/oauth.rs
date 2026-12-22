@@ -618,7 +618,9 @@ fn post_token(provider: OAuthProvider, params: &[(String, String)]) -> ProtoResu
     let ep = endpoints(provider);
     let body = form_encode(params);
     let connector = native_tls::TlsConnector::new().map_err(|e| ProtoError::Auth(e.to_string()))?;
-    let tcp = std::net::TcpStream::connect((ep.token_host, 443)).map_err(ProtoError::Io)?;
+    let tcp = crate::connect_tcp(ep.token_host, 443)?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
     let mut tls = connector
         .connect(ep.token_host, tcp)
         .map_err(|e| ProtoError::Auth(e.to_string()))?;

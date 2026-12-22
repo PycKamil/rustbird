@@ -19,7 +19,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use rustbird_core::secure;
 use rustbird_core::{format_addresses, Flags, Message, MessageMeta, SearchQuery, SearchTerm};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -250,60 +250,45 @@ impl Gloda {
 
     fn reconcile_folder(&mut self, store: &Store, folder: &str) -> StoreResult<()> {
         let fp = store.gloda_fingerprint(folder);
-        let rows = store.read_rows(folder)?;
-        let mut raw_by_key: HashMap<&str, &[u8]> = HashMap::with_capacity(rows.len());
-        let mut current: Vec<Entry> = Vec::with_capacity(rows.len());
-        for r in &rows {
-            raw_by_key.insert(r.key.as_str(), r.raw.as_slice());
-            current.push(Entry {
-                folder: folder.to_string(),
-                key: r.key.clone(),
-                size: r.raw.len() as i64,
-                mtime: r.date,
-                flags: r.flags.0 as i64,
-            });
-        }
+        // Reconcile in a single streaming pass: old entries are removed from
+        // this map as their rows are visited, and anything left over was
+        // deleted remotely. Memory stays bounded by index metadata instead
+        // of materialising every message body in a multi-GB folder.
         let indexed = self.indexed_entries(Some(folder))?;
-        let indexed_keys: HashSet<&str> = indexed.iter().map(|(_, e)| e.key.as_str()).collect();
-
-        let mut removed: Vec<i64> = Vec::new();
-        let mut changed: Vec<(i64, &Entry)> = Vec::new();
-        let mut flag_updates: Vec<(i64, &Entry)> = Vec::new();
-        for (id, e) in &indexed {
-            match current.iter().find(|c| c.key == e.key) {
-                None => removed.push(*id),
-                Some(cur) if cur.size != e.size || cur.mtime != e.mtime => changed.push((*id, cur)),
-                Some(cur) if cur.flags != e.flags => flag_updates.push((*id, cur)),
-                Some(_) => {}
-            }
-        }
-        let added: Vec<&Entry> = current
-            .iter()
-            .filter(|e| !indexed_keys.contains(e.key.as_str()))
+        let mut indexed_by_key: HashMap<String, (i64, Entry)> = indexed
+            .into_iter()
+            .map(|(id, entry)| (entry.key.clone(), (id, entry)))
             .collect();
 
         let tx = self.conn.transaction()?;
-        for (id, _) in &changed {
-            Self::delete_msg(&tx, *id)?;
-        }
-        for id in &removed {
-            Self::delete_msg(&tx, *id)?;
-        }
-        for (_, cur) in &changed {
-            if let Some(raw) = raw_by_key.get(cur.key.as_str()) {
-                Self::insert_msg(&tx, store, cur, raw)?;
+        store.for_each_row(folder, |row| {
+            let cur = Entry {
+                folder: folder.to_string(),
+                key: row.key.clone(),
+                size: row.raw.len() as i64,
+                mtime: row.date,
+                flags: row.flags.0 as i64,
+            };
+            match indexed_by_key.remove(&row.key) {
+                Some((id, prev)) => {
+                    if cur.size != prev.size || cur.mtime != prev.mtime {
+                        Self::delete_msg(&tx, id)?;
+                        Self::insert_msg(&tx, store, &cur, &row.raw)?;
+                    } else if cur.flags != prev.flags {
+                        tx.execute(
+                            "UPDATE msgtext SET flags=?1 WHERE id=?2",
+                            params![cur.flags, id],
+                        )?;
+                    }
+                }
+                None => {
+                    Self::insert_msg(&tx, store, &cur, &row.raw)?;
+                }
             }
-        }
-        for e in &added {
-            if let Some(raw) = raw_by_key.get(e.key.as_str()) {
-                Self::insert_msg(&tx, store, e, raw)?;
-            }
-        }
-        for (id, cur) in &flag_updates {
-            tx.execute(
-                "UPDATE msgtext SET flags=?1 WHERE id=?2",
-                params![cur.flags, *id],
-            )?;
+            Ok(true)
+        })?;
+        for (id, _) in indexed_by_key.values() {
+            Self::delete_msg(&tx, *id)?;
         }
         if let Some((len, secs, nanos)) = fp {
             tx.execute(

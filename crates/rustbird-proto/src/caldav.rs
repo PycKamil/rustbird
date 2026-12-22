@@ -14,7 +14,6 @@
 //! any prefix mapping (`D:`, `C:`, …) works.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -185,7 +184,7 @@ impl CalDavClient {
         body: Option<&str>,
         depth: Option<&str>,
     ) -> HttpResponse {
-        let stream = TcpStream::connect((target.host.as_str(), target.port))
+        let stream = crate::connect_tcp(&target.host, target.port)
             .map_err(|e| format!("caldav: connect {}:{}: {}", target.host, target.port, e))?;
         stream
             .set_read_timeout(Some(REQUEST_TIMEOUT))
