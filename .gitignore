@@ -15,6 +15,8 @@ bench/results/*
 !bench/results/aspects-2026-12-21-0840.json
 !bench/results/aspects-2026-12-21-1236.md
 !bench/results/aspects-2026-12-21-1236.json
+!bench/results/aspects-2026-12-22-1358.md
+!bench/results/aspects-2026-12-22-1358.json
 !bench/results/hyperbox-2026-12-21.md
 !bench/results/hyperbox-2026-12-21.json
 __pycache__/
