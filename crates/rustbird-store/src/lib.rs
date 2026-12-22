@@ -25,6 +25,7 @@ use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
+use rusqlite::OptionalExtension;
 use rustbird_core::secure;
 use rustbird_core::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1220,30 +1221,133 @@ fn format_read_sqlite(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let mut stmt = conn.prepare("SELECT key, flags, date, raw FROM messages ORDER BY rowid")?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let mut out = Vec::new();
+    if with_raw {
+        let mut stmt = conn.prepare("SELECT key, flags, date, raw FROM messages ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, flags, date, stored) = row?;
+            out.push(StoredMessage {
+                key,
+                flags: Flags::from_maildir(&flags),
+                date,
+                raw: decrypt_raw(store_key, &stored)?,
+            });
+        }
+    } else {
+        // Metadata-only scans must not pull every raw message body out of
+        // SQLite; selecting just the small columns keeps folder_stats and
+        // message listings fast and memory-bounded.
+        let mut stmt = conn.prepare("SELECT key, flags, date FROM messages ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, flags, date) = row?;
+            out.push(StoredMessage {
+                key,
+                flags: Flags::from_maildir(&flags),
+                date,
+                raw: Vec::new(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn format_read_sqlite_row(
+    path: &Path,
+    id: &str,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Option<StoredMessage>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let mut stmt = if with_raw {
+        conn.prepare("SELECT key, flags, date, raw FROM messages WHERE key=?1")?
+    } else {
+        conn.prepare("SELECT key, flags, date, NULL FROM messages WHERE key=?1")?
+    };
+    let row = stmt
+        .query_row(rusqlite::params![id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })
+        .optional()?;
+    let Some((key, flags, date, stored)) = row else {
+        return Ok(None);
+    };
+    let raw = if with_raw {
+        match stored {
+            Some(bytes) => decrypt_raw(store_key, &bytes)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(Some(StoredMessage {
+        key,
+        flags: Flags::from_maildir(&flags),
+        date,
+        raw,
+    }))
+}
+
+fn format_sqlite_flags(path: &Path) -> StoreResult<Vec<(String, Flags)>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let mut stmt = conn.prepare("SELECT key, flags FROM messages ORDER BY rowid")?;
     let rows = stmt.query_map([], |r| {
-        let key: String = r.get(0)?;
-        let flags: String = r.get(1)?;
-        let date: i64 = r.get(2)?;
-        let raw: Vec<u8> = r.get(3)?;
-        Ok((key, flags, date, raw))
+        Ok((
+            r.get::<_, String>(0)?,
+            Flags::from_maildir(&r.get::<_, String>(1)?),
+        ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (key, flags, date, stored) = row?;
-        let raw = if with_raw {
-            decrypt_raw(store_key, &stored)?
-        } else {
-            Vec::new()
-        };
-        out.push(StoredMessage {
-            key,
-            flags: Flags::from_maildir(&flags),
-            date,
-            raw,
-        });
+        out.push(row?);
     }
     Ok(out)
+}
+
+fn format_sqlite_update_flags(path: &Path, updates: &[(String, Flags)]) -> StoreResult<usize> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = rusqlite::Connection::open(path)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let tx = conn.transaction()?;
+    let mut changed = 0usize;
+    {
+        let mut stmt = tx.prepare("UPDATE messages SET flags=?1 WHERE key=?2")?;
+        for (id, flags) in updates {
+            changed += stmt.execute(rusqlite::params![flags.to_maildir(), id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 fn format_read_folder(
     path: &Path,
@@ -1406,6 +1510,100 @@ fn unescape_mbox_from_owned(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Headers and payload bounds of one Rustbird mbox message block.
+struct MboxBlockMeta {
+    key: String,
+    flags: Flags,
+    date: i64,
+    raw_len: Option<usize>,
+    payload_start: Option<usize>,
+}
+
+fn parse_mbox_block_meta(block: &[u8]) -> Option<MboxBlockMeta> {
+    let mut meta = MboxBlockMeta {
+        key: String::new(),
+        flags: Flags::default(),
+        date: 0,
+        raw_len: None,
+        payload_start: None,
+    };
+    let mut pos = 0usize;
+    while pos < block.len() {
+        let nl = block[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| pos + rel)
+            .unwrap_or(block.len());
+        let line = &block[pos..nl];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let text = String::from_utf8_lossy(line);
+        if let Some(v) = text.strip_prefix("X-Rustbird-Key: ") {
+            if let Some(bytes) = hex_decode_bytes(v.trim()) {
+                meta.key = String::from_utf8_lossy(&bytes).into_owned();
+            }
+        } else if let Some(v) = text.strip_prefix("X-Rustbird-Flags: ") {
+            meta.flags = Flags::from_maildir(v.trim());
+        } else if let Some(v) = text.strip_prefix("X-Rustbird-Date: ") {
+            meta.date = v.trim().parse::<i64>().unwrap_or(0);
+        } else if let Some(v) = text.strip_prefix("X-Rustbird-Length: ") {
+            meta.raw_len = v.trim().parse::<usize>().ok();
+            let mut start = if nl < block.len() { nl + 1 } else { nl };
+            // Older Rustbird mbox files had a blank line after the
+            // metadata block.
+            if start < block.len() && block[start] == b'\n' {
+                start += 1;
+            }
+            meta.payload_start = Some(start);
+            break;
+        }
+        if text.is_empty() {
+            // Legacy format: blank line ends the metadata block.
+            let split = if nl < block.len() { nl + 1 } else { nl };
+            if meta.raw_len.is_some() {
+                meta.payload_start = Some(split);
+            }
+            break;
+        }
+        if nl >= block.len() {
+            break;
+        }
+        pos = nl + 1;
+    }
+    if meta.key.is_empty() {
+        None
+    } else {
+        Some(meta)
+    }
+}
+
+fn mbox_payload_bounds(block: &[u8], payload_start: Option<usize>) -> Option<(usize, usize)> {
+    let start = match payload_start {
+        Some(start) => start.min(block.len()),
+        None => {
+            let split = block.windows(2).position(|w| w == b"\n\n")?;
+            split + 2
+        }
+    };
+    let mut end = block.len();
+    if end >= start + 2 && &block[end - 2..end] == b"\n\n" {
+        end -= 2;
+    }
+    Some((start, end))
+}
+
+fn decode_mbox_payload(
+    payload: &[u8],
+    raw_len: Option<usize>,
+    store_key: &[u8; 32],
+) -> StoreResult<Vec<u8>> {
+    let unescaped = unescape_mbox_from_owned(payload);
+    let exact = match raw_len {
+        Some(n) if n <= unescaped.len() => unescaped[..n].to_vec(),
+        _ => unescaped,
+    };
+    decrypt_raw(store_key, &exact)
+}
+
 fn format_read_mbox(
     path: &Path,
     store_key: &[u8; 32],
@@ -1415,85 +1613,50 @@ fn format_read_mbox(
     let mut out = Vec::new();
     for r in split_mbox_ranges(&data) {
         let block = &data[r];
-        let mut key = String::new();
-        let mut flags = Flags::default();
-        let mut date = 0i64;
-        let mut raw_len: Option<usize> = None;
-        let mut payload_start: Option<usize> = None;
-        let mut pos = 0usize;
-        while pos < block.len() {
-            let nl = block[pos..]
-                .iter()
-                .position(|&b| b == b'\n')
-                .map(|rel| pos + rel)
-                .unwrap_or(block.len());
-            let line = &block[pos..nl];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let text = String::from_utf8_lossy(line);
-            if let Some(v) = text.strip_prefix("X-Rustbird-Key: ") {
-                if let Some(bytes) = hex_decode_bytes(v.trim()) {
-                    key = String::from_utf8_lossy(&bytes).into_owned();
-                }
-            } else if let Some(v) = text.strip_prefix("X-Rustbird-Flags: ") {
-                flags = Flags::from_maildir(v.trim());
-            } else if let Some(v) = text.strip_prefix("X-Rustbird-Date: ") {
-                date = v.trim().parse::<i64>().unwrap_or(0);
-            } else if let Some(v) = text.strip_prefix("X-Rustbird-Length: ") {
-                raw_len = v.trim().parse::<usize>().ok();
-                let mut start = if nl < block.len() { nl + 1 } else { nl };
-                // Older Rustbird mbox files had a blank line after the
-                // metadata block.
-                if start < block.len() && block[start] == b'\n' {
-                    start += 1;
-                }
-                payload_start = Some(start);
-                break;
-            }
-            if text.is_empty() {
-                // Legacy format: blank line ends the metadata block.
-                let split = if nl < block.len() { nl + 1 } else { nl };
-                if raw_len.is_some() {
-                    payload_start = Some(split);
-                }
-                break;
-            }
-            if nl >= block.len() {
-                break;
-            }
-            pos = nl + 1;
-        }
-        if key.is_empty() {
+        let Some(meta) = parse_mbox_block_meta(block) else {
             continue;
-        }
-        let mut payload = if let Some(start) = payload_start {
-            &block[start.min(block.len())..]
-        } else {
-            let Some(split) = block.windows(2).position(|w| w == b"\n\n") else {
-                continue;
-            };
-            &block[split + 2..]
         };
-        if payload.len() >= 2 && payload.ends_with(b"\n\n") {
-            payload = &payload[..payload.len() - 2];
-        }
+        let Some((start, end)) = mbox_payload_bounds(block, meta.payload_start) else {
+            continue;
+        };
         let raw = if with_raw {
-            let unescaped = unescape_mbox_from_owned(payload);
-            let exact = match raw_len {
-                Some(n) if n <= unescaped.len() => unescaped[..n].to_vec(),
-                _ => unescaped,
-            };
-            decrypt_raw(store_key, &exact)?
+            decode_mbox_payload(&block[start..end], meta.raw_len, store_key)?
         } else {
             Vec::new()
         };
         out.push(StoredMessage {
-            key,
-            flags,
-            date,
+            key: meta.key,
+            flags: meta.flags,
+            date: meta.date,
             raw,
         });
     }
     Ok(out)
+}
+
+fn build_mbox_index(path: &Path) -> StoreResult<HashMap<String, MboxIndexEntry>> {
+    let data = std::fs::read(path)?;
+    let mut index = HashMap::new();
+    for r in split_mbox_ranges(&data) {
+        let block = &data[r.clone()];
+        let Some(meta) = parse_mbox_block_meta(block) else {
+            continue;
+        };
+        let Some((start, end)) = mbox_payload_bounds(block, meta.payload_start) else {
+            continue;
+        };
+        index.insert(
+            meta.key,
+            MboxIndexEntry {
+                payload_start: r.start + start,
+                payload_end: r.start + end,
+                raw_len: meta.raw_len,
+                flags: meta.flags,
+                date: meta.date,
+            },
+        );
+    }
+    Ok(index)
 }
 
 fn format_write_mbox(
@@ -1992,6 +2155,21 @@ struct CachedParquetIndex {
     by_key: Arc<HashMap<String, (usize, usize)>>,
 }
 
+#[derive(Debug, Clone)]
+struct MboxIndexEntry {
+    payload_start: usize,
+    payload_end: usize,
+    raw_len: Option<usize>,
+    flags: Flags,
+    date: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedMboxIndex {
+    fingerprint: FolderFingerprint,
+    by_key: Arc<HashMap<String, MboxIndexEntry>>,
+}
+
 /// mtime (sec, nanos) + length of the tag sidecar; `None` when absent.
 type TagStamp = Option<(i64, u32, u64)>;
 
@@ -2123,6 +2301,7 @@ pub struct Store {
     root: PathBuf,
     cache: Arc<Mutex<HashMap<String, CachedFolder>>>,
     parquet_index: Arc<Mutex<HashMap<String, CachedParquetIndex>>>,
+    mbox_index: Arc<Mutex<HashMap<String, CachedMboxIndex>>>,
     master_key: Arc<RwLock<[u8; 32]>>,
     key: Arc<RwLock<[u8; 32]>>,
     io_lock: Arc<RwLock<()>>,
@@ -2139,11 +2318,12 @@ pub struct Store {
 /// follow a message without rewriting the file.
 pub const MESSAGE_TAGS_FILE: &str = "message-tags.json";
 
-/// Encrypted overlay of flag edits on Parquet folders. Parquet files are
-/// immutable row-oriented archives; marking a message read/starred used to
-/// rewrite and re-encrypt the whole folder. The overlay makes those common
-/// edits small atomic writes; full folder rewrites and format conversions
-/// bake the current flags into the archive and clear the folder's entry.
+/// Encrypted overlay of flag edits on Parquet and Mbox folders. Parquet
+/// files are immutable row-oriented archives and Mbox is one sequential file
+/// per folder; marking a message read/starred used to rewrite and re-encrypt
+/// the whole folder. The overlay makes those common edits small atomic
+/// writes; full folder rewrites and format conversions bake the current flags
+/// into the archive and clear the folder's entry.
 pub const MESSAGE_FLAGS_FILE: &str = "message-flags.json";
 
 impl Store {
@@ -2155,6 +2335,7 @@ impl Store {
             root,
             cache: Arc::new(Mutex::new(HashMap::new())),
             parquet_index: Arc::new(Mutex::new(HashMap::new())),
+            mbox_index: Arc::new(Mutex::new(HashMap::new())),
             master_key: Arc::new(RwLock::new(master)),
             key: Arc::new(RwLock::new(key)),
             io_lock: Arc::new(RwLock::new(())),
@@ -2289,6 +2470,9 @@ impl Store {
         if let Ok(mut index) = self.parquet_index.lock() {
             index.clear();
         }
+        if let Ok(mut index) = self.mbox_index.lock() {
+            index.clear();
+        }
         if let Ok(mut cache) = self.message_cache.lock() {
             cache.clear();
         }
@@ -2308,6 +2492,38 @@ impl Store {
     ) -> StoreResult<()> {
         let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
+        if format == StorageFormat::Sqlite {
+            let store_key = self.current_key();
+            let conn = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            let mut stmt =
+                conn.prepare("SELECT key, flags, date, raw FROM messages ORDER BY rowid")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (key, flags, date, stored) = row?;
+                let raw = decrypt_raw(&store_key, &stored)?;
+                if !visit(StoredMessage {
+                    key,
+                    flags: Flags::from_maildir(&flags),
+                    date,
+                    raw,
+                })? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
@@ -2372,6 +2588,9 @@ impl Store {
             cache.remove(folder);
         }
         if let Ok(mut index) = self.parquet_index.lock() {
+            index.remove(folder);
+        }
+        if let Ok(mut index) = self.mbox_index.lock() {
             index.remove(folder);
         }
         if let Ok(mut cache) = self.message_cache.lock() {
@@ -2598,12 +2817,7 @@ impl Store {
             StorageFormat::Sqlite => format_read_sqlite(path, &key, with_raw),
             StorageFormat::Cas => format_read_cas(path, &key, with_raw),
         }?;
-        if matches!(
-            format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
-        ) {
-            self.apply_flag_overlay_rows(folder, &mut rows);
-        }
+        self.apply_flag_overlay_rows(folder, &mut rows);
         Ok(rows)
     }
 
@@ -3002,6 +3216,76 @@ impl Store {
             key: id.to_string(),
             flags,
             date,
+            raw,
+        }))
+    }
+
+    fn mbox_index_for(
+        &self,
+        folder: &str,
+        path: &Path,
+        fp: &FolderFingerprint,
+    ) -> StoreResult<Arc<HashMap<String, MboxIndexEntry>>> {
+        {
+            let index = self.mbox_index.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(cached) = index.get(folder) {
+                if &cached.fingerprint == fp {
+                    return Ok(Arc::clone(&cached.by_key));
+                }
+            }
+        }
+        let built = Arc::new(build_mbox_index(path)?);
+        let mut index = self.mbox_index.lock().unwrap_or_else(|p| p.into_inner());
+        index.insert(
+            folder.to_string(),
+            CachedMboxIndex {
+                fingerprint: fp.clone(),
+                by_key: Arc::clone(&built),
+            },
+        );
+        Ok(built)
+    }
+
+    /// Read one Mbox message by key using the cached byte-range index. Only
+    /// that message's payload is read and decrypted; the rest of the mbox is
+    /// never materialised.
+    fn read_mbox_row_by_id(
+        &self,
+        folder: &str,
+        path: &Path,
+        id: &str,
+        with_raw: bool,
+    ) -> StoreResult<Option<StoredMessage>> {
+        let fp = Self::fingerprint(path)
+            .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
+        let index = self.mbox_index_for(folder, path, &fp)?;
+        let Some(entry) = index.get(id) else {
+            return Ok(None);
+        };
+        let raw = if with_raw {
+            let mut file = std::fs::File::open(path)?;
+            file.seek(SeekFrom::Start(entry.payload_start as u64))?;
+            let len = entry.payload_end.saturating_sub(entry.payload_start);
+            let mut payload = vec![0u8; len];
+            file.read_exact(&mut payload)?;
+            decode_mbox_payload(&payload, entry.raw_len, &self.current_key())?
+        } else {
+            Vec::new()
+        };
+        let mut flags = entry.flags;
+        if let Some(over) = self
+            .flag_overlay_snapshot()
+            .0
+            .get(folder)
+            .and_then(|m| m.get(id))
+            .copied()
+        {
+            flags = over;
+        }
+        Ok(Some(StoredMessage {
+            key: id.to_string(),
+            flags,
+            date: entry.date,
             raw,
         }))
     }
@@ -3696,6 +3980,13 @@ impl Store {
     pub fn folder_stats(&self, folder: &str) -> StoreResult<(usize, usize)> {
         let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
+        if format == StorageFormat::Sqlite {
+            if let Ok(flags) = format_sqlite_flags(&path) {
+                let total = flags.len();
+                let unread = flags.iter().filter(|(_, f)| f.is_unread()).count();
+                return Ok((total, unread));
+            }
+        }
         if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
@@ -4003,6 +4294,12 @@ impl Store {
         ) {
             self.read_parquet_row_by_id(folder, &path, id, true)?
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
+        } else if format == StorageFormat::Sqlite {
+            format_read_sqlite_row(&path, id, &self.current_key(), true)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
+        } else if format == StorageFormat::Mbox {
+            self.read_mbox_row_by_id(folder, &path, id, true)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
         } else {
             let rows = self.read_rows(folder)?;
             rows.into_iter()
@@ -4072,6 +4369,17 @@ impl Store {
         ) {
             return self
                 .read_parquet_row_by_id(folder, &path, id, true)?
+                .map(|r| r.raw)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
+        if format == StorageFormat::Sqlite {
+            return format_read_sqlite_row(&path, id, &self.current_key(), true)?
+                .map(|r| r.raw)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
+        if format == StorageFormat::Mbox {
+            return self
+                .read_mbox_row_by_id(folder, &path, id, true)?
                 .map(|r| r.raw)
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
         }
@@ -4527,6 +4835,46 @@ impl Store {
             }
             return Ok(flags);
         }
+        if format == StorageFormat::Mbox && format == self.storage_format() {
+            let row = self
+                .read_mbox_row_by_id(folder, &path, id, false)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+            let mut flags = row.flags;
+            f(&mut flags);
+            if flags != row.flags {
+                let change = [(id.to_string(), flags)];
+                self.mutate_flag_overlay(folder, &change, false)?;
+                self.update_cached_meta_flags(folder, &change);
+                self.update_cached_message_flags(folder, id, flags);
+                let db_path = gloda::gloda_db_path(&self.root);
+                if db_path.is_file() {
+                    if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                        let _ = g.update_folder_flags(self, folder, id, flags);
+                    }
+                }
+            }
+            return Ok(flags);
+        }
+        if format == StorageFormat::Sqlite {
+            let _write_guard = self.io_lock.write().unwrap_or_else(|p| p.into_inner());
+            let row = format_read_sqlite_row(&path, id, &self.current_key(), false)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?;
+            let mut flags = row.flags;
+            f(&mut flags);
+            if flags != row.flags {
+                let _ = format_sqlite_update_flags(&path, &[(id.to_string(), flags)])?;
+                let change = [(id.to_string(), flags)];
+                self.update_cached_meta_flags(folder, &change);
+                self.update_cached_message_flags(folder, id, flags);
+                let db_path = gloda::gloda_db_path(&self.root);
+                if db_path.is_file() {
+                    if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                        let _ = g.update_folder_flags(self, folder, id, flags);
+                    }
+                }
+            }
+            return Ok(flags);
+        }
         let rows = self.read_rows(folder)?;
         let mut rows = rows;
         let row = rows
@@ -4605,6 +4953,53 @@ impl Store {
                 }
             }
             return Ok(changed.len());
+        }
+        if format == StorageFormat::Mbox && format == self.storage_format() {
+            let current = self.flags_by_key(folder)?;
+            let mut changed: Vec<(String, Flags)> = Vec::new();
+            for (id, flags) in updates {
+                if current.get(id).is_some_and(|old| old != flags) {
+                    changed.push((id.clone(), *flags));
+                }
+            }
+            if changed.is_empty() {
+                return Ok(0);
+            }
+            self.mutate_flag_overlay(folder, &changed, false)?;
+            self.update_cached_meta_flags(folder, &changed);
+            for (id, flags) in &changed {
+                self.update_cached_message_flags(folder, id, *flags);
+            }
+            let db_path = gloda::gloda_db_path(&self.root);
+            if db_path.is_file() {
+                if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                    for (id, flags) in &changed {
+                        let _ = g.update_folder_flags(self, folder, id, *flags);
+                    }
+                }
+            }
+            return Ok(changed.len());
+        }
+        if format == StorageFormat::Sqlite {
+            let _write_guard = self.io_lock.write().unwrap_or_else(|p| p.into_inner());
+            let current: HashMap<String, Flags> = format_sqlite_flags(&path)?.into_iter().collect();
+            let mut changed: Vec<(String, Flags)> = Vec::new();
+            for (id, flags) in updates {
+                if current.get(id).is_some_and(|old| old != flags) {
+                    changed.push((id.clone(), *flags));
+                }
+            }
+            if changed.is_empty() {
+                return Ok(0);
+            }
+            let applied = format_sqlite_update_flags(&path, &changed)?;
+            if applied > 0 {
+                self.update_cached_meta_flags(folder, &changed);
+                for (id, flags) in &changed {
+                    self.update_cached_message_flags(folder, id, *flags);
+                }
+            }
+            return Ok(applied);
         }
         let wanted: HashMap<&str, Flags> = updates.iter().map(|(k, f)| (k.as_str(), *f)).collect();
         let mut rows = self.read_rows(folder)?;
@@ -6472,6 +6867,82 @@ mod tests {
         assert_eq!(metas[0].subject, "tb mbox");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn mbox_flag_overlay_and_targeted_reads_persist_and_convert() {
+        let root = temp_root("mbox-overlay");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        s.set_storage_format(StorageFormat::Mbox);
+        let raw1 = raw("mbox overlay one", "alice@example.com");
+        let raw2 = raw("mbox overlay two", "bob@example.com");
+        let k1 = s.add_message("Inbox", &raw1, Flags::default()).unwrap();
+        let k2 = s.add_message("Inbox", &raw2, Flags::default()).unwrap();
+        let bytes_before = std::fs::read(root.join("Inbox.mbox")).unwrap();
+        s.set_flags("Inbox", &k1, Flags::SEEN | Flags::FLAGGED)
+            .unwrap();
+        s.set_flags_many("Inbox", &[(k2.clone(), Flags::SEEN)])
+            .unwrap();
+        // Flag edits are an overlay: the sequential mbox is not rewritten.
+        assert_eq!(
+            std::fs::read(root.join("Inbox.mbox")).unwrap(),
+            bytes_before
+        );
+        assert!(root.join(MESSAGE_FLAGS_FILE).is_file());
+
+        let metas = s.list_messages("Inbox").unwrap();
+        assert!(metas
+            .iter()
+            .find(|m| m.id == k1)
+            .unwrap()
+            .flags
+            .contains(Flags::FLAGGED));
+        assert!(metas
+            .iter()
+            .find(|m| m.id == k2)
+            .unwrap()
+            .flags
+            .contains(Flags::SEEN));
+
+        // Targeted reader decrypts only the selected message and honors overlay.
+        assert_eq!(s.read_raw("Inbox", &k1).unwrap(), raw1);
+        let m1 = s.read_message("Inbox", &k1).unwrap();
+        assert!(m1.flags.contains(Flags::SEEN));
+        assert!(m1.flags.contains(Flags::FLAGGED));
+        assert_eq!(s.read_raw("Inbox", &k2).unwrap(), raw2);
+
+        // Fresh Store instance reloads the overlay from disk.
+        let s2 = Store::new(&root);
+        s2.init().unwrap();
+        s2.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        s2.set_storage_format(StorageFormat::Mbox);
+        assert_eq!(s2.folder_stats("Inbox").unwrap(), (2, 0));
+        assert!(s2
+            .read_message("Inbox", &k1)
+            .unwrap()
+            .flags
+            .contains(Flags::FLAGGED));
+        assert_eq!(s2.read_raw("Inbox", &k2).unwrap(), raw2);
+
+        // Conversion bakes the overlay flags into the new format and clears it.
+        s2.convert_storage_format(StorageFormat::Sqlite).unwrap();
+        assert!(!root.join("Inbox.mbox").exists());
+        assert!(root.join("Inbox.sqlite").is_file());
+        assert!(!root.join(MESSAGE_FLAGS_FILE).exists());
+        let s3 = Store::new(&root);
+        s3.init().unwrap();
+        s3.set_encryption_mode(EncryptionMode::Aes128Gcm);
+        s3.set_storage_format(StorageFormat::Sqlite);
+        assert_eq!(s3.folder_stats("Inbox").unwrap(), (2, 0));
+        assert!(s3
+            .read_message("Inbox", &k1)
+            .unwrap()
+            .flags
+            .contains(Flags::FLAGGED));
+        assert_eq!(s3.read_raw("Inbox", &k2).unwrap(), raw2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

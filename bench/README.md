@@ -14,7 +14,7 @@ python3 bench/bench.py --quick             # 3 runs, 10-20 s - smoke test
 python3 bench/bench.py --apps rustbird --check   # Rustbird only, fail on bench/budgets.json
 
 # Windows (PowerShell or cmd)
-cargo build --release -p rustbird-cli -p rustbird-design
+cargo build --release -p rustbird-design
 py bench\bench.py --rustbird-app target\release\rustbird-design.exe
 ```
 
@@ -107,10 +107,13 @@ plus a 500-message Archive folder.
 
 ```powershell
 py -m pip install pyautogui mss numpy      # once
-cargo build --release -p rustbird-cli -p rustbird-design
-py bench\aspects.py                        # warm-up + measured suite + 45 s soak per app
+cargo build --release -p rustbird-design
+py bench\aspects.py                        # warm-up + measured suite + 45 s soak per app (Mbox test profile)
+py bench\aspects.py --rustbird-storage sqlite # test SQLite storage instead
 py bench\aspects.py --soak-seconds 0       # scenarios only
 ```
+
+Both `bench.py` and `aspects.py` accept `--rustbird-storage FORMAT` (`mbox` default - Thunderbird's own mail-store format - plus `sqlite`, `parquet-duckdb`, `folder`, `cas`) and seed the throw-away Rustbird test profile directly through the store library in that format through a benchmark-only fixture helper; the Rustbird app itself stays GUI-only and no Rustbird CLI is invoked. `bench\.build\profiles\rustbird\settings.json` records the matching `storage_format` so the desktop app opens the same format.
 
 It writes `bench/results/aspects-<timestamp>.md`, `.json` and
 `latest-aspects.md`. Dependencies are only for the test driver; neither app

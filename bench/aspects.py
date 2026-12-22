@@ -478,12 +478,9 @@ def prepare_profiles(args):
     if not tb_path or not tb_path.exists():
         sys.exit("Thunderbird not found (pass --thunderbird-app)")
     profiles = BUILD / "profiles"
-    rb = bench.setup_rustbird(rb_path, mbox, profiles)
-    cli = ROOT / "target/release/rustbird.exe"
-    if not cli.exists():
-        subprocess.run(["cargo", "build", "--release", "-p", "rustbird-cli"], cwd=ROOT, check=True)
-    subprocess.run([str(cli), "--profile", str(rb.profile), "import-mbox", str(archive), "--folder", "Archive"],
-                   check=True, capture_output=True, env=bench.isolated_env())
+    storage_format = getattr(args, "rustbird_storage", "mbox") or "mbox"
+    rb = bench.setup_rustbird(rb_path, mbox, profiles, storage_format=storage_format)
+    bench.seed_rustbird(rb.profile, [("Archive", archive)], storage_format)
     tb = bench.setup_thunderbird(tb_path, mbox, profiles)
     with open(tb.profile / "user.js", "a", encoding="utf-8") as f:
         f.write(TB_EXTRA_PREFS)
@@ -957,6 +954,11 @@ def main():
     ap.add_argument("--rustbird-app", default=None)
     ap.add_argument("--thunderbird-app", default=None)
     ap.add_argument("--soak-seconds", type=int, default=45, help="read+rest soak per app (0 disables)")
+    ap.add_argument(
+        "--rustbird-storage",
+        default="mbox",
+        help="Rustbird storage format for the test profile (mbox default, sqlite, parquet-duckdb, folder, cas)",
+    )
     ap.add_argument("--out", default=str(BENCH / "results"))
     ap.add_argument("--no-warmup", action="store_true", help="skip the unmeasured warm-up launch")
     args = ap.parse_args()

@@ -787,18 +787,32 @@ def isolated_env():
     return env
 
 
-def setup_rustbird(app_path, mbox, profiles):
+def seed_rustbird(profile, imports, storage_format="mbox"):
+    """Seed a throw-away profile directly through the store library (no CLI)."""
+    helper = ROOT / (
+        "target/release/examples/bench_seed.exe"
+        if IS_WIN
+        else "target/release/examples/bench_seed"
+    )
+    if not helper.exists():
+        subprocess.run(
+            ["cargo", "build", "--release", "-p", "rustbird-store", "--example", "bench_seed"],
+            cwd=ROOT,
+            check=True,
+        )
+    cmd = [str(helper), str(profile), str(storage_format), "aes256"]
+    cmd += [f"{folder}={path}" for folder, path in imports]
+    subprocess.run(cmd, check=True, capture_output=True, env=isolated_env())
+
+
+def setup_rustbird(app_path, mbox, profiles, storage_format="mbox"):
     prof = profiles / "rustbird"
     shutil.rmtree(prof, ignore_errors=True)
     prof.mkdir(parents=True)
-    cli = ROOT / ("target/release/rustbird.exe" if IS_WIN else "target/release/rustbird")
-    if not cli.exists():
-        subprocess.run(["cargo", "build", "--release", "-p", "rustbird-cli"], cwd=ROOT, check=True)
-    subprocess.run([str(cli), "--profile", str(prof), "import-mbox", str(mbox), "--folder", "Inbox"],
-                   check=True, capture_output=True, env=isolated_env())
+    seed_rustbird(prof, [("Inbox", mbox)], storage_format)
     (prof / "settings.json").write_text(json.dumps({
         "mark_read_on_open": True, "confirm_delete": True, "auto_sync_on_startup": False,
-        "show_html_default": False, "view": "Mail",
+        "show_html_default": False, "view": "Mail", "storage_format": storage_format,
     }))
     if IS_WIN:
         src = Path(app_path)
@@ -996,6 +1010,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apps", default="rustbird,thunderbird", help="comma list: rustbird, thunderbird")
     ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument(
+        "--rustbird-storage",
+        default="mbox",
+        help="Rustbird test-profile storage format (mbox default, sqlite, parquet-duckdb, folder, cas)",
+    )
     ap.add_argument("--messages", type=int, default=5000, help="messages in the generated Inbox")
     ap.add_argument("--idle-from", type=float, default=60)
     ap.add_argument("--idle-seconds", type=float, default=30)
@@ -1018,7 +1037,7 @@ def main():
 
     if a.build:
         if IS_WIN:
-            subprocess.run(["cargo", "build", "--release", "--locked", "-p", "rustbird-cli", "-p", "rustbird-design"],
+            subprocess.run(["cargo", "build", "--release", "--locked", "-p", "rustbird-design"],
                            cwd=ROOT, check=True)
         else:
             subprocess.run([str(ROOT / "scripts/build-app.sh")], check=True)
@@ -1043,7 +1062,7 @@ def main():
             if not b.exists():
                 sys.exit(f"{b} not found (run with --build)")
             # Benchmark a snapshot so a rebuild during the run can't mix binaries.
-            apps.append(setup_rustbird(b, mbox, profiles))
+            apps.append(setup_rustbird(b, mbox, profiles, storage_format=getattr(a, "rustbird_storage", "mbox")))
         elif name == "thunderbird":
             b = Path(a.thunderbird_app) if a.thunderbird_app else find_thunderbird()
             if not b or not b.exists():
