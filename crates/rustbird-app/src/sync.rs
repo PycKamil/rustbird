@@ -911,12 +911,27 @@ fn sync_pop3(
     Ok(counts)
 }
 
-/// Background IMAP IDLE watcher (INBOX only): blocks in IDLE per
-/// account; on any notification, signals the caller (which runs a
-/// normal sync) and re-IDLEs. Exits when the receiver is dropped or the
-/// profile snapshot has no IMAP accounts. Accounts added after the
-/// watcher starts are picked up when it is restarted.
+/// Background IMAP IDLE watcher (INBOX only): one independent IDLE
+/// connection per account so all mailboxes are watched concurrently. On
+/// any notification it signals the caller (which runs a normal sync) and
+/// reconnects/re-IDLEs. Exits when cancelled or the receiver is dropped.
 pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Sender<()>) {
+    watch_imap_cancellable(
+        profile_dir,
+        profile,
+        tx,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+}
+
+/// Cancellable variant used by the desktop app so toggling push-mail off can
+/// stop the per-account IDLE workers promptly.
+pub fn watch_imap_cancellable(
+    profile_dir: &Path,
+    profile: &Profile,
+    tx: std::sync::mpsc::Sender<()>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let accounts: Vec<Account> = profile
         .accounts
         .iter()
@@ -926,38 +941,71 @@ pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Se
     if accounts.is_empty() {
         return;
     }
-    'outer: loop {
+    std::thread::scope(|scope| {
         for acc in &accounts {
-            let Some(cfg) = &acc.imap else { continue };
-            let Ok(mut client) = connect_imap(cfg) else {
-                continue;
-            };
-            if authenticate_imap(&mut client, cfg, profile_dir).is_err() {
-                continue;
-            }
-            let caps = client.capabilities().unwrap_or_default();
-            if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
-                continue;
-            }
-            if client.select("INBOX").is_err() {
-                continue;
-            }
-            match client.idle(std::time::Duration::from_secs(25 * 60)) {
-                Ok(lines) if !lines.is_empty() => {
-                    let _ = client.logout();
-                    if tx.send(()).is_err() {
-                        return;
-                    }
-                    continue 'outer;
-                }
-                _ => {
-                    let _ = client.logout();
-                }
-            }
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            scope.spawn(move || watch_imap_account(profile_dir, acc, tx, cancel));
         }
-        // Nothing notified (timeouts / unreachable / no IDLE support):
-        // back off instead of busy-looping reconnects.
-        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+}
+
+fn watch_imap_account(
+    profile_dir: &Path,
+    acc: &Account,
+    tx: std::sync::mpsc::Sender<()>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let Some(cfg) = &acc.imap else {
+        return;
+    };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut backoff = false;
+        match connect_imap(cfg) {
+            Ok(mut client) => {
+                if authenticate_imap(&mut client, cfg, profile_dir).is_ok() {
+                    let caps = client.capabilities().unwrap_or_default();
+                    if caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE"))
+                        && client.select("INBOX").is_ok()
+                    {
+                        match client.idle(std::time::Duration::from_secs(25 * 60)) {
+                            Ok(lines) if !lines.is_empty() => {
+                                let _ = client.logout();
+                                if tx.send(()).is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            Ok(_) => {
+                                let _ = client.logout();
+                            }
+                            Err(_) => {
+                                let _ = client.logout();
+                                backoff = true;
+                            }
+                        }
+                    } else {
+                        let _ = client.logout();
+                        backoff = true;
+                    }
+                } else {
+                    let _ = client.logout();
+                    backoff = true;
+                }
+            }
+            Err(_) => backoff = true,
+        }
+        let delay = if backoff { 30 } else { 2 };
+        for _ in 0..(delay * 2) {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 }
 

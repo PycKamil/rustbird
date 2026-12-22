@@ -588,6 +588,7 @@ pub struct DesignApp {
     pub pending_storage_format: Option<StorageFormat>,
     pub layout_dirty: bool,
     pub idle_rx: Option<Receiver<()>>,
+    pub idle_cancel: Option<Arc<AtomicBool>>,
     pub startup_rx: Option<Receiver<StartupData>>,
     pub message_rx: Option<Receiver<LoadedMessage>>,
     pub first_frame_rendered: bool,
@@ -798,6 +799,7 @@ impl DesignApp {
             pending_storage_format: None,
             layout_dirty: false,
             idle_rx: None,
+            idle_cancel: None,
             startup_rx: None,
             message_rx: None,
             first_frame_rendered: false,
@@ -897,8 +899,13 @@ impl DesignApp {
         }
         let (tx, rx) = channel();
         let dir = self.profile_dir.clone();
-        thread::spawn(move || rustbird_app::sync::watch_imap(&dir, &profile, tx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = cancel.clone();
+        thread::spawn(move || {
+            rustbird_app::sync::watch_imap_cancellable(&dir, &profile, tx, cancel_for_thread)
+        });
         self.idle_rx = Some(rx);
+        self.idle_cancel = Some(cancel);
     }
 
     pub fn start_mcp(&mut self) {

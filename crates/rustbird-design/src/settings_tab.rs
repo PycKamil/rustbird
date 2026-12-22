@@ -1495,6 +1495,9 @@ impl DesignApp {
                             if app.settings.idle_watch_enabled {
                                 app.start_idle_watcher();
                             } else {
+                                if let Some(c) = app.idle_cancel.take() {
+                                    c.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 app.idle_rx = None;
                             }
                             app.save_settings();
