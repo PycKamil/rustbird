@@ -295,7 +295,7 @@ impl DesignApp {
                 "Archive (A)",
                 has_msg,
                 cx,
-                |app, _cx| app.act_selected("archive"),
+                |app, cx| app.act_selected("archive", cx),
             ))
             .child(self.icon_button(
                 "tb-delete",
@@ -303,7 +303,7 @@ impl DesignApp {
                 "Delete (Del)",
                 has_msg,
                 cx,
-                |app, _cx| app.act_selected("delete"),
+                |app, cx| app.act_selected("delete", cx),
             ))
             .child(self.icon_button(
                 "tb-junk",
@@ -311,7 +311,7 @@ impl DesignApp {
                 junk_label,
                 has_msg,
                 cx,
-                move |app, _cx| app.act_selected(junk_op),
+                move |app, cx| app.act_selected(junk_op, cx),
             ))
             .child(self.icon_button(
                 "tb-read",
@@ -323,7 +323,7 @@ impl DesignApp {
                 if unread { "Mark Read" } else { "Mark Unread" },
                 has_msg,
                 cx,
-                |app, _cx| app.act_selected("read"),
+                |app, cx| app.act_selected("read", cx),
             ))
             .child(self.icon_button(
                 "tb-star",
@@ -335,7 +335,7 @@ impl DesignApp {
                 if flagged { "Remove Star" } else { "Star" },
                 has_msg,
                 cx,
-                |app, _cx| app.act_selected("flag"),
+                |app, cx| app.act_selected("flag", cx),
             ))
             .child(self.icon_button(
                 "tb-move",
@@ -1712,6 +1712,7 @@ impl DesignApp {
             MailRow::Message(idx) => {
                 let m = &self.metas[*idx];
                 let selected = self.selected_id.as_deref() == Some(m.id.as_str());
+                let multi_sel = self.multi_selected.contains(&m.id);
                 let unread = m.is_unread();
                 let flagged = m.flags.contains(Flags::FLAGGED);
                 let is_sent_like = matches!(
@@ -1748,16 +1749,17 @@ impl DesignApp {
                     .border_b_1()
                     .border_color(p.border.opacity(0.35))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |app, _ev, _window, cx| {
-                        app.blur_fields();
-                        app.select_message(&id_clone.clone());
+                    .on_click(cx.listener(move |app, ev: &ClickEvent, _window, cx| {
+                        app.handle_message_click(&id_clone, ev.modifiers(), cx);
                         cx.notify();
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |app, ev: &MouseDownEvent, _window, cx| {
                             app.blur_fields();
-                            app.select_message(&ctx_id.clone());
+                            app.multi_selected.clear();
+                            app.selection_anchor = Some(ctx_id.clone());
+                            app.select_message_async(&ctx_id, cx);
                             app.open_message_menu_at(
                                 ev.position.x.as_f32(),
                                 ev.position.y.as_f32(),
@@ -1779,7 +1781,9 @@ impl DesignApp {
                                 cx.listener(move |app, _ev, _w, cx| {
                                     cx.stop_propagation();
                                     app.selected_id = Some(flag_id.clone());
-                                    app.act_selected("flag");
+                                    app.multi_selected.clear();
+                                    app.selection_anchor = Some(flag_id.clone());
+                                    app.act_selected("flag", cx);
                                     cx.notify();
                                 }),
                             )
@@ -1883,8 +1887,8 @@ impl DesignApp {
                                 .child(fmt_size(m.size)),
                         )
                     });
-                if selected {
-                    row = row.bg(p.accent.opacity(0.14));
+                if multi_sel || selected {
+                    row = row.bg(p.accent.opacity(if multi_sel { 0.24 } else { 0.14 }));
                 } else {
                     row = row.hover(|s| s.bg(p.hover));
                 }
@@ -2444,7 +2448,7 @@ impl DesignApp {
                 if flagged { "Unflag" } else { "Flag" },
                 true,
                 cx,
-                |app, _cx| app.act_selected("flag"),
+                |app, cx| app.act_selected("flag", cx),
             ))
             .child(self.icon_button(
                 "rp-archive",
@@ -2452,7 +2456,7 @@ impl DesignApp {
                 "Archive",
                 true,
                 cx,
-                |app, _cx| app.act_selected("archive"),
+                |app, cx| app.act_selected("archive", cx),
             ))
             .child(self.icon_button(
                 "rp-junk",
@@ -2460,7 +2464,7 @@ impl DesignApp {
                 junk_label,
                 true,
                 cx,
-                move |app, _cx| app.act_selected(junk_op),
+                move |app, cx| app.act_selected(junk_op, cx),
             ))
             .child(self.icon_button(
                 "rp-move",
@@ -2484,7 +2488,7 @@ impl DesignApp {
                 "Delete",
                 true,
                 cx,
-                |app, _cx| app.act_selected("delete"),
+                |app, cx| app.act_selected("delete", cx),
             ));
 
         let pane_inner_px =

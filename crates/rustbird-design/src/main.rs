@@ -31,6 +31,7 @@ extern crate gpui_kit as gpui;
 use compose::*;
 use gpui::{
     canvas, div, ease_in_out, hsla, img, point, prelude::FluentBuilder, px, rgb, size, Animation,
+    ClickEvent, Modifiers,
     AnimationExt as _, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, ParentElement, PathBuilder, Render, ScrollHandle, SharedString,
@@ -491,6 +492,9 @@ pub struct DesignApp {
     pub selected_search: Option<String>,
     pub metas: Vec<MessageMeta>,
     pub selected_id: Option<String>,
+    /// Extra rows selected with Ctrl/Shift-click or Ctrl+A.
+    pub multi_selected: HashSet<String>,
+    pub selection_anchor: Option<String>,
     pub message: Option<Message>,
     pub search: String,
     pub quick_filter: String,
@@ -707,6 +711,8 @@ impl DesignApp {
             selected_search: None,
             metas: Vec::new(),
             selected_id: None,
+            multi_selected: HashSet::new(),
+            selection_anchor: None,
             message: None,
             search: String::new(),
             quick_filter: String::new(),
@@ -1411,6 +1417,11 @@ impl DesignApp {
 
     pub fn apply_metas_inner(&mut self, metas: Vec<MessageMeta>) -> bool {
         self.loading_list = false;
+        let available: HashSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+        self.multi_selected.retain(|id| available.contains(id.as_str()));
+        if self.multi_selected.is_empty() {
+            self.selection_anchor = None;
+        }
         self.metas = metas;
         self.metas_rev = self.metas_rev.wrapping_add(1);
         let still = self
@@ -1711,8 +1722,8 @@ impl DesignApp {
             .as_ref()
             .and_then(|id| ids.iter().position(|x| x == id))
             .unwrap_or(0);
-        let start = pos.saturating_sub(8);
-        let end = (pos + 9).min(ids.len());
+        let start = pos.saturating_sub(2);
+        let end = (pos + 3).min(ids.len());
         let selected = self.selected_id.clone();
         let prefetch: Vec<String> = ids[start..end]
             .iter()
@@ -1732,8 +1743,119 @@ impl DesignApp {
         self.load_selected(self.settings.mark_read_on_open);
     }
 
+    pub fn select_message_async(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.selected_id = Some(id.to_string());
+        self.reading_menu = None;
+        self.load_selected_async(cx);
+    }
+
+    pub fn visible_message_ids(&mut self) -> Vec<String> {
+        let rows = self.visible_rows();
+        let mut ids = Vec::new();
+        for row in rows.iter() {
+            match row {
+                crate::mail::MailRow::Message(i) => {
+                    if let Some(m) = self.metas.get(*i) {
+                        ids.push(m.id.clone());
+                    }
+                }
+                crate::mail::MailRow::Thread { members, .. } => {
+                    if let Some(&i) = members.first() {
+                        if let Some(m) = self.metas.get(i) {
+                            ids.push(m.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Normal click selects one row; Ctrl/Cmd-click toggles rows; Shift-click
+    /// selects a contiguous range. Reading happens off the UI thread.
+    pub fn handle_message_click(
+        &mut self,
+        id: &str,
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.blur_fields();
+        let ctrl = mods.control || mods.platform;
+        let shift = mods.shift;
+        if ctrl {
+            if self.multi_selected.is_empty() {
+                if let Some(cur) = self.selected_id.clone() {
+                    if cur != id {
+                        self.multi_selected.insert(cur);
+                    }
+                }
+            }
+            if !self.multi_selected.insert(id.to_string()) {
+                self.multi_selected.remove(id);
+            }
+            if self.multi_selected.is_empty() {
+                self.selected_id = None;
+                self.message = None;
+            } else {
+                self.selected_id = Some(id.to_string());
+            }
+            self.selection_anchor = Some(id.to_string());
+            self.reading_menu = None;
+            return;
+        }
+        if shift {
+            let ids = self.visible_message_ids();
+            let anchor = self
+                .selection_anchor
+                .clone()
+                .or_else(|| self.selected_id.clone());
+            if let Some(anchor) = anchor {
+                if let (Some(ai), Some(bi)) = (
+                    ids.iter().position(|x| x == &anchor),
+                    ids.iter().position(|x| x == id),
+                ) {
+                    self.multi_selected.clear();
+                    for k in ai.min(bi)..=ai.max(bi) {
+                        self.multi_selected.insert(ids[k].clone());
+                    }
+                    self.selected_id = Some(id.to_string());
+                    self.reading_menu = None;
+                    return;
+                }
+            }
+        }
+        self.multi_selected.clear();
+        self.selection_anchor = Some(id.to_string());
+        self.select_message_async(id, cx);
+    }
+
+    pub fn selected_targets(&self) -> Vec<(String, String)> {
+        let ids: Vec<String> = if !self.multi_selected.is_empty() {
+            self.metas
+                .iter()
+                .filter(|m| self.multi_selected.contains(&m.id))
+                .map(|m| m.id.clone())
+                .collect()
+        } else if let Some(id) = &self.selected_id {
+            vec![id.clone()]
+        } else {
+            Vec::new()
+        };
+        ids.into_iter()
+            .map(|id| {
+                let folder = self
+                    .metas
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.folder.to_string())
+                    .unwrap_or_else(|| self.selected_message_folder());
+                (folder, id)
+            })
+            .collect()
+    }
+
     /// Move the message-list selection by `delta` rows (arrow keys).
-    pub fn select_adjacent(&mut self, delta: i32) {
+    pub fn select_adjacent(&mut self, delta: i32, cx: &mut Context<Self>) {
         let rows = self.visible_rows();
         let mut ids: Vec<String> = Vec::new();
         let mut row_of_id: HashMap<String, usize> = HashMap::new();
@@ -1775,88 +1897,168 @@ impl DesignApp {
             self.list_scroll
                 .scroll_to_item(*row_idx, gpui::ScrollStrategy::Center);
         }
-        self.select_message(&id);
+        self.multi_selected.clear();
+        self.selection_anchor = Some(id.clone());
+        self.select_message_async(&id, cx);
     }
 
-    pub fn act_selected(&mut self, op: &str) {
-        let Some(id) = self.selected_id.clone() else {
+    pub fn act_selected(&mut self, op: &str, cx: &mut Context<Self>) {
+        let targets = self.selected_targets();
+        if targets.is_empty() {
             return;
-        };
-        let folder = self.selected_message_folder();
+        }
+        let count = targets.len();
+        let mut ok_ids: Vec<String> = Vec::new();
+        let mut last_err: Option<String> = None;
         let mut training: Option<(u32, u32)> = None;
-        let result = match op {
-            "delete" => self.store.delete_message(&folder, &id),
-            "archive" => {
-                let archive = sibling_special_folder(&folder, FOLDER_ARCHIVE);
-                if !self.store.folder_exists(&archive) {
-                    let _ = self.store.create_folder(&archive);
+
+        if op == "flag" || op == "read" {
+            let mask = if op == "flag" {
+                Flags::FLAGGED
+            } else {
+                Flags::SEEN
+            };
+            for (folder, id) in &targets {
+                match self.store.toggle_flags(folder, id, mask) {
+                    Ok(_) => ok_ids.push(id.clone()),
+                    Err(e) => last_err = Some(e.to_string()),
                 }
-                self.store.move_message(&folder, &id, &archive)
             }
-            "junk" => match self.store.mark_junk(&self.profile_dir, &folder, &id) {
-                Ok(counts) => {
-                    training = Some(counts);
-                    Ok(())
+            if !ok_ids.is_empty() {
+                let done: HashSet<&str> = ok_ids.iter().map(|s| s.as_str()).collect();
+                if let Some(m) = &mut self.message {
+                    if done.contains(m.id.as_str()) {
+                        m.flags.toggle(mask);
+                    }
                 }
-                Err(e) => Err(e),
-            },
-            "notjunk" => match self.store.mark_not_junk(&self.profile_dir, &folder, &id) {
-                Ok(counts) => {
-                    training = Some(counts);
-                    Ok(())
+                for meta in self.metas.iter_mut() {
+                    if done.contains(meta.id.as_str()) {
+                        meta.flags.toggle(mask);
+                    }
                 }
-                Err(e) => Err(e),
-            },
-            "flag" => self
-                .store
-                .toggle_flags(&folder, &id, Flags::FLAGGED)
-                .map(|_| ()),
-            "read" => self
-                .store
-                .toggle_flags(&folder, &id, Flags::SEEN)
-                .map(|_| ()),
-            _ => Ok(()),
-        };
-        match result {
-            Ok(()) => {
-                let suffix = training
-                    .map(|(ham, spam)| format!(" (training: {} ham / {} spam)", ham, spam))
-                    .unwrap_or_default();
-                self.set_status(format!(
-                    "{}: message {}{}",
-                    op,
-                    &id[..id.len().min(12)],
-                    suffix
-                ));
-                if op == "flag" {
-                    if let Some(m) = &mut self.message {
-                        m.flags.toggle(Flags::FLAGGED);
-                    }
-                    for meta in self.metas.iter_mut() {
-                        if meta.id == id {
-                            meta.flags.toggle(Flags::FLAGGED);
-                        }
-                    }
-                    self.metas_rev = self.metas_rev.wrapping_add(1);
-                } else if op == "read" {
-                    if let Some(m) = &mut self.message {
-                        m.flags.toggle(Flags::SEEN);
-                    }
-                    for meta in self.metas.iter_mut() {
-                        if meta.id == id {
-                            meta.flags.toggle(Flags::SEEN);
-                        }
-                    }
-                    self.metas_rev = self.metas_rev.wrapping_add(1);
+                self.metas_rev = self.metas_rev.wrapping_add(1);
+                if op == "read" {
                     self.refresh_folders();
-                } else {
-                    self.selected_id = None;
+                }
+            }
+        } else {
+            if op == "delete" {
+                match self.store.delete_messages(&targets) {
+                    Ok(ids) => ok_ids = ids,
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+            let loop_targets: Vec<(String, String)> = if op == "delete" {
+                Vec::new()
+            } else {
+                targets.clone()
+            };
+            for (folder, id) in &loop_targets {
+                let result = match op {
+                    "archive" => {
+                        let archive = sibling_special_folder(folder, FOLDER_ARCHIVE);
+                        if !self.store.folder_exists(&archive) {
+                            let _ = self.store.create_folder(&archive);
+                        }
+                        self.store.move_message(folder, id, &archive)
+                    }
+                    "junk" => self.store.mark_junk(&self.profile_dir, folder, id).map(|c| {
+                        training = Some(c);
+                    }),
+                    "notjunk" => self
+                        .store
+                        .mark_not_junk(&self.profile_dir, folder, id)
+                        .map(|c| {
+                            training = Some(c);
+                        }),
+                    _ => Ok(()),
+                };
+                match result {
+                    Ok(()) => ok_ids.push(id.clone()),
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+            if !ok_ids.is_empty() {
+                let done: HashSet<&str> = ok_ids.iter().map(|s| s.as_str()).collect();
+                let mut missing_folder = false;
+                for (folder, id) in &targets {
+                    if !done.contains(id.as_str()) {
+                        continue;
+                    }
+                    let Some(meta) = self.metas.iter().find(|m| m.id.as_str() == id.as_str()).cloned() else {
+                        continue;
+                    };
+                    let was_unread = meta.is_unread();
+                    if let Some(info) = self.folders.iter_mut().find(|f| f.name == *folder) {
+                        info.total = info.total.saturating_sub(1);
+                        if was_unread {
+                            info.unread = info.unread.saturating_sub(1);
+                        }
+                    }
+                    let dest = match op {
+                        "delete" if special_folder(folder) != Some(SpecialFolder::Trash) => {
+                            Some(sibling_special_folder(folder, FOLDER_TRASH))
+                        }
+                        "archive" => Some(sibling_special_folder(folder, FOLDER_ARCHIVE)),
+                        "junk" => Some(sibling_special_folder(folder, FOLDER_JUNK)),
+                        "notjunk" => Some(sibling_special_folder(folder, FOLDER_INBOX)),
+                        _ => None,
+                    };
+                    if let Some(dest) = dest {
+                        if let Some(info) = self.folders.iter_mut().find(|f| f.name == dest) {
+                            info.total += 1;
+                            if was_unread {
+                                info.unread += 1;
+                            }
+                        } else {
+                            missing_folder = true;
+                        }
+                    }
+                }
+                self.metas.retain(|m| !done.contains(m.id.as_str()));
+                self.metas_rev = self.metas_rev.wrapping_add(1);
+                self.multi_selected.clear();
+                self.selection_anchor = None;
+                if self
+                    .selected_id
+                    .as_ref()
+                    .is_some_and(|id| done.contains(id.as_str()))
+                {
+                    self.selected_id = self.metas.first().map(|m| m.id.clone());
                     self.message = None;
+                    self.reading_cache = None;
+                    if self.selected_id.is_some() {
+                        self.load_selected_async(cx);
+                    }
+                }
+                if missing_folder {
                     self.refresh_folders();
-                    self.refresh_messages();
                 }
             }
-            Err(e) => self.set_status(format!("{} failed: {}", op, e)),
+        }
+
+        if let Some(e) = last_err {
+            if ok_ids.is_empty() {
+                self.set_status(format!("{} failed: {}", op, e));
+                return;
+            }
+        }
+        if ok_ids.is_empty() {
+            return;
+        }
+        if count > 1 {
+            self.set_status(format!("{}: {} message(s)", op, ok_ids.len()));
+        } else {
+            let id = &ok_ids[0];
+            let suffix = training
+                .map(|(ham, spam)| format!(" (training: {} ham / {} spam)", ham, spam))
+                .unwrap_or_default();
+            self.set_status(format!(
+                "{}: message {}{}",
+                op,
+                &id[..id.len().min(12)],
+                suffix
+            ));
         }
     }
 
@@ -2719,7 +2921,23 @@ impl DesignApp {
                 && self.selected_id.as_deref() == Some(id.as_str())
             {
                 match res {
-                    Ok(m) => {
+                    Ok(mut m) => {
+                        if self.settings.mark_read_on_open && m.flags.is_unread() {
+                            let f = m.folder.clone();
+                            let mid = m.id.clone();
+                            if self.store.toggle_flags(&f, &mid, Flags::SEEN).is_ok() {
+                                m.flags.insert(Flags::SEEN);
+                                if let Some(info) = self.folders.iter_mut().find(|fi| fi.name == f) {
+                                    info.unread = info.unread.saturating_sub(1);
+                                }
+                                for meta in self.metas.iter_mut() {
+                                    if meta.id == mid {
+                                        meta.flags.insert(Flags::SEEN);
+                                    }
+                                }
+                                self.metas_rev = self.metas_rev.wrapping_add(1);
+                            }
+                        }
                         if self
                             .remote
                             .as_ref()
@@ -3601,6 +3819,22 @@ impl DesignApp {
         }
         if cmd && !focused_input {
             match key {
+                "a" if self.view == AppView::Mail => {
+                    let ids = self.visible_message_ids();
+                    self.multi_selected = ids.iter().cloned().collect();
+                    self.selection_anchor = ids.first().cloned();
+                    if let Some(first) = ids.first() {
+                        if self.selected_id.is_none() {
+                            self.selected_id = Some(first.clone());
+                            self.load_selected_async(cx);
+                        }
+                    }
+                    if !ids.is_empty() {
+                        self.set_status(format!("{} message(s) selected", ids.len()));
+                    }
+                    cx.notify();
+                    return;
+                }
                 "1" => {
                     self.switch_view(AppView::Mail);
                     cx.notify();
@@ -3637,7 +3871,7 @@ impl DesignApp {
                     return;
                 }
                 "j" if self.view == AppView::Mail => {
-                    self.act_selected(if mods.shift { "notjunk" } else { "junk" });
+                    self.act_selected(if mods.shift { "notjunk" } else { "junk" }, cx);
                     cx.notify();
                     return;
                 }
@@ -3768,24 +4002,24 @@ impl DesignApp {
                     if self.settings.confirm_delete && self.selected_id.is_some() {
                         self.confirm_delete = true;
                     } else {
-                        self.act_selected("delete");
+                        self.act_selected("delete", cx);
                     }
                     cx.notify();
                 }
                 "up" => {
-                    self.select_adjacent(-1);
+                    self.select_adjacent(-1, cx);
                     cx.notify();
                 }
                 "down" => {
-                    self.select_adjacent(1);
+                    self.select_adjacent(1, cx);
                     cx.notify();
                 }
                 "home" => {
-                    self.select_adjacent(i32::MIN / 2);
+                    self.select_adjacent(i32::MIN / 2, cx);
                     cx.notify();
                 }
                 "end" => {
-                    self.select_adjacent(i32::MAX / 2);
+                    self.select_adjacent(i32::MAX / 2, cx);
                     cx.notify();
                 }
                 "n" => {
@@ -3805,23 +4039,23 @@ impl DesignApp {
                     cx.notify();
                 }
                 "j" if mods.shift => {
-                    self.act_selected("notjunk");
+                    self.act_selected("notjunk", cx);
                     cx.notify();
                 }
                 "j" => {
-                    self.act_selected("junk");
+                    self.act_selected("junk", cx);
                     cx.notify();
                 }
                 "a" => {
-                    self.act_selected("archive");
+                    self.act_selected("archive", cx);
                     cx.notify();
                 }
                 "m" => {
-                    self.act_selected("read");
+                    self.act_selected("read", cx);
                     cx.notify();
                 }
                 "s" => {
-                    self.act_selected("flag");
+                    self.act_selected("flag", cx);
                     cx.notify();
                 }
                 _ => {}
@@ -5318,9 +5552,9 @@ impl DesignApp {
                         BtnStyle::Danger,
                         true,
                         cx,
-                        |app, _cx| {
+                        |app, cx| {
                             app.confirm_delete = false;
-                            app.act_selected("delete");
+                            app.act_selected("delete", cx);
                         },
                     )),
             );
@@ -5549,7 +5783,7 @@ impl DesignApp {
                 },
                 if unread { "Mark Read" } else { "Mark Unread" },
                 cx,
-                |app, _cx| app.act_selected("read"),
+                |app, cx| app.act_selected("read", cx),
             ))
             .child(self.ctx_item(
                 "ctx-star",
@@ -5560,14 +5794,14 @@ impl DesignApp {
                 },
                 if flagged { "Remove Star" } else { "Star" },
                 cx,
-                |app, _cx| app.act_selected("flag"),
+                |app, cx| app.act_selected("flag", cx),
             ))
             .child(self.ctx_item(
                 "ctx-archive",
                 KitIcon::Archive,
                 "Archive",
                 cx,
-                |app, _cx| app.act_selected("archive"),
+                |app, cx| app.act_selected("archive", cx),
             ))
             .child(
                 self.ctx_item("ctx-move", KitIcon::Folder, "Move To...", cx, |app, _cx| {
@@ -5583,11 +5817,11 @@ impl DesignApp {
             ))
             .child(sep())
             .child(
-                self.ctx_item("ctx-delete", KitIcon::Trash, "Delete", cx, |app, _cx| {
+                self.ctx_item("ctx-delete", KitIcon::Trash, "Delete", cx, |app, cx| {
                     if app.settings.confirm_delete {
                         app.confirm_delete = true;
                     } else {
-                        app.act_selected("delete");
+                        app.act_selected("delete", cx);
                     }
                 }),
             );

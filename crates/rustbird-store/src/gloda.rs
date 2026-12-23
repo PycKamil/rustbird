@@ -328,6 +328,70 @@ impl Gloda {
         Ok(())
     }
 
+    /// Remove one message from the index (fast local move/expunge path).
+    pub(crate) fn remove_folder_message(&mut self, folder: &str, key: &str) -> StoreResult<()> {
+        let tx = self.conn.transaction()?;
+        let ids: Vec<i64> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM msgtext WHERE folder=?1 AND key=?2")?;
+            let rows = stmt.query_map(params![folder, key], |r| r.get::<_, i64>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        for id in ids {
+            Self::delete_msg(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert one message into the index without a folder scan (fast local
+    /// move path). Keeps the folder freshness marker matching the store.
+    pub(crate) fn insert_folder_message(
+        &mut self,
+        store: &Store,
+        folder: &str,
+        key: &str,
+        raw: &[u8],
+        flags: Flags,
+        date: i64,
+    ) -> StoreResult<()> {
+        let entry = Entry {
+            folder: folder.to_string(),
+            key: key.to_string(),
+            size: raw.len() as i64,
+            mtime: date,
+            flags: flags.0 as i64,
+        };
+        let tx = self.conn.transaction()?;
+        let ids: Vec<i64> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM msgtext WHERE folder=?1 AND key=?2")?;
+            let rows = stmt.query_map(params![folder, key], |r| r.get::<_, i64>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        for id in ids {
+            Self::delete_msg(&tx, id)?;
+        }
+        Self::insert_msg(&tx, store, &entry, raw)?;
+        if let Some((len, secs, nanos)) = store.gloda_fingerprint(folder) {
+            tx.execute(
+                "INSERT INTO gloda_state(folder, len, secs, nanos) VALUES(?1, ?2, ?3, ?4) \
+                 ON CONFLICT(folder) DO UPDATE SET len=excluded.len, secs=excluded.secs, nanos=excluded.nanos",
+                params![folder, len, secs, nanos],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Delete a folder's index entries and freshness marker (used when the
     /// folder itself is removed from the store).
     pub(crate) fn forget_folder(&mut self, folder: &str) -> StoreResult<()> {

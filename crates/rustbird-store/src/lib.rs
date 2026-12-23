@@ -27,6 +27,7 @@ use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
 use rusqlite::OptionalExtension;
 use rustbird_core::secure;
+use serde::{Deserialize, Serialize};
 use rustbird_core::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
@@ -718,6 +719,7 @@ fn rewrite_parquet_streaming(
     path: &Path,
     additions: &[StoredMessage],
     flag_updates: &[(String, Flags)],
+    remove_keys: &std::collections::HashSet<String>,
     store_key: &[u8; 32],
     key: Option<(&[u8; 32], EncryptionMode)>,
 ) -> StoreResult<()> {
@@ -767,7 +769,7 @@ fn rewrite_parquet_streaming(
                     _ => {}
                 }
             }
-            if k.is_empty() {
+            if k.is_empty() || remove_keys.contains(&k) {
                 continue;
             }
             let raw = decrypt_raw(store_key, &raw_enc)?;
@@ -2373,6 +2375,122 @@ struct FlagOverlayCache {
     map: Arc<FlagOverlayMap>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DeltaMessage {
+    key: String,
+    flags: u32,
+    date: i64,
+    raw_hex: String,
+}
+
+/// Small encrypted sidecar for logical moves/expunges on immutable Parquet
+/// archives: tombstones hide rows in the source folder and `added` carries
+/// moved rows for the destination until the next full rewrite bakes them in.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DeltaOverlayMap {
+    #[serde(default)]
+    removed: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    added: HashMap<String, Vec<DeltaMessage>>,
+}
+
+impl DeltaOverlayMap {
+    fn is_removed(&self, folder: &str, key: &str) -> bool {
+        self.removed
+            .get(folder)
+            .is_some_and(|keys| keys.iter().any(|k| k == key))
+    }
+
+    fn added_message(&self, folder: &str, key: &str) -> Option<&DeltaMessage> {
+        self.added
+            .get(folder)?
+            .iter()
+            .find(|m| m.key == key)
+    }
+
+    fn added_rows(&self, folder: &str) -> Vec<StoredMessage> {
+        self.added
+            .get(folder)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|m| {
+                        let raw = hex_decode_bytes(&m.raw_hex)?;
+                        Some(StoredMessage {
+                            key: m.key.clone(),
+                            flags: Flags(m.flags),
+                            date: m.date,
+                            raw,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn remove_key(&mut self, folder: &str, key: &str) {
+        if let Some(list) = self.added.get_mut(folder) {
+            list.retain(|m| m.key != key);
+            if list.is_empty() {
+                self.added.remove(folder);
+            }
+        }
+        if !self.is_removed(folder, key) {
+            self.removed
+                .entry(folder.to_string())
+                .or_default()
+                .push(key.to_string());
+        }
+    }
+
+    fn add_row(&mut self, folder: &str, row: StoredMessage) {
+        if let Some(list) = self.removed.get_mut(folder) {
+            list.retain(|k| k != &row.key);
+            if list.is_empty() {
+                self.removed.remove(folder);
+            }
+        }
+        let list = self.added.entry(folder.to_string()).or_default();
+        let entry = DeltaMessage {
+            key: row.key,
+            flags: row.flags.0,
+            date: row.date,
+            raw_hex: hex_encode(&row.raw),
+        };
+        if let Some(slot) = list.iter_mut().find(|m| m.key == entry.key) {
+            *slot = entry;
+        } else {
+            list.push(entry);
+        }
+    }
+
+    fn set_added_flags(&mut self, folder: &str, key: &str, flags: Flags) -> bool {
+        let Some(list) = self.added.get_mut(folder) else {
+            return false;
+        };
+        let Some(item) = list.iter_mut().find(|m| m.key == key) else {
+            return false;
+        };
+        item.flags = flags.0;
+        true
+    }
+
+    fn clear_folder(&mut self, folder: &str) {
+        self.removed.remove(folder);
+        self.added.remove(folder);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.removed.values().all(|v| v.is_empty()) && self.added.values().all(|v| v.is_empty())
+    }
+}
+
+#[derive(Debug, Default)]
+struct DeltaOverlayCache {
+    stamp: TagStamp,
+    loaded: bool,
+    map: Arc<DeltaOverlayMap>,
+}
+
 /// Cached decoded message for instant keyboard navigation. Bounded so a
 /// long reading session cannot retain an entire mailbox in memory.
 #[derive(Debug)]
@@ -2491,6 +2609,7 @@ pub struct Store {
     storage_format: Arc<AtomicU8>,
     tags: Arc<Mutex<TagCache>>,
     flag_overlay: Arc<Mutex<FlagOverlayCache>>,
+    delta_overlay: Arc<Mutex<DeltaOverlayCache>>,
     message_cache: Arc<Mutex<MessageCache>>,
     text_index: Arc<Mutex<TextIndexCache>>,
 }
@@ -2507,6 +2626,10 @@ pub const MESSAGE_TAGS_FILE: &str = "message-tags.json";
 /// writes; full folder rewrites and format conversions bake the current flags
 /// into the archive and clear the folder's entry.
 pub const MESSAGE_FLAGS_FILE: &str = "message-flags.json";
+
+/// Encrypted sidecar with logical moves/expunges pending on immutable
+/// Parquet folders; materialised by the next full folder rewrite.
+pub const MESSAGE_DELTA_FILE: &str = "message-delta.json";
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -2525,6 +2648,7 @@ impl Store {
             storage_format: Arc::new(AtomicU8::new(StorageFormat::ParquetDuckDb.code())),
             tags: Arc::new(Mutex::new(TagCache::default())),
             flag_overlay: Arc::new(Mutex::new(FlagOverlayCache::default())),
+            delta_overlay: Arc::new(Mutex::new(DeltaOverlayCache::default())),
             message_cache: Arc::new(Mutex::new(MessageCache::default())),
             text_index: Arc::new(Mutex::new(TextIndexCache::default())),
         }
@@ -2621,6 +2745,7 @@ impl Store {
                         Self::remove_folder_path(&b);
                     }
                     let _ = self.clear_flag_overlay(&folder);
+                    let _ = self.clear_delta_folder(&folder);
                 }
                 self.storage_format
                     .store(new_format.code(), Ordering::Relaxed);
@@ -2713,6 +2838,9 @@ impl Store {
             let store_key = self.current_key();
             let (overlay, _) = self.flag_overlay_snapshot();
             let overrides = overlay.get(folder);
+            let (delta, _) = self.delta_snapshot();
+            let removed = delta.removed.get(folder);
+            let mut stopped = false;
             let file = std::fs::File::open(&path)?;
             let reader = SerializedFileReader::new(file).map_err(pq_err)?;
             let iter = reader.get_row_iter(None).map_err(pq_err)?;
@@ -2738,6 +2866,9 @@ impl Store {
                 if key.is_empty() {
                     continue;
                 }
+                if removed.is_some_and(|keys| keys.iter().any(|k| k == &key)) {
+                    continue;
+                }
                 let mut flags = Flags::from_maildir(&flags_txt);
                 if let Some(ov) = overrides.and_then(|m| m.get(&key)) {
                     flags = *ov;
@@ -2748,7 +2879,15 @@ impl Store {
                     date,
                     raw,
                 })? {
+                    stopped = true;
                     break;
+                }
+            }
+            if !stopped {
+                for row in delta.added_rows(folder) {
+                    if !visit(row)? {
+                        break;
+                    }
                 }
             }
             return Ok(());
@@ -2996,6 +3135,7 @@ impl Store {
             StorageFormat::Cas => format_read_cas(path, &key, with_raw),
         }?;
         self.apply_flag_overlay_rows(folder, &mut rows);
+        self.apply_delta_rows(folder, &mut rows);
         Ok(rows)
     }
 
@@ -3084,9 +3224,10 @@ impl Store {
             }
         }
         self.clear_folder_caches(folder);
-        // The rewritten file above baked the current flags; drop any old
-        // overlay for this folder so it cannot shadow the new archive.
+        // The rewritten file above baked the current flags and delta rows;
+        // drop old sidecars so they cannot shadow the new archive.
         let _ = self.clear_flag_overlay(folder);
+        let _ = self.clear_delta_folder(folder);
         gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
         Ok(())
     }
@@ -3248,9 +3389,10 @@ impl Store {
                     *key = new_dek;
                 }
                 self.invalidate_all_cache();
-                // Every folder was rewritten with the current flag overlay
-                // baked in under the new DEK; the old-key sidecar is obsolete.
+                // Every folder was rewritten with the current flag and delta
+                // overlays baked in under the new DEK; old-key sidecars are obsolete.
                 self.clear_all_flag_overlays();
+                self.clear_all_delta();
                 for (_, backup) in &backups {
                     remove_disk_path(backup);
                 }
@@ -3584,6 +3726,121 @@ impl Store {
         let _ = std::fs::remove_file(self.flags_path());
         let mut c = self.flag_overlay.lock().unwrap_or_else(|p| p.into_inner());
         c.map = Arc::new(FlagOverlayMap::new());
+        c.stamp = None;
+        c.loaded = true;
+    }
+
+    // ------------------------------------------------------------ delta overlay
+
+    fn delta_path(&self) -> PathBuf {
+        self.root.join(MESSAGE_DELTA_FILE)
+    }
+
+    fn read_delta_file(&self) -> DeltaOverlayMap {
+        let path = self.delta_path();
+        let Ok(mut bytes) = std::fs::read(&path) else {
+            return DeltaOverlayMap::default();
+        };
+        if secure::is_vault_data(&bytes) {
+            if let Ok(plain) = secure::open_vault(&self.current_key(), &bytes) {
+                bytes = plain;
+            } else {
+                return DeltaOverlayMap::default();
+            }
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn delta_snapshot(&self) -> (Arc<DeltaOverlayMap>, TagStamp) {
+        let stamp = Self::file_stamp(&self.delta_path());
+        let mut c = self.delta_overlay.lock().unwrap_or_else(|p| p.into_inner());
+        if !c.loaded || c.stamp != stamp {
+            c.map = Arc::new(self.read_delta_file());
+            c.stamp = stamp;
+            c.loaded = true;
+        }
+        (Arc::clone(&c.map), c.stamp)
+    }
+
+    fn mutate_delta(
+        &self,
+        f: impl FnOnce(&mut DeltaOverlayMap),
+    ) -> StoreResult<()> {
+        let mut c = self.delta_overlay.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.read_delta_file();
+        f(&mut map);
+        map.removed.retain(|_, v| !v.is_empty());
+        map.added.retain(|_, v| !v.is_empty());
+        let path = self.delta_path();
+        if map.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            c.map = Arc::new(DeltaOverlayMap::default());
+            c.stamp = None;
+            c.loaded = true;
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.root)?;
+        let plain = serde_json::to_vec(&map).unwrap_or_default();
+        let sealed = secure::seal_vault(&self.current_key(), &plain)?;
+        write_atomic(&path, &sealed)?;
+        c.map = Arc::new(map);
+        c.stamp = Self::file_stamp(&path);
+        c.loaded = true;
+        Ok(())
+    }
+
+    fn delta_added_row(&self, folder: &str, key: &str) -> Option<StoredMessage> {
+        let (map, _) = self.delta_snapshot();
+        let m = map.added_message(folder, key)?;
+        let raw = hex_decode_bytes(&m.raw_hex)?;
+        Some(StoredMessage {
+            key: m.key.clone(),
+            flags: Flags(m.flags),
+            date: m.date,
+            raw,
+        })
+    }
+
+    fn delta_is_removed(&self, folder: &str, key: &str) -> bool {
+        self.delta_snapshot().0.is_removed(folder, key)
+    }
+
+    fn apply_delta_rows(&self, folder: &str, rows: &mut Vec<StoredMessage>) {
+        let (map, _) = self.delta_snapshot();
+        let removed = map.removed.get(folder);
+        if removed.is_some() || map.added.contains_key(folder) {
+            if let Some(removed) = removed {
+                rows.retain(|row| !removed.iter().any(|k| k == &row.key));
+            }
+            rows.extend(map.added_rows(folder));
+        }
+    }
+
+    fn apply_delta_metas(&self, folder: &str, metas: &mut Vec<MessageMeta>) {
+        let (map, _) = self.delta_snapshot();
+        if !map.removed.contains_key(folder) && !map.added.contains_key(folder) {
+            return;
+        }
+        if let Some(removed) = map.removed.get(folder) {
+            metas.retain(|meta| !removed.iter().any(|k| k == &meta.id));
+        }
+        for row in map.added_rows(folder) {
+            metas.push(self.meta_for_row(folder, &row));
+        }
+    }
+
+    fn clear_delta_folder(&self, folder: &str) -> StoreResult<()> {
+        let (map, _) = self.delta_snapshot();
+        if !map.removed.contains_key(folder) && !map.added.contains_key(folder) {
+            return Ok(());
+        }
+        self.mutate_delta(|map| map.clear_folder(folder))
+    }
+
+    fn clear_all_delta(&self) {
+        let _ = std::fs::remove_file(self.delta_path());
+        let mut c = self.delta_overlay.lock().unwrap_or_else(|p| p.into_inner());
+        c.map = Arc::new(DeltaOverlayMap::default());
         c.stamp = None;
         c.loaded = true;
     }
@@ -4105,6 +4362,7 @@ impl Store {
             return Err(StoreError::NotFound(format!("folder {}", name)));
         }
         let _ = self.clear_flag_overlay(name);
+        let _ = self.clear_delta_folder(name);
         let db_path = gloda::gloda_db_path(&self.root);
         if db_path.is_file() {
             if let Ok(mut g) = gloda::Gloda::open(&db_path) {
@@ -4119,18 +4377,56 @@ impl Store {
 
     /// Resolve a possibly-prefix id within a folder.
     pub fn resolve_id(&self, folder: &str, prefix: &str) -> StoreResult<String> {
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
         let mut prefix_hits: Vec<String> = Vec::new();
         let mut contains_hits: Vec<String> = Vec::new();
-        for row in self.read_rows(folder)? {
-            let k = row.key;
-            if k == prefix {
-                return Ok(k);
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) {
+            let fp = Self::fingerprint(&path)
+                .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
+            let index = self.parquet_index_for(folder, &path, &fp)?;
+            let (delta, _) = self.delta_snapshot();
+            let removed = delta.removed.get(folder);
+            let mut keys: Vec<String> = index
+                .keys()
+                .filter(|k| !removed.is_some_and(|r| r.iter().any(|x| x == *k)))
+                .cloned()
+                .collect();
+            if let Some(added) = delta.added.get(folder) {
+                for m in added {
+                    keys.push(m.key.clone());
+                }
             }
-            if k.starts_with(prefix) {
-                prefix_hits.push(k.clone());
+            keys.sort_unstable();
+            keys.dedup();
+            for k in keys {
+                if k == prefix {
+                    return Ok(k);
+                }
+                if k.starts_with(prefix) {
+                    prefix_hits.push(k.clone());
+                }
+                if k.contains(prefix) {
+                    contains_hits.push(k);
+                }
             }
-            if k.contains(prefix) {
-                contains_hits.push(k);
+        } else {
+            for row in self.read_rows(folder)? {
+                let k = row.key;
+                if k == prefix {
+                    return Ok(k);
+                }
+                if k.starts_with(prefix) {
+                    prefix_hits.push(k.clone());
+                }
+                if k.contains(prefix) {
+                    contains_hits.push(k);
+                }
             }
         }
         // Same-second keys share the timestamp prefix; a unique substring
@@ -4177,6 +4473,15 @@ impl Store {
                             *slot = *flags;
                         }
                     }
+                }
+                let (delta, _) = self.delta_snapshot();
+                if let Some(removed) = delta.removed.get(folder) {
+                    for key in removed {
+                        map.remove(key);
+                    }
+                }
+                for row in delta.added_rows(folder) {
+                    map.insert(row.key, row.flags);
                 }
                 let total = map.len();
                 let unread = map.values().filter(|f| f.is_unread()).count();
@@ -4264,9 +4569,25 @@ impl Store {
                 .get(folder)
                 .map(|m| m.iter().map(|(k, f)| (k.clone(), *f)).collect())
                 .unwrap_or_default();
-            rewrite_parquet_streaming(&path, &additions, &flag_updates, &key, wk)?;
+            let (delta, _) = self.delta_snapshot();
+            let remove_keys: std::collections::HashSet<String> = delta
+                .removed
+                .get(folder)
+                .map(|v| v.iter().cloned().collect())
+                .unwrap_or_default();
+            let mut all_additions = delta.added_rows(folder);
+            all_additions.extend(additions);
+            rewrite_parquet_streaming(
+                &path,
+                &all_additions,
+                &flag_updates,
+                &remove_keys,
+                &key,
+                wk,
+            )?;
             self.clear_folder_caches(folder);
             let _ = self.clear_flag_overlay(folder);
+            let _ = self.clear_delta_folder(folder);
             gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
             return Ok(keys);
         }
@@ -4358,6 +4679,7 @@ impl Store {
         };
         let mut out: Vec<MessageMeta> = if let Some(mut metas) = fast {
             self.apply_flag_overlay_metas(folder, &mut metas);
+            self.apply_delta_metas(folder, &mut metas);
             metas
         } else {
             let rows = self.read_rows_format_locked(folder, format, &path, true)?;
@@ -4455,6 +4777,19 @@ impl Store {
             let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
             self.resolve_folder(folder)?
         };
+        if let Some(row) = self.delta_added_row(folder, id) {
+            let mut m = rustbird_mime::parse_message_lazy_attachments(&row.raw);
+            m.tags = self.tags_of(&row.key);
+            m.id = row.key.clone();
+            m.folder = folder.to_string();
+            m.flags = row.flags;
+            m.size = row.raw.len() as u64;
+            m.internal_date = Some(row.date);
+            return Ok(m);
+        }
+        if self.delta_is_removed(folder, id) {
+            return Err(StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
         let fingerprint = Self::fingerprint_path(&path, format)
             .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
         let tag_stamp = self.tag_file_stamp();
@@ -4558,6 +4893,12 @@ impl Store {
             let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
             self.resolve_folder(folder)?
         };
+        if let Some(row) = self.delta_added_row(folder, id) {
+            return Ok(row.raw);
+        }
+        if self.delta_is_removed(folder, id) {
+            return Err(StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
         if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
@@ -4930,6 +5271,15 @@ impl Store {
                         }
                     }
                 }
+                let (delta, _) = self.delta_snapshot();
+                if let Some(removed) = delta.removed.get(folder) {
+                    for key in removed {
+                        map.remove(key);
+                    }
+                }
+                for row in delta.added_rows(folder) {
+                    map.insert(row.key, row.flags);
+                }
                 return Ok(map);
             }
         }
@@ -4950,12 +5300,27 @@ impl Store {
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
         ) {
-            if let Some(mut cols) = read_parquet_string_columns(&path, &["key", "message_id"])? {
+            let mut out = if let Some(mut cols) =
+                read_parquet_string_columns(&path, &["key", "message_id"])?
+            {
                 let mids = cols.pop().unwrap_or_default();
                 let keys = cols.pop().unwrap_or_default();
-                return Ok(keys.into_iter().zip(mids).collect());
+                keys.into_iter().zip(mids).collect::<Vec<_>>()
+            } else {
+                read_parquet_message_ids_stream(&path, &self.current_key())?
+            };
+            let (delta, _) = self.delta_snapshot();
+            if let Some(removed) = delta.removed.get(folder) {
+                out.retain(|(key, _)| !removed.iter().any(|k| k == key));
             }
-            return read_parquet_message_ids_stream(&path, &self.current_key());
+            for row in delta.added_rows(folder) {
+                let head_end = rustbird_mime::header_block_end(&row.raw).min(row.raw.len());
+                let mid = rustbird_mime::parse_message_meta(&row.raw[..head_end])
+                    .message_id
+                    .unwrap_or_default();
+                out.push((row.key, mid));
+            }
+            return Ok(out);
         }
         let rows = self.read_rows_format_locked(folder, format, &path, true)?;
         Ok(rows
@@ -4996,9 +5361,24 @@ impl Store {
             .get(folder)
             .map(|m| m.iter().map(|(k, f)| (k.clone(), *f)).collect())
             .unwrap_or_default();
-        rewrite_parquet_streaming(&path, &[], &flag_updates, &store_key, wk)?;
+        let (delta, _) = self.delta_snapshot();
+        let remove_keys: std::collections::HashSet<String> = delta
+            .removed
+            .get(folder)
+            .map(|v| v.iter().cloned().collect())
+            .unwrap_or_default();
+        let additions = delta.added_rows(folder);
+        rewrite_parquet_streaming(
+            &path,
+            &additions,
+            &flag_updates,
+            &remove_keys,
+            &store_key,
+            wk,
+        )?;
         self.clear_folder_caches(folder);
         let _ = self.clear_flag_overlay(folder);
+        let _ = self.clear_delta_folder(folder);
         gloda::invalidate_folder_state(&gloda::gloda_db_path(&self.root), folder);
         Ok(true)
     }
@@ -5018,6 +5398,30 @@ impl Store {
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
         ) && format == self.storage_format()
         {
+            if let Some(mut row) = self.delta_added_row(folder, id) {
+                let mut flags = row.flags;
+                f(&mut flags);
+                if flags != row.flags {
+                    row.flags = flags;
+                    let (res, _) = (self.mutate_delta(|map| {
+                        map.set_added_flags(folder, id, flags);
+                    }), ());
+                    res?;
+                    let change = [(id.to_string(), flags)];
+                    self.update_cached_meta_flags(folder, &change);
+                    self.update_cached_message_flags(folder, id, flags);
+                    let db_path = gloda::gloda_db_path(&self.root);
+                    if db_path.is_file() {
+                        if let Ok(mut g) = gloda::Gloda::open(&db_path) {
+                            let _ = g.update_folder_flags(self, folder, id, flags);
+                        }
+                    }
+                }
+                return Ok(flags);
+            }
+            if self.delta_is_removed(folder, id) {
+                return Err(StoreError::NotFound(format!("message {} in {}", id, folder)));
+            }
             // Read only this row's small flag/date columns; the raw bodies
             // are not touched, and the edit goes to the encrypted overlay
             // instead of rewriting the whole Parquet folder.
@@ -5252,6 +5656,68 @@ impl Store {
         if from == to {
             return Ok(());
         }
+        let (from_fmt, from_path, to_fmt, to_path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            let (ff, fp) = self.resolve_folder(from)?;
+            let (tf, tp) = self.resolve_folder(to)?;
+            (ff, fp, tf, tp)
+        };
+        let canonical = self.storage_format();
+        let fast_delta = matches!(
+            from_fmt,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && matches!(
+            to_fmt,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && from_fmt == canonical
+            && to_fmt == canonical;
+        if fast_delta {
+            let msg = if let Some(row) = self.delta_added_row(from, id) {
+                row
+            } else if self.delta_is_removed(from, id) {
+                return Err(StoreError::NotFound(format!("message {} in {}", id, from)));
+            } else {
+                let mut row = self
+                    .read_parquet_row_by_id(from, &from_path, id, true)?
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!("message {} in {}", id, from))
+                    })?;
+                if let Some(over) = self
+                    .flag_overlay_snapshot()
+                    .0
+                    .get(from)
+                    .and_then(|m| m.get(id))
+                    .copied()
+                {
+                    row.flags = over;
+                }
+                row
+            };
+            let raw_for_gloda = msg.raw.clone();
+            let flags = msg.flags;
+            let date = msg.date;
+            let key = id.to_string();
+            self.mutate_delta(|map| {
+                map.remove_key(from, &key);
+                map.add_row(to, msg);
+            })?;
+            self.clear_folder_caches(from);
+            self.clear_folder_caches(to);
+            let db = gloda::gloda_db_path(&self.root);
+            if db.is_file() {
+                if let Ok(mut g) = gloda::Gloda::open(&db) {
+                    let _ = g.remove_folder_message(from, &key);
+                    let _ = g.insert_folder_message(self, to, &key, &raw_for_gloda, flags, date);
+                }
+            }
+            self.record_op(OutboundOp::Move {
+                key,
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+            return Ok(());
+        }
+        let _ = to_path;
         let mut src_rows = self.read_rows(from)?;
         let pos = src_rows
             .iter()
@@ -5408,6 +5874,134 @@ impl Store {
         }
     }
 
+    /// Delete many messages (move to Trash, or expunge from Trash) using one
+    /// delta-overlay commit for Parquet folders instead of rewriting on each row.
+    pub fn delete_messages(&self, items: &[(String, String)]) -> StoreResult<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let canonical = self.storage_format();
+        let mut moves: Vec<(String, String, StoredMessage)> = Vec::new();
+        let mut expunges: Vec<(String, String)> = Vec::new();
+        let mut slow: Vec<(String, String)> = Vec::new();
+        for (folder, id) in items {
+            let (format, path) = {
+                let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+                self.resolve_folder(folder)?
+            };
+            let is_trash = special_folder(folder) == Some(SpecialFolder::Trash);
+            let fast = matches!(
+                format,
+                StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            ) && format == canonical;
+            if !fast {
+                slow.push((folder.clone(), id.clone()));
+                continue;
+            }
+            if is_trash {
+                let existed = self.delta_added_row(folder, id).is_some()
+                    || (!self.delta_is_removed(folder, id)
+                        && self
+                            .read_parquet_row_by_id(folder, &path, id, false)?
+                            .is_some());
+                if existed {
+                    expunges.push((folder.clone(), id.clone()));
+                }
+                continue;
+            }
+            let mut row = if let Some(row) = self.delta_added_row(folder, id) {
+                row
+            } else if self.delta_is_removed(folder, id) {
+                continue;
+            } else {
+                match self.read_parquet_row_by_id(folder, &path, id, true)? {
+                    Some(row) => row,
+                    None => continue,
+                }
+            };
+            if let Some(over) = self
+                .flag_overlay_snapshot()
+                .0
+                .get(folder)
+                .and_then(|m| m.get(id))
+                .copied()
+            {
+                row.flags = over;
+            }
+            let trash = sibling_special_folder(folder, FOLDER_TRASH);
+            if !self.folder_exists(&trash) {
+                let _ = self.create_folder(&trash);
+            }
+            moves.push((folder.clone(), trash, row));
+        }
+        let mut deleted: Vec<String> = Vec::new();
+        if !moves.is_empty() || !expunges.is_empty() {
+            let mut touched: HashSet<String> = HashSet::new();
+            self.mutate_delta(|map| {
+                for (folder, id) in &expunges {
+                    map.remove_key(folder, id);
+                }
+                for (from, to, row) in &moves {
+                    map.remove_key(from, &row.key);
+                    map.add_row(
+                        to,
+                        StoredMessage {
+                            key: row.key.clone(),
+                            flags: row.flags,
+                            date: row.date,
+                            raw: row.raw.clone(),
+                        },
+                    );
+                }
+            })?;
+            for (from, to, row) in &moves {
+                touched.insert(from.clone());
+                touched.insert(to.clone());
+                deleted.push(row.key.clone());
+            }
+            for (folder, id) in &expunges {
+                touched.insert(folder.clone());
+                deleted.push(id.clone());
+            }
+            for folder in &touched {
+                self.clear_folder_caches(folder);
+            }
+            let db = gloda::gloda_db_path(&self.root);
+            if db.is_file() {
+                if let Ok(mut g) = gloda::Gloda::open(&db) {
+                    for (folder, id) in &expunges {
+                        let _ = g.remove_folder_message(folder, id);
+                    }
+                    for (from, to, row) in &moves {
+                        let _ = g.remove_folder_message(from, &row.key);
+                        let _ = g.insert_folder_message(
+                            self, to, &row.key, &row.raw, row.flags, row.date,
+                        );
+                    }
+                }
+            }
+            for (_, id) in &expunges {
+                if self.tag_map().contains_key(id) {
+                    let _ = self.set_tags::<&str>(id, &[]);
+                }
+                self.record_op(OutboundOp::Delete { key: id.clone() });
+            }
+            for (from, to, row) in &moves {
+                self.record_op(OutboundOp::Move {
+                    key: row.key.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+            }
+        }
+        for (folder, id) in &slow {
+            if self.delete_message(folder, id).is_ok() {
+                deleted.push(id.clone());
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Remove a message for good and journal the deletion.
     pub fn expunge_message(&self, folder: &str, id: &str) -> StoreResult<()> {
         self.expunge_inner(folder, id, true)
@@ -5420,6 +6014,43 @@ impl Store {
     }
 
     fn expunge_inner(&self, folder: &str, id: &str, record: bool) -> StoreResult<()> {
+        let (format, path) = {
+            let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
+            self.resolve_folder(folder)?
+        };
+        if matches!(
+            format,
+            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+        ) && format == self.storage_format()
+        {
+            let existed = if self.delta_added_row(folder, id).is_some() {
+                true
+            } else if self.delta_is_removed(folder, id) {
+                false
+            } else {
+                self.read_parquet_row_by_id(folder, &path, id, false)?
+                    .is_some()
+            };
+            if !existed {
+                return Err(StoreError::NotFound(format!("message {} in {}", id, folder)));
+            }
+            let key = id.to_string();
+            self.mutate_delta(|map| map.remove_key(folder, &key))?;
+            self.clear_folder_caches(folder);
+            let db = gloda::gloda_db_path(&self.root);
+            if db.is_file() {
+                if let Ok(mut g) = gloda::Gloda::open(&db) {
+                    let _ = g.remove_folder_message(folder, &key);
+                }
+            }
+            if self.tag_map().contains_key(&key) {
+                let _ = self.set_tags::<&str>(&key, &[]);
+            }
+            if record {
+                self.record_op(OutboundOp::Delete { key });
+            }
+            return Ok(());
+        }
         let mut rows = self.read_rows(folder)?;
         let pos = rows
             .iter()
@@ -7395,6 +8026,74 @@ mod tests {
         let s5 = Store::new(&root);
         assert_eq!(s5.read_message("Inbox", &k4).unwrap().flags, f4);
         assert_eq!(s5.read_raw("Inbox", &k4).unwrap(), items[120].1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parquet_delete_messages_uses_delta_and_persists() {
+        let root = temp_root("delta-delete");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_storage_format(StorageFormat::ParquetDuckDb);
+        let raws = vec![
+            raw("delta one", "a@example.com"),
+            raw("delta two", "b@example.com"),
+            raw("delta three", "c@example.com"),
+        ];
+        let keys = s
+            .add_messages_raw(
+                "Inbox",
+                &raws.iter().map(|r| (r.clone(), Flags::SEEN)).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let inbox_path = root.join("Inbox.parquet");
+        let before = std::fs::read(&inbox_path).unwrap();
+        let del: Vec<(String, String)> = keys
+            .iter()
+            .take(2)
+            .map(|k| ("Inbox".to_string(), k.clone()))
+            .collect();
+        let deleted = s.delete_messages(&del).unwrap();
+        assert_eq!(deleted.len(), 2);
+        // The huge Parquet archive is untouched; the delta sidecar is sealed.
+        assert_eq!(std::fs::read(&inbox_path).unwrap(), before);
+        assert!(root.join(MESSAGE_DELTA_FILE).is_file());
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 1);
+        assert_eq!(s.list_messages("Trash").unwrap().len(), 2);
+        let s2 = Store::new(&root);
+        s2.init().unwrap();
+        s2.set_storage_format(StorageFormat::ParquetDuckDb);
+        assert_eq!(s2.list_messages("Inbox").unwrap().len(), 1);
+        assert_eq!(s2.list_messages("Trash").unwrap().len(), 2);
+        let moved_key = deleted[0].clone();
+        assert_eq!(
+            s2.read_message("Trash", &moved_key).unwrap().subject,
+            "delta one"
+        );
+        assert_eq!(
+            s2.search_folder("Trash", &SearchQuery::parse("delta one"))
+                .unwrap()
+                .len(),
+            1
+        );
+        // A full rewrite/conversion bakes the delta into the archive and clears it.
+        s2.convert_storage_format(StorageFormat::Mbox).unwrap();
+        assert!(!root.join(MESSAGE_DELTA_FILE).exists());
+        let s3 = Store::new(&root);
+        s3.init().unwrap();
+        s3.set_storage_format(StorageFormat::Mbox);
+        assert_eq!(s3.list_messages("Inbox").unwrap().len(), 1);
+        assert_eq!(s3.list_messages("Trash").unwrap().len(), 2);
+        assert_eq!(
+            s3.read_message("Trash", &moved_key).unwrap().subject,
+            "delta one"
+        );
+        let exp: Vec<(String, String)> = deleted
+            .iter()
+            .map(|k| ("Trash".to_string(), k.clone()))
+            .collect();
+        assert_eq!(s3.delete_messages(&exp).unwrap().len(), 2);
+        assert!(s3.list_messages("Trash").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
