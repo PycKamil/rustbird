@@ -25,6 +25,11 @@ trademark of the Mozilla Foundation, used only to describe compatibility and
 the sources credited in [NOTICE](NOTICE). Rustbird's MPL-2.0 license and
 notices are preserved in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
+## Download
+
+Windows x64 build: [Bloodbird 0.0.1 release](https://github.com/ruletz/bloodbird/releases/tag/v0.0.1)
+(`Bloodbird-0.0.1-windows-x64.zip`). Extract and run `bloodbird.exe`.
+
 ## Build and run
 
 Requires a stable Rust toolchain (Rust 1.92 tested). Internal crate and binary
