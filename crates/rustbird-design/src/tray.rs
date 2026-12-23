@@ -133,7 +133,7 @@ pub fn focus_existing_window() -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
-        let title: Vec<u16> = "Rustbird\0".encode_utf16().collect();
+        let title: Vec<u16> = "Bloodbird\0".encode_utf16().collect();
         let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
         if hwnd.is_null() {
             return false;
@@ -236,7 +236,7 @@ mod imp {
         let (tx, rx) = channel();
         let _ = TX.set(Mutex::new(tx));
         std::thread::Builder::new()
-            .name("rustbird-tray".into())
+            .name("bloodbird-tray".into())
             .spawn(|| unsafe { run_tray() })
             .ok()?;
         Some(rx)
@@ -244,8 +244,8 @@ mod imp {
 
     unsafe fn run_tray() {
         let hinstance = GetModuleHandleW(null());
-        let class_name = wide("RustbirdTrayWindow");
-        let window_title = wide("Rustbird");
+        let class_name = wide("BloodbirdTrayWindow");
+        let window_title = wide("Bloodbird");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(tray_wndproc),
@@ -282,7 +282,7 @@ mod imp {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = CALLBACK_MSG;
         nid.hIcon = icon;
-        let tip = wide("Rustbird");
+        let tip = wide("Bloodbird");
         for (dst, src) in nid.szTip.iter_mut().zip(tip.iter()) {
             *dst = *src;
         }
@@ -307,8 +307,8 @@ mod imp {
         if menu.is_null() {
             return;
         }
-        let open = wide("Open Rustbird");
-        let quit = wide("Quit Rustbird");
+        let open = wide("Open Bloodbird");
+        let quit = wide("Quit Bloodbird");
         AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
         AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
         let pos = GetMessagePos();

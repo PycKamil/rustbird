@@ -140,7 +140,7 @@ mod cmd {
 
 /// Key context of the main view; plain-key bindings (Delete) live here so
 /// a focused text field, a deeper context, always wins them.
-const MAIN_CONTEXT: &str = "Rustbird";
+const MAIN_CONTEXT: &str = "Bloodbird";
 
 /// Shortcuts follow Apple Mail. Bindings also label the menu items.
 fn bind_command_keys(cx: &mut App) {
@@ -192,18 +192,18 @@ fn app_menus(st: MenuState) -> Vec<gpui::Menu> {
     use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
     use gpui_kit::component::input as edit;
     vec![
-        Menu::new("Rustbird").items([
-            MenuItem::action("About Rustbird", cmd::About),
+        Menu::new("Bloodbird").items([
+            MenuItem::action("About Bloodbird", cmd::About),
             MenuItem::separator(),
             MenuItem::action("Settings…", cmd::OpenSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide Rustbird", cmd::HideApp),
+            MenuItem::action("Hide Bloodbird", cmd::HideApp),
             MenuItem::action("Hide Others", cmd::HideOthers),
             MenuItem::action("Show All", cmd::ShowAll),
             MenuItem::separator(),
-            MenuItem::action("Quit Rustbird", cmd::Quit),
+            MenuItem::action("Quit Bloodbird", cmd::Quit),
         ]),
         Menu::new("File").items([
             MenuItem::action("New Message", cmd::NewMessage),
@@ -5356,7 +5356,7 @@ impl RustbirdApp {
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
-                            .child("Welcome to Rustbird"),
+                            .child("Welcome to Bloodbird"),
                     )
                     .child(
                         div()
@@ -6629,7 +6629,7 @@ impl RustbirdApp {
             .child(
                 div().flex().flex_row().items_center().gap_3().px(px(10.0))
                     .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.muted).child(self.profile_dir.display().to_string()))
-                    .child(self.button("set-about", "About Rustbird…", BtnStyle::Quiet, true, cx, |app, _cx| {
+                    .child(self.button("set-about", "About Bloodbird…", BtnStyle::Quiet, true, cx, |app, _cx| {
                         app.show_settings = false;
                         app.show_about = true;
                     })),
@@ -6808,10 +6808,10 @@ impl RustbirdApp {
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.fg)
-                    .child("Rustbird"),
+                    .child("Bloodbird"),
             )
             .child(div().text_sm().text_color(p.muted).child(
-                "A mail client in Rust — an independent reimplementation of a desktop mail engine.",
+                "A Rustbird fork — a Thunderbird-style desktop mail client written in Rust.",
             ))
             .child(
                 div()
@@ -6825,7 +6825,7 @@ impl RustbirdApp {
                     .text_color(p.muted)
                     .child(format!("Accounts: {}", self.profile.accounts.len())),
             );
-        self.overlay_shell("About Rustbird", 440.0, 360.0, cx, body.into_any_element())
+        self.overlay_shell("About Bloodbird", 440.0, 360.0, cx, body.into_any_element())
     }
 }
 
@@ -6988,9 +6988,9 @@ fn sync_status_text(result: Result<(), String>, parts: &[String]) -> String {
 fn new_mail_notification(new_mail: &[(String, usize)]) -> (String, String) {
     let total: usize = new_mail.iter().map(|(_, n)| n).sum();
     let title = if total == 1 {
-        "Rustbird — 1 new message".to_string()
+        "Bloodbird — 1 new message".to_string()
     } else {
-        format!("Rustbird — {total} new messages")
+        format!("Bloodbird — {total} new messages")
     };
     let body = if new_mail.len() == 1 {
         new_mail[0].0.clone()
@@ -7318,9 +7318,9 @@ fn open_main_window(profile_dir: PathBuf, cx: &mut App, startup_rx: Option<Recei
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             // Wayland app_id / X11 WM_CLASS: matches the Linux desktop
             // entry (packaging/linux/org.rustbird.Rustbird.desktop).
-            app_id: Some("org.rustbird.Rustbird".into()),
+            app_id: Some("org.bloodbird.Bloodbird".into()),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(SharedString::from("Rustbird")),
+                title: Some(SharedString::from("Bloodbird")),
                 ..TitleBar::title_bar_options()
             }),
             ..TitleBar::window_options()
@@ -7599,18 +7599,18 @@ mod tests {
     #[test]
     fn new_mail_notification_text() {
         let (title, body) = new_mail_notification(&[("alice@gmail.com".to_string(), 3usize)]);
-        assert_eq!(title, "Rustbird — 3 new messages");
+        assert_eq!(title, "Bloodbird — 3 new messages");
         assert_eq!(body, "alice@gmail.com");
 
         let (title, body) = new_mail_notification(&[("a@x.com".to_string(), 1usize)]);
-        assert_eq!(title, "Rustbird — 1 new message");
+        assert_eq!(title, "Bloodbird — 1 new message");
         assert_eq!(body, "a@x.com");
 
         let (title, body) = new_mail_notification(&[
             ("a@x.com".to_string(), 2usize),
             ("b@y.com".to_string(), 1usize),
         ]);
-        assert_eq!(title, "Rustbird — 3 new messages");
+        assert_eq!(title, "Bloodbird — 3 new messages");
         assert_eq!(body, "a@x.com: 2 · b@y.com: 1");
     }
 }

@@ -1,8 +1,8 @@
 1 ICON "assets/icon.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,4,0,0
-PRODUCTVERSION 0,4,0,0
+FILEVERSION 0,0,1,0
+PRODUCTVERSION 0,0,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -10,13 +10,13 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "Rustbird"
-      VALUE "FileDescription", "Rustbird"
-      VALUE "FileVersion", "0.4.0"
-      VALUE "InternalName", "rustbird"
-      VALUE "OriginalFilename", "rustbird.exe"
-      VALUE "ProductName", "Rustbird"
-      VALUE "ProductVersion", "0.4.0"
+      VALUE "CompanyName", "Bloodbird"
+      VALUE "FileDescription", "Bloodbird"
+      VALUE "FileVersion", "0.0.1"
+      VALUE "InternalName", "bloodbird"
+      VALUE "OriginalFilename", "bloodbird.exe"
+      VALUE "ProductName", "Bloodbird"
+      VALUE "ProductVersion", "0.0.1"
     END
   END
   BLOCK "VarFileInfo"

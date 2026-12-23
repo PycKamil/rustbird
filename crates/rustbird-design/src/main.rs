@@ -2019,9 +2019,9 @@ impl DesignApp {
             cx,
             move || -> Option<(PathBuf, String, PathBuf)> {
                 let path = rfd::FileDialog::new()
-                    .set_title("Export Rustbird recovery key")
+                    .set_title("Export Bloodbird recovery key")
                     .set_file_name("rustbird-recovery-key.txt")
-                    .add_filter("Rustbird recovery key", &["txt", "key"])
+                    .add_filter("Bloodbird recovery key", &["txt", "key"])
                     .save_file()?;
                 match std::fs::write(&path, key_text.as_bytes()) {
                     Ok(()) => {
@@ -5887,10 +5887,10 @@ impl DesignApp {
                     .text_xl()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.fg)
-                    .child("Rustbird"),
+                    .child("Bloodbird"),
             )
             .child(div().text_sm().text_color(p.muted).child(
-                "A mail client in Rust - an independent reimplementation of a desktop mail engine.",
+                "A Rustbird fork - a Thunderbird-style desktop mail client written in Rust.",
             ))
             .child(
                 div()
@@ -5904,7 +5904,7 @@ impl DesignApp {
                     .text_color(p.muted)
                     .child(format!("Accounts: {}", self.profile.accounts.len())),
             );
-        self.overlay_shell("About Rustbird", 440.0, 360.0, cx, body.into_any_element())
+        self.overlay_shell("About Bloodbird", 440.0, 360.0, cx, body.into_any_element())
     }
 
     // ------------------------------------------------------------ UI helpers
@@ -6781,7 +6781,7 @@ pub fn open_main_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(SharedString::from("Rustbird")),
+                title: Some(SharedString::from("Bloodbird")),
                 ..TitleBar::title_bar_options()
             }),
             ..TitleBar::window_options()
@@ -6890,7 +6890,7 @@ fn main() {
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);
         // Stable identity for Windows toast notifications and their settings.
-        cx.set_app_identity("Rustbird.Mail", "Rustbird");
+        cx.set_app_identity("Bloodbird.Mail", "Bloodbird");
         cx.on_system_notification_response(|response, cx| {
             if response.tag.starts_with("rustbird-") {
                 tray::show_main_window();

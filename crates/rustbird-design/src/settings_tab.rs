@@ -945,7 +945,7 @@ impl DesignApp {
         let (tx, rx) = channel::<Option<PathBuf>>();
         thread::spawn(move || {
             let path = rfd::FileDialog::new()
-                .set_title("Choose a Rustbird backup to re-key")
+                .set_title("Choose a Bloodbird backup to re-key")
                 .pick_file();
             let _ = tx.send(path);
         });
@@ -1506,7 +1506,7 @@ impl DesignApp {
                     .child(self.toggle_row(
                         "set-tray",
                         "Minimize to tray",
-                        "Minimizing or closing the window keeps Rustbird running in the notification area. Restore it from the tray icon; quit from the tray menu or Ctrl+Q.",
+                        "Minimizing or closing the window keeps Bloodbird running in the notification area. Restore it from the tray icon; quit from the tray menu or Ctrl+Q.",
                         s.minimize_to_tray,
                         cx,
                         |app, _cx| {
@@ -2258,7 +2258,7 @@ impl DesignApp {
                                     ))
                                     .child(self.button(
                                         "set-about",
-                                        "About Rustbird",
+                                        "About Bloodbird",
                                         BtnStyle::Quiet,
                                         true,
                                         cx,
