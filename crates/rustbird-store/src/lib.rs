@@ -1349,6 +1349,89 @@ fn format_sqlite_update_flags(path: &Path, updates: &[(String, Flags)]) -> Store
     tx.commit()?;
     Ok(changed)
 }
+fn parse_folder_eml_name(name: &str) -> Option<(String, Flags, i64)> {
+    let stem = name.strip_suffix(".eml")?;
+    let mut parts = stem.rsplitn(3, '.');
+    let date_part = parts.next().unwrap_or("0");
+    let flags_part = parts.next().unwrap_or("");
+    let key_hex = parts.next().unwrap_or("");
+    let key_bytes = hex_decode_bytes(key_hex)?;
+    let key = String::from_utf8_lossy(&key_bytes).into_owned();
+    if key.is_empty() {
+        return None;
+    }
+    let flags = Flags::from_maildir(if flags_part == "_" { "" } else { flags_part });
+    let date = date_part.parse::<i64>().unwrap_or(0);
+    Some((key, flags, date))
+}
+
+fn read_folder_entry(
+    name: &str,
+    path: &Path,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> Option<StoreResult<StoredMessage>> {
+    let (key, flags, date) = parse_folder_eml_name(name)?;
+    let raw = if with_raw {
+        match std::fs::read(path) {
+            Ok(bytes) => match decrypt_raw(store_key, &bytes) {
+                Ok(raw) => raw,
+                Err(e) => return Some(Err(e)),
+            },
+            Err(e) => return Some(Err(e.into())),
+        }
+    } else {
+        Vec::new()
+    };
+    Some(Ok(StoredMessage {
+        key,
+        flags,
+        date,
+        raw,
+    }))
+}
+
+/// Read one message by key from a one-file-per-message folder without
+/// touching the other files. The key is hex-encoded as the filename prefix,
+/// so a directory scan only stats names and opens the matching file.
+fn format_read_folder_row(
+    path: &Path,
+    id: &str,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Option<StoredMessage>> {
+    if !path.is_dir() {
+        return Err(StoreError::NotFound(format!("folder {}", path.display())));
+    }
+    let prefix = format!("{}.", hex_encode(id.as_bytes()));
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) || !name.ends_with(".eml") {
+            continue;
+        }
+        let Some((key, flags, date)) = parse_folder_eml_name(&name) else {
+            continue;
+        };
+        if key != id {
+            continue;
+        }
+        let raw = if with_raw {
+            let bytes = std::fs::read(entry.path())?;
+            decrypt_raw(store_key, &bytes)?
+        } else {
+            Vec::new()
+        };
+        return Ok(Some(StoredMessage {
+            key,
+            flags,
+            date,
+            raw,
+        }));
+    }
+    Ok(None)
+}
+
 fn format_read_folder(
     path: &Path,
     store_key: &[u8; 32],
@@ -1363,34 +1446,47 @@ fn format_read_folder(
         .filter(|(name, p)| p.is_file() && name.ends_with(".eml"))
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = Vec::with_capacity(entries.len());
-    for (name, p) in entries {
-        let stem = name.strip_suffix(".eml").unwrap_or(&name);
-        let mut parts = stem.rsplitn(3, '.');
-        let date_part = parts.next().unwrap_or("0");
-        let flags_part = parts.next().unwrap_or("");
-        let key_hex = parts.next().unwrap_or("");
-        let Some(key_bytes) = hex_decode_bytes(key_hex) else {
-            continue;
-        };
-        let key = String::from_utf8_lossy(&key_bytes).into_owned();
-        if key.is_empty() {
-            continue;
+    if !with_raw || entries.len() < 32 {
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, p) in entries {
+            if let Some(row) = read_folder_entry(&name, &p, store_key, with_raw) {
+                out.push(row?);
+            }
         }
-        let flags = Flags::from_maildir(if flags_part == "_" { "" } else { flags_part });
-        let date = date_part.parse::<i64>().unwrap_or(0);
-        let raw = if with_raw {
-            let bytes = std::fs::read(&p)?;
-            decrypt_raw(store_key, &bytes)?
-        } else {
-            Vec::new()
-        };
-        out.push(StoredMessage {
-            key,
-            flags,
-            date,
-            raw,
-        });
+        return Ok(out);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 12)
+        .min(entries.len());
+    let chunk_size = entries.len().div_ceil(workers);
+    let mut collected: Vec<(usize, StoreResult<StoredMessage>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (ci, chunk) in entries.chunks(chunk_size).enumerate() {
+            let base = ci * chunk_size;
+            handles.push(scope.spawn(move || {
+                let mut rows = Vec::new();
+                for (j, (name, p)) in chunk.iter().enumerate() {
+                    if let Some(row) = read_folder_entry(name, p, store_key, with_raw) {
+                        rows.push((base + j, row));
+                    }
+                }
+                rows
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            if let Ok(rows) = handle.join() {
+                all.extend(rows);
+            }
+        }
+        all
+    });
+    collected.sort_by_key(|(idx, _)| *idx);
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, row) in collected {
+        out.push(row?);
     }
     Ok(out)
 }
@@ -1877,6 +1973,92 @@ fn format_read_cas(
         });
     }
     Ok(out)
+}
+
+/// Read one message by key from a CAS folder: walk the compact entry table
+/// to find its blob hash, then seek straight to that blob instead of
+/// decrypting and inflating every blob in the folder.
+fn format_read_cas_row(
+    path: &Path,
+    id: &str,
+    store_key: &[u8; 32],
+    with_raw: bool,
+) -> StoreResult<Option<StoredMessage>> {
+    let mut f = std::fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    cas_read_exact(&mut f, &mut magic)?;
+    if &magic != CAS_MAGIC {
+        return Err(StoreError::Invalid("not a CAS folder".into()));
+    }
+    let mut b4 = [0u8; 4];
+    cas_read_exact(&mut f, &mut b4)?;
+    let count = u32::from_le_bytes(b4) as usize;
+    cas_read_exact(&mut f, &mut b4)?;
+    let blob_count = u32::from_le_bytes(b4) as usize;
+    let mut target: Option<(Flags, i64, [u8; 32])> = None;
+    for _ in 0..count {
+        let mut b2 = [0u8; 2];
+        cas_read_exact(&mut f, &mut b2)?;
+        let key_len = u16::from_le_bytes(b2) as usize;
+        let mut key_bytes = vec![0u8; key_len];
+        cas_read_exact(&mut f, &mut key_bytes)?;
+        cas_read_exact(&mut f, &mut b4)?;
+        let flags = Flags(u32::from_le_bytes(b4));
+        let mut b8 = [0u8; 8];
+        cas_read_exact(&mut f, &mut b8)?;
+        let date = i64::from_le_bytes(b8);
+        let mut hash = [0u8; 32];
+        cas_read_exact(&mut f, &mut hash)?;
+        if target.is_none() && key_bytes == id.as_bytes() {
+            target = Some((flags, date, hash));
+        }
+    }
+    let Some((flags, date, target_hash)) = target else {
+        return Ok(None);
+    };
+    if !with_raw {
+        return Ok(Some(StoredMessage {
+            key: id.to_string(),
+            flags,
+            date,
+            raw: Vec::new(),
+        }));
+    }
+    let file_len = f.metadata()?.len();
+    for _ in 0..blob_count {
+        let mut hash = [0u8; 32];
+        cas_read_exact(&mut f, &mut hash)?;
+        let mut b8 = [0u8; 8];
+        cas_read_exact(&mut f, &mut b8)?;
+        let len = u64::from_le_bytes(b8);
+        if len > i64::MAX as u64 {
+            return Err(StoreError::Invalid("CAS blob is too large".into()));
+        }
+        let pos = f.stream_position()?;
+        if len > file_len.saturating_sub(pos) {
+            return Err(StoreError::Invalid("CAS folder is truncated".into()));
+        }
+        if hash == target_hash {
+            let mut stored = vec![0u8; len as usize];
+            cas_read_exact(&mut f, &mut stored)?;
+            let raw = cas_unpack_blob(&stored, store_key)?;
+            return Ok(Some(StoredMessage {
+                key: id.to_string(),
+                flags,
+                date,
+                raw,
+            }));
+        }
+        f.seek(SeekFrom::Current(len as i64))?;
+    }
+    // Match the full reader's behaviour for a damaged table: keep metadata
+    // and an empty body rather than failing the whole folder.
+    Ok(Some(StoredMessage {
+        key: id.to_string(),
+        flags,
+        date,
+        raw: Vec::new(),
+    }))
 }
 
 const THUNDERBIRD_STATE_FILE: &str = ".rustbird-thunderbird.json";
@@ -2745,38 +2927,34 @@ impl Store {
         if !path.is_dir() {
             return None;
         }
-        let mut entries: Vec<(String, std::fs::Metadata)> = Vec::new();
-        let rd = std::fs::read_dir(path).ok()?;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if let Ok(md) = p.metadata() {
-                if md.is_file() {
-                    entries.push((entry.file_name().to_string_lossy().into_owned(), md));
-                }
+        // Folder-format writes replace the whole directory atomically, so
+        // the directory mtime plus the sorted entry-name hash detect every
+        // store-visible change without stat'ing thousands of .eml files.
+        let md = std::fs::metadata(path).ok()?;
+        let (mut secs, mut nanos) = (0i64, 0u32);
+        if let Ok(t) = md.modified() {
+            if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                secs = d.as_secs() as i64;
+                nanos = d.subsec_nanos();
             }
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut names: Vec<String> = std::fs::read_dir(path)
+            .ok()?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".eml"))
+            .collect();
+        names.sort_unstable();
         let mut hash: u64 = 0xcbf29ce484222325;
-        let mut secs = 0i64;
-        let mut nanos = 0u32;
-        for (name, md) in &entries {
+        for name in &names {
             for &b in name.as_bytes() {
                 hash ^= b as u64;
                 hash = hash.wrapping_mul(0x100000001b3);
             }
-            hash ^= md.len();
+            hash ^= 0x1f;
             hash = hash.wrapping_mul(0x100000001b3);
-            if let Ok(t) = md.modified() {
-                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
-                    let s = d.as_secs() as i64;
-                    let n = d.subsec_nanos();
-                    if s > secs || (s == secs && n > nanos) {
-                        secs = s;
-                        nanos = n;
-                    }
-                }
-            }
         }
+        hash ^= names.len() as u64;
         Some(FolderFingerprint {
             len: hash,
             secs,
@@ -4288,7 +4466,7 @@ impl Store {
         {
             return Ok((*cached).clone());
         }
-        let row = if matches!(
+        let mut row = if matches!(
             format,
             StorageFormat::Parquet | StorageFormat::ParquetDuckDb
         ) {
@@ -4300,12 +4478,29 @@ impl Store {
         } else if format == StorageFormat::Mbox {
             self.read_mbox_row_by_id(folder, &path, id, true)?
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
+        } else if format == StorageFormat::Folder {
+            format_read_folder_row(&path, id, &self.current_key(), true)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
+        } else if format == StorageFormat::Cas {
+            format_read_cas_row(&path, id, &self.current_key(), true)?
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
         } else {
             let rows = self.read_rows(folder)?;
             rows.into_iter()
                 .find(|r| r.key == id)
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
         };
+        if matches!(format, StorageFormat::Folder | StorageFormat::Cas) {
+            if let Some(over) = self
+                .flag_overlay_snapshot()
+                .0
+                .get(folder)
+                .and_then(|m| m.get(id))
+                .copied()
+            {
+                row.flags = over;
+            }
+        }
         let mut m = rustbird_mime::parse_message_lazy_attachments(&row.raw);
         m.tags = self.tags_of(&row.key);
         m.id = row.key.clone();
@@ -4380,6 +4575,16 @@ impl Store {
         if format == StorageFormat::Mbox {
             return self
                 .read_mbox_row_by_id(folder, &path, id, true)?
+                .map(|r| r.raw)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
+        if format == StorageFormat::Folder {
+            return format_read_folder_row(&path, id, &self.current_key(), true)?
+                .map(|r| r.raw)
+                .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
+        }
+        if format == StorageFormat::Cas {
+            return format_read_cas_row(&path, id, &self.current_key(), true)?
                 .map(|r| r.raw)
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)));
         }
