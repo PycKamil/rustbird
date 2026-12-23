@@ -919,25 +919,31 @@ pub fn map_remote_folders(remote: &[(String, String)]) -> Vec<(String, String)> 
         .collect()
 }
 
-/// Profile directory resolution: explicit > $RUSTBIRD_HOME > ~/.rustbird.
+/// Profile directory resolution: explicit > $BLOODBIRD_HOME > $RUSTBIRD_HOME >
+/// %APPDATA%\Bloodbird (Windows) or ~/.bloodbird.
 pub fn resolve_profile_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
+    }
+    if let Ok(p) = std::env::var("BLOODBIRD_HOME") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
     }
     if let Ok(p) = std::env::var("RUSTBIRD_HOME") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
     }
-    // Windows rarely sets HOME: use %APPDATA%\Rustbird (roaming
+    // Windows rarely sets HOME: use %APPDATA%\Bloodbird (roaming
     // profile data, like Thunderbird's %APPDATA%\Thunderbird).
     #[cfg(windows)]
     if let Some(a) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
-        return PathBuf::from(a).join("Rustbird");
+        return PathBuf::from(a).join("Bloodbird");
     }
     match std::env::var_os("HOME") {
-        Some(h) => PathBuf::from(h).join(".rustbird"),
-        None => PathBuf::from(".rustbird"),
+        Some(h) => PathBuf::from(h).join(".bloodbird"),
+        None => PathBuf::from(".bloodbird"),
     }
 }
 

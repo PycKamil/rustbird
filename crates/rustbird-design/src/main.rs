@@ -180,7 +180,10 @@ pub fn spawn_startup_load(
 ) -> Receiver<StartupData> {
     let (tx, rx) = channel();
     thread::spawn(move || {
-        let migration = store.migrate_thunderbird().unwrap_or_default();
+        // Importing a Thunderbird profile used to happen automatically on first
+        // start and could leave an account-less flat folder tree. Keep the
+        // explicit Settings -> Import Thunderbird action instead.
+        let migration = ThunderbirdMigration::default();
         let names = store.list_folders().unwrap_or_default();
         let folder = if !folder.is_empty() && names.iter().any(|n| n == &folder) {
             folder
@@ -6847,7 +6850,7 @@ fn main() {
         .create(true)
         .write(true)
         .truncate(false)
-        .open(profile_dir.join(".rustbird-instance.lock"))
+        .open(profile_dir.join(".bloodbird-instance.lock"))
     {
         Ok(f) => match f.try_lock() {
             Ok(()) => Some(f),
