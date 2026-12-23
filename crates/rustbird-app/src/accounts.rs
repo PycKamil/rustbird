@@ -407,13 +407,13 @@ pub fn oauth_guide(profile_dir: &Path, provider: OAuthProvider) -> (bool, Vec<St
             "1. Create a Google Cloud OAuth client (Desktop app) and enable Gmail API.".into(),
             "2. Put GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_SECRET in <profile>/.env or the env.".into(),
             "3. Click Sign in with Google (or Add Gmail) and approve access in the browser.".into(),
-            "4. Rustbird stores the refresh token in the encrypted profile and syncs immediately.".into(),
+            "4. Bloodbird stores the refresh token in the encrypted profile and syncs immediately.".into(),
         ],
         OAuthProvider::Microsoft => vec![
             "1. Register an Entra ID app with public client / loopback redirect and Mail IMAP/POP/SMTP scopes.".into(),
             "2. Set MICROSOFT_OAUTH_CLIENT_ID in <profile>/.env or use a build with RUSTBIRD_MICROSOFT_CLIENT_ID.".into(),
             "3. Click Sign in with Microsoft (or Add Outlook); no client secret is needed.".into(),
-            "4. Rustbird stores the rotated refresh token and syncs immediately.".into(),
+            "4. Bloodbird stores the rotated refresh token and syncs immediately.".into(),
         ],
     };
     (ready, steps)

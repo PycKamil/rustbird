@@ -569,7 +569,7 @@ pub fn backup_open(text: &str, passphrase: Option<&str>) -> Result<serde_json::V
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("not valid JSON ({})", e))?;
     if v.get("format").and_then(|x| x.as_str()) != Some(BACKUP_FORMAT) {
-        return Err("not a Rustbird backup file".into());
+        return Err("not a Bloodbird backup file".into());
     }
     let version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
     if version != 3 && version != 4 && version != 5 {
@@ -617,16 +617,16 @@ pub fn backup_open(text: &str, passphrase: Option<&str>) -> Result<serde_json::V
             })?;
         let key = key.strip_prefix("rustbird-key:").unwrap_or(key).trim();
         if key.len() != 64 {
-            return Err("the separate key is not a valid Rustbird key".into());
+            return Err("the separate key is not a valid Bloodbird key".into());
         }
         let mut out = [0u8; 32];
         for (i, slot) in out.iter_mut().enumerate() {
             let hi = (key.as_bytes()[i * 2] as char)
                 .to_digit(16)
-                .ok_or_else(|| "the separate key is not a valid Rustbird key".to_string())?;
+                .ok_or_else(|| "the separate key is not a valid Bloodbird key".to_string())?;
             let lo = (key.as_bytes()[i * 2 + 1] as char)
                 .to_digit(16)
-                .ok_or_else(|| "the separate key is not a valid Rustbird key".to_string())?;
+                .ok_or_else(|| "the separate key is not a valid Bloodbird key".to_string())?;
             *slot = (hi * 16 + lo) as u8;
         }
         out

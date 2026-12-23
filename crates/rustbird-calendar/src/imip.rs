@@ -170,7 +170,7 @@ pub fn build_reply(
     let mut lines: Vec<String> = vec![
         "BEGIN:VCALENDAR".into(),
         "VERSION:2.0".into(),
-        "PRODID:-//Rustbird//Calendar//EN".into(),
+        "PRODID:-//Bloodbird//Calendar//EN".into(),
         "METHOD:REPLY".into(),
         "BEGIN:VEVENT".into(),
         format!("UID:{}", inv.uid),

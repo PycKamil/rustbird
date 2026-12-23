@@ -242,7 +242,7 @@ impl Ctx {
 }
 
 const HELP: &str = "\
-Rustbird — mail client (independent Rust mail engine)
+Bloodbird — mail client (Rustbird fork)
 
 USAGE:
   rustbird [--profile DIR] [--json] <command> [args]
@@ -257,7 +257,7 @@ PROFILE / ACCOUNTS
       [--password-keychain ACCT]    store password in the OS keychain under ACCT
                                     (from --password-env / --password / --password-stdin)
       [--oauth-client-id ID --oauth-client-secret-env VAR]   XOAUTH2 (Gmail); no client
-                                    ships with Rustbird — ID/secret come from the env
+                                    ships with Bloodbird — ID/secret come from the env
                                     (GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_SECRET, or
                                     <profile>/.env; see .env.example)
       [--oauth-provider google|microsoft]   default: guessed from the host;
@@ -400,7 +400,7 @@ fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
             ctx.load_profile().save(&ctx.profile_dir)?;
             let _ = AddressBook::load(&ctx.profile_dir).save(&ctx.profile_dir);
             ctx.out(&format!(
-                "initialized Rustbird profile at {}",
+                "initialized Bloodbird profile at {}",
                 ctx.profile_dir.display()
             ));
             Ok(())
@@ -530,7 +530,7 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             // OAuth2 (e.g. Gmail): --oauth-client-id + --oauth-client-secret-env
             // apply to every server of this account.
             if args.has("oauth-builtin") {
-                return Err(usage_err("--oauth-builtin no longer exists: Rustbird ships no OAuth client. Use --oauth-client-id ID --oauth-client-secret-env VAR with your own Google Desktop OAuth client (env / <profile>/.env; see .env.example)"));
+                return Err(usage_err("--oauth-builtin no longer exists: Bloodbird ships no OAuth client. Use --oauth-client-id ID --oauth-client-secret-env VAR with your own Google Desktop OAuth client (env / <profile>/.env; see .env.example)"));
             }
             if let Some(cid) = args.opt("oauth-client-id") {
                 let provider = match args.opt("oauth-provider") {

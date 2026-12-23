@@ -836,7 +836,7 @@ fn build_ics_full(name: &str, events: &[CalendarEvent], tasks: &[CalendarTask]) 
     let mut lines: Vec<String> = vec![
         "BEGIN:VCALENDAR".into(),
         "VERSION:2.0".into(),
-        "PRODID:-//Rustbird//Calendar//EN".into(),
+        "PRODID:-//Bloodbird//Calendar//EN".into(),
         "CALSCALE:GREGORIAN".into(),
         format!("X-WR-CALNAME:{}", escape(name)),
     ];

@@ -129,7 +129,7 @@ pub(crate) fn tool_defs() -> Value {
     json!([
         {
             "name": "list_accounts",
-            "description": "List configured Rustbird accounts (id, name, email only; no secrets).",
+            "description": "List configured Bloodbird accounts (id, name, email only; no secrets).",
             "inputSchema": { "type": "object", "properties": {} },
         },
         {

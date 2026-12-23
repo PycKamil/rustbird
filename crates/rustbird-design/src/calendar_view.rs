@@ -615,7 +615,7 @@ impl DesignApp {
                             } else {
                                 format!("{} — {}", ev.summary, when)
                             };
-                            due.push((key, "Rustbird — Reminder".to_string(), body));
+                            due.push((key, "Bloodbird — Reminder".to_string(), body));
                         }
                     }
                 }

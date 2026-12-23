@@ -758,8 +758,8 @@ fn bind_loopback() -> Result<(Vec<TcpListener>, u16), String> {
     Ok((listeners, port))
 }
 
-const SIGNIN_OK_PAGE: &str = "<html><body><h2>Rustbird signed in</h2><p>You can close this tab and return to Rustbird.</p></body></html>";
-const SIGNIN_FAIL_PAGE: &str = "<html><body><h2>Rustbird sign-in failed</h2><p>Return to Rustbird for details.</p></body></html>";
+const SIGNIN_OK_PAGE: &str = "<html><body><h2>Bloodbird signed in</h2><p>You can close this tab and return to Bloodbird.</p></body></html>";
+const SIGNIN_FAIL_PAGE: &str = "<html><body><h2>Bloodbird sign-in failed</h2><p>Return to Bloodbird for details.</p></body></html>";
 
 /// Wait for the provider's redirect and return its query string.
 /// Connections that carry neither `code` nor `error` (favicon fetches,
@@ -984,7 +984,7 @@ mod tests {
         let query = wait_for_redirect(&listeners, Duration::from_secs(10)).unwrap();
         let (stray, real) = client.join().unwrap();
         assert!(stray.starts_with("HTTP/1.1 404"), "{}", stray);
-        assert!(real.contains("Rustbird signed in"), "{}", real);
+        assert!(real.contains("Bloodbird signed in"), "{}", real);
         assert_eq!(query_param(&query, "code").as_deref(), Some("abc/def"));
     }
 

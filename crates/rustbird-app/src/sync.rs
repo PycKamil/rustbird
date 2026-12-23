@@ -150,7 +150,7 @@ pub(crate) fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<Ac
     match f.try_lock() {
         Ok(()) => Ok(AccountLock(f)),
         Err(TryLockError::WouldBlock) => Err(AppError::Locked(format!(
-            "account {} is already being synced by another Rustbird process",
+            "account {} is already being synced by another Bloodbird process",
             account_id
         ))),
         Err(TryLockError::Error(e)) => Err(AppError::Io(e)),

@@ -904,7 +904,7 @@ impl RustbirdApp {
         )));
         if f.use_oauth {
             let desc = format!(
-                "Sign in with {} in your browser. Your password never reaches Rustbird.",
+                "Sign in with {} in your browser. Your password never reaches Bloodbird.",
                 provider
             );
             signin = if editing {
@@ -932,7 +932,7 @@ impl RustbirdApp {
             } else if f.saved_keychain.is_some() {
                 "Saved in the system keychain. Leave blank to keep it.".to_string()
             } else {
-                "Saved in the system keychain, never in Rustbird’s files.".to_string()
+                "Saved in the system keychain, never in Bloodbird’s files.".to_string()
             };
             signin = signin.child(text_field(
                 "Password",
@@ -1111,7 +1111,7 @@ impl RustbirdApp {
             .p_5()
             .text_sm()
             .text_color(p.muted)
-            .child("Rustbird stops syncing and sending from this account. Messages already downloaded stay on this computer, and nothing is deleted from the server.");
+            .child("Bloodbird stops syncing and sending from this account. Messages already downloaded stay on this computer, and nothing is deleted from the server.");
         let footer = div()
             .flex()
             .flex_row()
