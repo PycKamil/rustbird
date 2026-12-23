@@ -69,5 +69,9 @@ icon and metadata. On Linux the GPUI/keyring system libraries are required
 - Bloodbird repository: https://github.com/ruletz/bloodbird
 - Bloodbird keeps upstream's internal `rustbird` crate, binary and
   `.rustbird-key` profile names so existing Rustbird profiles remain readable.
+- The default profile is `%APPDATA%\Bloodbird` on Windows and `~/.bloodbird`
+  on Unix; override it with `BLOODBIRD_HOME` (or `RUSTBIRD_HOME`). Automatic
+  Thunderbird migration on first launch is off; use **Settings → Backup →
+  Import Thunderbird** explicitly.
 - User-facing branding, window titles, tray labels, About text and Windows
   version metadata use **Bloodbird 0.0.1**.

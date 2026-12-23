@@ -517,8 +517,9 @@ impl DesignApp {
         if title.is_empty() {
             return;
         }
-        let due_day = if self.task_due.trim().is_empty() {
-            self.cal_selected_day
+        // `parse_ymd` and the calendar grid both use epoch seconds.
+        let due_ts = if self.task_due.trim().is_empty() {
+            self.cal_selected_day * 86400
         } else {
             match parse_ymd(self.task_due.trim()) {
                 Some(d) => d,
@@ -535,14 +536,14 @@ impl DesignApp {
         }
         let uid = format!(
             "rustbird-task-{}-{}",
-            due_day * 86400,
+            due_ts,
             rustbird_calendar::slugify(&title)
         );
         let task = CalendarTask {
             uid: uid.clone(),
             summary: title.clone(),
             description: String::new(),
-            due: Some(due_day * 86400),
+            due: Some(due_ts),
             all_day: true,
             completed: false,
             priority: None,
