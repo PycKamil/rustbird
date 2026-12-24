@@ -1907,6 +1907,8 @@ impl DesignApp {
         if targets.is_empty() {
             return;
         }
+        let visible_before = self.visible_message_ids();
+        let primary_before = self.selected_id.clone();
         let count = targets.len();
         let mut ok_ids: Vec<String> = Vec::new();
         let mut last_err: Option<String> = None;
@@ -2024,7 +2026,34 @@ impl DesignApp {
                     .as_ref()
                     .is_some_and(|id| done.contains(id.as_str()))
                 {
-                    self.selected_id = self.metas.first().map(|m| m.id.clone());
+                    // Advance to the next visible row in place (or the previous
+                    // one when deleting the tail) so repeated Delete keeps
+                    // walking through the list instead of jumping to the top.
+                    let remaining: HashSet<&str> =
+                        self.metas.iter().map(|m| m.id.as_str()).collect();
+                    let anchor_pos = primary_before
+                        .as_ref()
+                        .and_then(|id| visible_before.iter().position(|x| x == id));
+                    let mut next_id: Option<String> = None;
+                    if let Some(pos) = anchor_pos {
+                        next_id = visible_before[pos + 1..]
+                            .iter()
+                            .find(|id| {
+                                !done.contains(id.as_str()) && remaining.contains(id.as_str())
+                            })
+                            .cloned();
+                        if next_id.is_none() {
+                            next_id = visible_before[..pos]
+                                .iter()
+                                .rev()
+                                .find(|id| {
+                                    !done.contains(id.as_str()) && remaining.contains(id.as_str())
+                                })
+                                .cloned();
+                        }
+                    }
+                    self.selected_id =
+                        next_id.or_else(|| self.metas.first().map(|m| m.id.clone()));
                     self.message = None;
                     self.reading_cache = None;
                     if self.selected_id.is_some() {
