@@ -2417,10 +2417,11 @@ impl DesignApp {
         let actions = div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap_1()
             .flex_none()
+            .h(px(34.0))
+            .overflow_hidden()
             .child(
                 self.icon_button("rp-reply", KitIcon::Reply, "Reply", true, cx, |app, cx| {
                     app.compose_reply(false, cx)
@@ -3000,6 +3001,9 @@ impl DesignApp {
                     .px(px(20.0))
                     .pt(px(18.0))
                     .pb(px(12.0))
+                    .h(px(176.0))
+                    .flex_none()
+                    .overflow_hidden()
                     .border_b_1()
                     .border_color(p.border)
                     .child(
@@ -3007,6 +3011,9 @@ impl DesignApp {
                             .id("reading-subject")
                             .w_full()
                             .min_w_0()
+                            .h(px(48.0))
+                            .flex_none()
+                            .overflow_hidden()
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|app, ev: &MouseDownEvent, _w, cx| {
@@ -3028,6 +3035,9 @@ impl DesignApp {
                             .flex_row()
                             .items_center()
                             .gap_3()
+                            .h(px(40.0))
+                            .flex_none()
+                            .overflow_hidden()
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|app, ev: &MouseDownEvent, _w, cx| {

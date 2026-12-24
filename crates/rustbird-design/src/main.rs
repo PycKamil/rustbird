@@ -2054,10 +2054,13 @@ impl DesignApp {
                     }
                     self.selected_id =
                         next_id.or_else(|| self.metas.first().map(|m| m.id.clone()));
-                    self.message = None;
-                    self.reading_cache = None;
                     if self.selected_id.is_some() {
+                        // Keep the current reading pane (and its buttons in
+                        // place) until the next message arrives asynchronously.
                         self.load_selected_async(cx);
+                    } else {
+                        self.message = None;
+                        self.reading_cache = None;
                     }
                 }
                 if missing_folder {
