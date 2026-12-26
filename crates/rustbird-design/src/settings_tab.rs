@@ -1945,13 +1945,13 @@ impl DesignApp {
                                 },
                             ))
                             .child(self.storage_option(
-                                "storage-parquet-duckdb",
-                                "Parquet + DuckDB (SQL-queryable, saves disk space)",
+                                "storage-parquet-zeroduck",
+                                "Parquet + ZeroDuck (SQL-queryable, saves disk space)",
                                 "",
-                                storage_format == StorageFormat::ParquetDuckDb,
+                                storage_format == StorageFormat::ParquetZeroDuck,
                                 cx,
                                 |app, cx| {
-                                    app.change_storage_format(StorageFormat::ParquetDuckDb, cx);
+                                    app.change_storage_format(StorageFormat::ParquetZeroDuck, cx);
                                 },
                             ))
                             .child(self.storage_option(

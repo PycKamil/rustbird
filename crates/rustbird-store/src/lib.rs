@@ -80,7 +80,7 @@ const PARQUET_SCHEMA: &str = "message mail {
   REQUIRED BINARY raw;
 }";
 
-const PARQUET_DUCKDB_SCHEMA: &str = "message mail {
+const PARQUET_ZERODUCK_SCHEMA: &str = "message mail {
   REQUIRED BINARY key;
   REQUIRED BINARY flags;
   REQUIRED INT64 date;
@@ -243,10 +243,21 @@ pub enum StorageFormat {
     #[serde(alias = "sqlite")]
     Sqlite,
     /// Parquet with parsed header columns (subject/from/to/cc/message id)
-    /// so DuckDB can run SQL analytics over mail without decoding raw rows.
+    /// so analytical Parquet readers such as ZeroDuck can run SQL over mail
+    /// without decoding raw rows.
     #[default]
-    #[serde(alias = "parquet-duckdb", alias = "duckdb", alias = "duckdb-parquet")]
-    ParquetDuckDb,
+    #[serde(
+        alias = "ParquetDuckDb",
+        alias = "parquet-duckdb",
+        alias = "parquet+duckdb",
+        alias = "duckdb",
+        alias = "duckdb-parquet",
+        alias = "parquet-zeroduck",
+        alias = "parquet+zeroduck",
+        alias = "zeroduck",
+        alias = "zeroduck-parquet"
+    )]
+    ParquetZeroDuck,
     /// Content-addressed, losslessly compressed blob file per folder:
     /// identical messages share one compressed blob.
     #[serde(
@@ -264,7 +275,7 @@ impl StorageFormat {
             StorageFormat::Folder => 1,
             StorageFormat::Mbox => 2,
             StorageFormat::Sqlite => 3,
-            StorageFormat::ParquetDuckDb => 4,
+            StorageFormat::ParquetZeroDuck => 4,
             StorageFormat::Cas => 5,
         }
     }
@@ -275,7 +286,7 @@ impl StorageFormat {
             2 => StorageFormat::Mbox,
             3 => StorageFormat::Sqlite,
             5 => StorageFormat::Cas,
-            _ => StorageFormat::ParquetDuckDb,
+            _ => StorageFormat::ParquetZeroDuck,
         }
     }
 }
@@ -528,7 +539,7 @@ pub(crate) struct StoredMessage {
     pub(crate) raw: Vec<u8>,
 }
 
-type DuckMeta = (
+type ZeroDuckMeta = (
     Vec<String>,
     Vec<String>,
     Vec<String>,
@@ -542,11 +553,11 @@ fn write_parquet(
     path: &Path,
     rows: &[StoredMessage],
     key: Option<(&[u8; 32], EncryptionMode)>,
-    duckdb: bool,
+    zeroduck: bool,
 ) -> StoreResult<()> {
     let schema = Arc::new(
-        parse_message_type(if duckdb {
-            PARQUET_DUCKDB_SCHEMA
+        parse_message_type(if zeroduck {
+            PARQUET_ZERODUCK_SCHEMA
         } else {
             PARQUET_SCHEMA
         })
@@ -562,7 +573,7 @@ fn write_parquet(
         let file = std::fs::File::create(&tmp)?;
         let mut writer = SerializedFileWriter::new(file, schema, props).map_err(pq_err)?;
         for chunk in rows.chunks(PARQUET_ROW_GROUP_ROWS) {
-            write_parquet_row_group(&mut writer, chunk, key, duckdb)?;
+            write_parquet_row_group(&mut writer, chunk, key, zeroduck)?;
         }
         writer.close().map_err(pq_err)?;
         Ok(())
@@ -582,12 +593,12 @@ fn write_parquet_row_group(
     writer: &mut SerializedFileWriter<std::fs::File>,
     rows: &[StoredMessage],
     key: Option<(&[u8; 32], EncryptionMode)>,
-    duckdb: bool,
+    zeroduck: bool,
 ) -> StoreResult<()> {
     if !rows.is_empty() {
-        // Parse headers once for the optional DuckDB metadata columns;
+        // Parse headers once for the optional ZeroDuck metadata columns;
         // each column below reuses the precomputed values.
-        let duck_meta: Option<DuckMeta> = if duckdb {
+        let zeroduck_meta: Option<ZeroDuckMeta> = if zeroduck {
             let mut subjects = Vec::with_capacity(rows.len());
             let mut froms = Vec::with_capacity(rows.len());
             let mut tos = Vec::with_capacity(rows.len());
@@ -664,9 +675,9 @@ fn write_parquet_row_group(
                     }
                 }
                 4..=8 => {
-                    let Some((subjects, froms, tos, ccs, mids, _)) = duck_meta.as_ref() else {
+                    let Some((subjects, froms, tos, ccs, mids, _)) = zeroduck_meta.as_ref() else {
                         return Err(StoreError::Invalid(
-                            "parquet duckdb metadata missing".into(),
+                            "parquet zeroduck metadata missing".into(),
                         ));
                     };
                     let strings: &Vec<String> = match col_idx {
@@ -686,14 +697,14 @@ fn write_parquet_row_group(
                         }
                         _ => {
                             return Err(StoreError::Invalid(
-                                "parquet duckdb metadata column type".into(),
+                                "parquet zeroduck metadata column type".into(),
                             ))
                         }
                     }
                 }
                 _ => {
-                    let Some((_, _, _, _, _, dates)) = duck_meta.as_ref() else {
-                        return Err(StoreError::Invalid("parquet duckdb date missing".into()));
+                    let Some((_, _, _, _, _, dates)) = zeroduck_meta.as_ref() else {
+                        return Err(StoreError::Invalid("parquet zeroduck date missing".into()));
                     };
                     match col.untyped() {
                         ColumnWriter::Int64ColumnWriter(w) => {
@@ -701,7 +712,7 @@ fn write_parquet_row_group(
                         }
                         _ => {
                             return Err(StoreError::Invalid(
-                                "parquet duckdb date column type".into(),
+                                "parquet zeroduck date column type".into(),
                             ))
                         }
                     }
@@ -725,7 +736,7 @@ fn rewrite_parquet_streaming(
 ) -> StoreResult<()> {
     let old_file = std::fs::File::open(path)?;
     let old_reader = SerializedFileReader::new(old_file).map_err(pq_err)?;
-    let duckdb = old_reader
+    let zeroduck = old_reader
         .metadata()
         .file_metadata()
         .schema_descr()
@@ -733,8 +744,8 @@ fn rewrite_parquet_streaming(
         .iter()
         .any(|c| c.name() == "message_id");
     let schema = Arc::new(
-        parse_message_type(if duckdb {
-            PARQUET_DUCKDB_SCHEMA
+        parse_message_type(if zeroduck {
+            PARQUET_ZERODUCK_SCHEMA
         } else {
             PARQUET_SCHEMA
         })
@@ -784,15 +795,15 @@ fn rewrite_parquet_streaming(
                 raw,
             });
             if chunk.len() >= PARQUET_ROW_GROUP_ROWS {
-                write_parquet_row_group(&mut writer, &chunk, key, duckdb)?;
+                write_parquet_row_group(&mut writer, &chunk, key, zeroduck)?;
                 chunk.clear();
             }
         }
         if !chunk.is_empty() {
-            write_parquet_row_group(&mut writer, &chunk, key, duckdb)?;
+            write_parquet_row_group(&mut writer, &chunk, key, zeroduck)?;
         }
         for add_chunk in additions.chunks(PARQUET_ROW_GROUP_ROWS) {
-            write_parquet_row_group(&mut writer, add_chunk, key, duckdb)?;
+            write_parquet_row_group(&mut writer, add_chunk, key, zeroduck)?;
         }
         writer.close().map_err(pq_err)?;
         Ok(())
@@ -923,7 +934,7 @@ fn read_parquet_i64_columns(path: &Path, columns: &[&str]) -> StoreResult<Option
     Ok(Some(out))
 }
 
-/// Build listing metadata from DuckDB header columns without loading raw
+/// Build listing metadata from ZeroDuck header columns without loading raw
 /// bodies. Used for multi-GB folders so the UI can open them safely.
 fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<MessageMeta>>> {
     let Some(mut scols) = read_parquet_string_columns(
@@ -2645,7 +2656,7 @@ impl Store {
             key: Arc::new(RwLock::new(key)),
             io_lock: Arc::new(RwLock::new(())),
             encrypt_mode: Arc::new(AtomicU8::new(EncryptionMode::Aes256Gcm.code())),
-            storage_format: Arc::new(AtomicU8::new(StorageFormat::ParquetDuckDb.code())),
+            storage_format: Arc::new(AtomicU8::new(StorageFormat::ParquetZeroDuck.code())),
             tags: Arc::new(Mutex::new(TagCache::default())),
             flag_overlay: Arc::new(Mutex::new(FlagOverlayCache::default())),
             delta_overlay: Arc::new(Mutex::new(DeltaOverlayCache::default())),
@@ -2789,7 +2800,7 @@ impl Store {
     }
 
     /// Visit every row in `folder` without materialising the whole folder
-    /// (Parquet/ParquetDuckDb stream one row at a time; other formats fall
+    /// (Parquet/ParquetZeroDuck stream one row at a time; other formats fall
     /// back to their existing decoder). The callback returns `false` to stop
     /// early. Flag-overlay edits are applied to each row.
     pub(crate) fn for_each_row(
@@ -2833,7 +2844,7 @@ impl Store {
         }
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             let store_key = self.current_key();
             let (overlay, _) = self.flag_overlay_snapshot();
@@ -3007,7 +3018,7 @@ impl Store {
         let clean = sanitize_folder_name(name)?;
         let stem = Self::folder_stem(&clean);
         let file = match format {
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb => format!("{stem}.parquet"),
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck => format!("{stem}.parquet"),
             StorageFormat::Folder => format!("{stem}.maildir"),
             StorageFormat::Mbox => format!("{stem}.mbox"),
             StorageFormat::Sqlite => format!("{stem}.sqlite"),
@@ -3035,8 +3046,8 @@ impl Store {
                 self.folder_path_for(name, StorageFormat::Sqlite)?,
             ),
             (
-                StorageFormat::ParquetDuckDb,
-                self.folder_path_for(name, StorageFormat::ParquetDuckDb)?,
+                StorageFormat::ParquetZeroDuck,
+                self.folder_path_for(name, StorageFormat::ParquetZeroDuck)?,
             ),
             (
                 StorageFormat::Cas,
@@ -3126,7 +3137,7 @@ impl Store {
     ) -> StoreResult<Vec<StoredMessage>> {
         let key = self.current_key();
         let mut rows = match format {
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb => {
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck => {
                 read_parquet(path, &key, with_raw)
             }
             StorageFormat::Folder => format_read_folder(path, &key, with_raw),
@@ -3198,7 +3209,7 @@ impl Store {
     ) -> StoreResult<()> {
         match format {
             StorageFormat::Parquet => write_parquet(path, rows, key, false),
-            StorageFormat::ParquetDuckDb => write_parquet(path, rows, key, true),
+            StorageFormat::ParquetZeroDuck => write_parquet(path, rows, key, true),
             StorageFormat::Folder => format_write_folder(path, rows, key),
             StorageFormat::Mbox => format_write_mbox(path, rows, key),
             StorageFormat::Sqlite => format_write_sqlite(path, rows, key),
@@ -4385,7 +4396,7 @@ impl Store {
         let mut contains_hits: Vec<String> = Vec::new();
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             let fp = Self::fingerprint(&path)
                 .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
@@ -4463,7 +4474,7 @@ impl Store {
         }
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             if let Ok(mut map) = read_parquet_flags_map(&path) {
                 let (overlay, _) = self.flag_overlay_snapshot();
@@ -4551,7 +4562,7 @@ impl Store {
             let (format, path) = self.resolve_folder(folder)?;
             let large = matches!(
                 format,
-                StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+                StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
             ) && std::fs::metadata(&path)
                 .map(|m| m.len() > 64 * 1024 * 1024)
                 .unwrap_or(false);
@@ -4670,7 +4681,7 @@ impl Store {
         }
         let fast = if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && parquet_is_large(&path)
         {
             read_parquet_meta_fast(&path, folder)?
@@ -4803,7 +4814,7 @@ impl Store {
         }
         let mut row = if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             self.read_parquet_row_by_id(folder, &path, id, true)?
                 .ok_or_else(|| StoreError::NotFound(format!("message {} in {}", id, folder)))?
@@ -4901,7 +4912,7 @@ impl Store {
         }
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             return self
                 .read_parquet_row_by_id(folder, &path, id, true)?
@@ -5260,7 +5271,7 @@ impl Store {
         let (format, path) = self.resolve_folder(folder)?;
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             if let Ok(mut map) = read_parquet_flags_map(&path) {
                 let (overlay, _) = self.flag_overlay_snapshot();
@@ -5291,14 +5302,14 @@ impl Store {
     }
 
     /// Message keys paired with their Message-ID header in `folder`.
-    /// DuckDB-shaped Parquet reads the metadata column without touching
+    /// ZeroDuck-shaped Parquet reads the metadata column without touching
     /// raw bodies; other formats parse headers from the rows.
     pub fn message_ids(&self, folder: &str) -> StoreResult<Vec<(String, String)>> {
         let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let (format, path) = self.resolve_folder(folder)?;
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
             let mut out = if let Some(mut cols) =
                 read_parquet_string_columns(&path, &["key", "message_id"])?
@@ -5335,7 +5346,7 @@ impl Store {
             .collect())
     }
 
-    /// Rewrite a large DuckDB Parquet folder streaming through rows so
+    /// Rewrite a large ZeroDuck Parquet folder streaming through rows so
     /// header metadata columns (message dates, addresses, message ids) are
     /// regenerated from the raw messages with current parsing rules.
     pub fn repair_folder_metadata(&self, folder: &str) -> StoreResult<bool> {
@@ -5345,7 +5356,7 @@ impl Store {
         };
         if !matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) || !parquet_is_large(&path)
         {
             return Ok(false);
@@ -5395,7 +5406,7 @@ impl Store {
         };
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && format == self.storage_format()
         {
             if let Some(mut row) = self.delta_added_row(folder, id) {
@@ -5522,7 +5533,7 @@ impl Store {
         };
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && format == self.storage_format()
         {
             // Only the tiny key/flags columns are decoded; current overlay
@@ -5665,10 +5676,10 @@ impl Store {
         let canonical = self.storage_format();
         let fast_delta = matches!(
             from_fmt,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && matches!(
             to_fmt,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && from_fmt == canonical
             && to_fmt == canonical;
         if fast_delta {
@@ -5892,7 +5903,7 @@ impl Store {
             let is_trash = special_folder(folder) == Some(SpecialFolder::Trash);
             let fast = matches!(
                 format,
-                StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+                StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
             ) && format == canonical;
             if !fast {
                 slow.push((folder.clone(), id.clone()));
@@ -6020,7 +6031,7 @@ impl Store {
         };
         if matches!(
             format,
-            StorageFormat::Parquet | StorageFormat::ParquetDuckDb
+            StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && format == self.storage_format()
         {
             let existed = if self.delta_added_row(folder, id).is_some() {
@@ -6871,7 +6882,7 @@ mod tests {
             (StorageFormat::Folder, "Files", "files secret"),
             (StorageFormat::Mbox, "Mbox", "mbox secret"),
             (StorageFormat::Sqlite, "Sqlite", "sqlite secret"),
-            (StorageFormat::ParquetDuckDb, "Duck", "duck secret"),
+            (StorageFormat::ParquetZeroDuck, "ZeroDuck", "zeroduck secret"),
             (StorageFormat::Cas, "Cas", "cas secret"),
         ];
         for (format, folder, subject) in cases {
@@ -6903,7 +6914,7 @@ mod tests {
             ".Files.maildir",
             ".Mbox.mbox",
             ".Sqlite.sqlite",
-            ".Duck.parquet",
+            ".ZeroDuck.parquet",
             ".Cas.cas",
         ];
         let before: Vec<Vec<u8>> = names.iter().map(|n| dir_bytes(root.join(n))).collect();
@@ -6944,7 +6955,7 @@ mod tests {
             (StorageFormat::Folder, "Files", "files secret"),
             (StorageFormat::Mbox, "Mbox", "mbox secret"),
             (StorageFormat::Sqlite, "Sqlite", "sqlite secret"),
-            (StorageFormat::ParquetDuckDb, "Duck", "duck secret"),
+            (StorageFormat::ParquetZeroDuck, "ZeroDuck", "zeroduck secret"),
             (StorageFormat::Cas, "Cas", "cas secret"),
         ];
         for (format, folder, subject) in cases {
@@ -6964,7 +6975,7 @@ mod tests {
             ".Files.maildir",
             ".Mbox.mbox",
             ".Sqlite.sqlite",
-            ".Duck.parquet",
+            ".ZeroDuck.parquet",
             ".Cas.cas",
         ];
         let dir_bytes = |p: PathBuf| -> Vec<u8> {
@@ -7526,7 +7537,7 @@ mod tests {
             StorageFormat::Mbox,
             StorageFormat::Sqlite,
             StorageFormat::Cas,
-            StorageFormat::ParquetDuckDb,
+            StorageFormat::ParquetZeroDuck,
             StorageFormat::Parquet,
         ] {
             let conv = s.convert_storage_format(format).unwrap();
@@ -7622,8 +7633,8 @@ mod tests {
         let root = temp_root("cas-format");
         let s = Store::new(&root);
         s.init().unwrap();
-        // New stores default to Parquet + DuckDB.
-        assert_eq!(s.storage_format(), StorageFormat::ParquetDuckDb);
+        // New stores default to Parquet + ZeroDuck.
+        assert_eq!(s.storage_format(), StorageFormat::ParquetZeroDuck);
         s.set_storage_format(StorageFormat::Cas);
         let body = "repeated lossless body text ".repeat(1500);
         let msg = format!(
@@ -7656,7 +7667,7 @@ mod tests {
         let bytes = std::fs::read(&cas_path).unwrap();
         assert!(!bytes.windows(18).any(|w| w == b"repeated lossless "));
         // Switching formats keeps all rows readable and converts on next save.
-        s.set_storage_format(StorageFormat::ParquetDuckDb);
+        s.set_storage_format(StorageFormat::ParquetZeroDuck);
         s.add_message(
             "Inbox",
             &raw("cas converted", "bob@example.com"),
@@ -7782,12 +7793,39 @@ mod tests {
     }
 
     #[test]
-    fn parquet_duckdb_format_stores_queryable_header_columns() {
-        let root = temp_root("duckdb-format");
+    fn legacy_duckdb_storage_format_names_still_load() {
+        for legacy in [
+            "\"ParquetDuckDb\"",
+            "\"parquet-duckdb\"",
+            "\"parquet+duckdb\"",
+            "\"duckdb\"",
+            "\"duckdb-parquet\"",
+        ] {
+            let format: StorageFormat = serde_json::from_str(legacy).unwrap();
+            assert_eq!(format, StorageFormat::ParquetZeroDuck, "{legacy}");
+        }
+        for alias in [
+            "\"parquet-zeroduck\"",
+            "\"parquet+zeroduck\"",
+            "\"zeroduck\"",
+            "\"zeroduck-parquet\"",
+        ] {
+            let format: StorageFormat = serde_json::from_str(alias).unwrap();
+            assert_eq!(format, StorageFormat::ParquetZeroDuck, "{alias}");
+        }
+        assert_eq!(
+            serde_json::to_string(&StorageFormat::ParquetZeroDuck).unwrap(),
+            "\"ParquetZeroDuck\""
+        );
+    }
+
+    #[test]
+    fn parquet_zeroduck_format_stores_queryable_header_columns() {
+        let root = temp_root("zeroduck-format");
         let s = Store::new(&root);
         s.init().unwrap();
-        s.set_storage_format(StorageFormat::ParquetDuckDb);
-        let raw_msg = raw("DuckDB subject line", "alice@example.com");
+        s.set_storage_format(StorageFormat::ParquetZeroDuck);
+        let raw_msg = raw("ZeroDuck subject line", "alice@example.com");
         let k = s.add_message("Inbox", &raw_msg, Flags::SEEN).unwrap();
         assert_eq!(s.read_raw("Inbox", &k).unwrap(), raw_msg);
         assert!(s.list_messages("Inbox").unwrap()[0]
@@ -7802,7 +7840,7 @@ mod tests {
                 if name == "subject" {
                     if let Field::Bytes(b) = field {
                         saw_subject =
-                            String::from_utf8_lossy(b.data()).contains("DuckDB subject line");
+                            String::from_utf8_lossy(b.data()).contains("ZeroDuck subject line");
                     }
                 }
                 if name == "from_addr" {
@@ -8034,7 +8072,7 @@ mod tests {
         let root = temp_root("delta-delete");
         let s = Store::new(&root);
         s.init().unwrap();
-        s.set_storage_format(StorageFormat::ParquetDuckDb);
+        s.set_storage_format(StorageFormat::ParquetZeroDuck);
         let raws = vec![
             raw("delta one", "a@example.com"),
             raw("delta two", "b@example.com"),
@@ -8062,7 +8100,7 @@ mod tests {
         assert_eq!(s.list_messages("Trash").unwrap().len(), 2);
         let s2 = Store::new(&root);
         s2.init().unwrap();
-        s2.set_storage_format(StorageFormat::ParquetDuckDb);
+        s2.set_storage_format(StorageFormat::ParquetZeroDuck);
         assert_eq!(s2.list_messages("Inbox").unwrap().len(), 1);
         assert_eq!(s2.list_messages("Trash").unwrap().len(), 2);
         let moved_key = deleted[0].clone();

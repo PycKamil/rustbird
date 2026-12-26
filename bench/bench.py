@@ -1013,7 +1013,7 @@ def main():
     ap.add_argument(
         "--rustbird-storage",
         default="mbox",
-        help="Rustbird test-profile storage format (mbox default, sqlite, parquet-duckdb, folder, cas)",
+        help="Rustbird test-profile storage format (mbox default, sqlite, parquet-zeroduck, folder, cas)",
     )
     ap.add_argument("--messages", type=int, default=5000, help="messages in the generated Inbox")
     ap.add_argument("--idle-from", type=float, default=60)

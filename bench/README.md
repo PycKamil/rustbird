@@ -113,7 +113,7 @@ py bench\aspects.py --rustbird-storage sqlite # test SQLite storage instead
 py bench\aspects.py --soak-seconds 0       # scenarios only
 ```
 
-Both `bench.py` and `aspects.py` accept `--rustbird-storage FORMAT` (`mbox` default - Thunderbird's own mail-store format - plus `sqlite`, `parquet-duckdb`, `folder`, `cas`) and seed the throw-away Rustbird test profile directly through the store library in that format through a benchmark-only fixture helper; the Rustbird app itself stays GUI-only and no Rustbird CLI is invoked. `bench\.build\profiles\rustbird\settings.json` records the matching `storage_format` so the desktop app opens the same format.
+Both `bench.py` and `aspects.py` accept `--rustbird-storage FORMAT` (`mbox` default - Thunderbird's own mail-store format - plus `sqlite`, `parquet-zeroduck` (legacy alias `parquet-duckdb`), `folder`, `cas`) and seed the throw-away Rustbird test profile directly through the store library in that format through a benchmark-only fixture helper; the Rustbird app itself stays GUI-only and no Rustbird CLI is invoked. `bench\.build\profiles\rustbird\settings.json` records the matching `storage_format` so the desktop app opens the same format.
 
 It writes `bench/results/aspects-<timestamp>.md`, `.json` and
 `latest-aspects.md`. Dependencies are only for the test driver; neither app

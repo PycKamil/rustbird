@@ -957,7 +957,7 @@ def main():
     ap.add_argument(
         "--rustbird-storage",
         default="mbox",
-        help="Rustbird storage format for the test profile (mbox default, sqlite, parquet-duckdb, folder, cas)",
+        help="Rustbird storage format for the test profile (mbox default, sqlite, parquet-zeroduck, folder, cas)",
     )
     ap.add_argument("--out", default=str(BENCH / "results"))
     ap.add_argument("--no-warmup", action="store_true", help="skip the unmeasured warm-up launch")

@@ -10,9 +10,14 @@ fn parse_format(text: &str) -> Result<StorageFormat, String> {
         "sqlite" | "sql" => Ok(StorageFormat::Sqlite),
         "mbox" | "thunderbird" | "thunderbird-mbox" => Ok(StorageFormat::Mbox),
         "parquet" => Ok(StorageFormat::Parquet),
-        "parquet-duckdb" | "parquet+duckdb" | "duckdb" | "duckdb-parquet" => {
-            Ok(StorageFormat::ParquetDuckDb)
-        }
+        "parquet-zeroduck"
+        | "parquet+zeroduck"
+        | "zeroduck"
+        | "zeroduck-parquet"
+        | "parquet-duckdb"
+        | "parquet+duckdb"
+        | "duckdb"
+        | "duckdb-parquet" => Ok(StorageFormat::ParquetZeroDuck),
         "folder" | "maildir" | "eml" => Ok(StorageFormat::Folder),
         "cas" => Ok(StorageFormat::Cas),
         other => Err(format!("unknown storage format '{}'", other)),

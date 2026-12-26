@@ -768,7 +768,7 @@ impl Default for GuiSettings {
             comprehensive_attachments: false,
             link_status_location: LinkStatusLocation::Left,
             show_all_accounts: true,
-            storage_format: StorageFormat::ParquetDuckDb,
+            storage_format: StorageFormat::ParquetZeroDuck,
             storage_encrypt: true,
             storage_encryption: None,
             folder_width: default_folder_width(),
@@ -1025,6 +1025,19 @@ mod tests {
         let legacy: GuiSettings = serde_json::from_str("{}").unwrap();
         assert!(
             legacy.minimize_to_tray && legacy.notifications_enabled && legacy.notification_sound
+        );
+        assert_eq!(
+            GuiSettings::default().storage_format,
+            StorageFormat::ParquetZeroDuck
+        );
+        let legacy_storage: GuiSettings =
+            serde_json::from_str(r#"{"storage_format":"ParquetDuckDb"}"#).unwrap();
+        assert_eq!(legacy_storage.storage_format, StorageFormat::ParquetZeroDuck);
+        let legacy_storage_kebab: GuiSettings =
+            serde_json::from_str(r#"{"storage_format":"parquet-duckdb"}"#).unwrap();
+        assert_eq!(
+            legacy_storage_kebab.storage_format,
+            StorageFormat::ParquetZeroDuck
         );
 
         let mut reset = loaded;
