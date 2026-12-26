@@ -12,10 +12,12 @@
 //! nsIMsgDBHdr concepts) reduced to plain serde types. No Gecko/XPCOM.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub mod filters;
+pub mod secure;
 pub mod spam;
 pub mod tags;
 pub mod threads;
@@ -236,16 +238,48 @@ pub enum SpecialFolder {
 
 /// Recognise Thunderbird/IMAP special-folder spellings, case-insensitively.
 pub fn special_folder(name: &str) -> Option<SpecialFolder> {
-    let n = name.trim().to_ascii_lowercase();
+    let n = name.trim().to_lowercase();
     let leaf = n.rsplit('/').next().unwrap_or(&n);
     Some(match leaf {
-        "inbox" => SpecialFolder::Inbox,
-        "sent" | "sent items" | "sent mail" | "sent messages" => SpecialFolder::Sent,
-        "drafts" | "draft" => SpecialFolder::Drafts,
-        "trash" | "deleted messages" | "deleted items" | "bin" => SpecialFolder::Trash,
-        "archive" | "archives" => SpecialFolder::Archive,
-        "junk" | "spam" => SpecialFolder::Junk,
-        "outbox" | "unsent messages" => SpecialFolder::Outbox,
+        "inbox"
+        | "caixa de entrada"
+        | "entrada"
+        | "boîte de réception"
+        | "posteingang"
+        | "posta in arrivo" => SpecialFolder::Inbox,
+        "sent" | "sent items" | "sent mail" | "sent messages" | "correio enviado" | "enviados"
+        | "elementos enviados" | "messages envoyés" | "gesendet" | "posta inviata"
+        | "verzonden" => SpecialFolder::Sent,
+        "drafts" | "draft" | "rascunhos" | "rascunho" | "borradores" | "brouillons"
+        | "entwürfe" | "bozze" | "concepten" => SpecialFolder::Drafts,
+        "trash"
+        | "deleted"
+        | "deleted messages"
+        | "deleted items"
+        | "bin"
+        | "caixote do lixo"
+        | "lixo"
+        | "eliminados"
+        | "papelera"
+        | "corbeille"
+        | "éléments supprimés"
+        | "papierkorb"
+        | "gelöschte elemente"
+        | "cestino"
+        | "prullenbak" => SpecialFolder::Trash,
+        "archive" | "archives" | "arquivo" | "arquivados" | "archivo" | "archivés" | "archiv"
+        | "archivio" | "archief" => SpecialFolder::Archive,
+        "junk" | "spam" | "correio não solicitado" | "indésirables" | "spamverdacht" => {
+            SpecialFolder::Junk
+        }
+        "outbox"
+        | "unsent messages"
+        | "caixa de saída"
+        | "mensagens não enviadas"
+        | "bandeja de salida"
+        | "boîte d'envoi"
+        | "postausgang"
+        | "posta in uscita" => SpecialFolder::Outbox,
         _ => return None,
     })
 }
@@ -452,9 +486,7 @@ impl Security {
     }
 }
 
-/// OAuth2 (XOAUTH2) settings for a server. The client *secret* is read
-/// from the named env var; refresh/access tokens live in the profile's
-/// `oauth.json` (mode 0600), never in accounts.json.
+/// OAuth2 (XOAUTH2) settings for a server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthConfig {
     /// Identity provider issuing the tokens. Absent in older configs,
@@ -503,8 +535,7 @@ impl OAuthProvider {
     /// IMAP/POP/SMTP hosts), defaulting to Google.
     pub fn for_host(host: &str) -> OAuthProvider {
         let h = host.trim().to_ascii_lowercase();
-        if h.ends_with("office365.com") || h.ends_with("outlook.com") || h.ends_with("office.com")
-        {
+        if h.ends_with("office365.com") || h.ends_with("outlook.com") || h.ends_with("office.com") {
             OAuthProvider::Microsoft
         } else {
             OAuthProvider::Google
@@ -660,6 +691,32 @@ pub struct Account {
     /// remote name or its leaf; a trailing `*` makes it a prefix pattern.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sync_exclude_folders: Vec<String>,
+    /// Local folder namespace for this account (the first path segment of
+    /// its folders, e.g. `imap_gmail_com`). Migrated Thunderbird accounts
+    /// carry the exact ImapMail directory name; other accounts get a stable
+    /// id-derived prefix. Kept stable across account reordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_prefix: Option<String>,
+}
+
+/// Sanitize a folder namespace segment so it cannot collide with the
+/// store's `.`-separated folder file names or path separators.
+pub fn sanitize_folder_prefix(s: &str) -> String {
+    let cleaned: String = s
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '.' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_whitespace() => '_',
+            c => c,
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('_').to_string();
+    if cleaned.is_empty() {
+        "account".to_string()
+    } else {
+        cleaned
+    }
 }
 
 impl Account {
@@ -667,6 +724,16 @@ impl Account {
         MailAddress {
             name: Some(self.name.clone()),
             email: self.email.clone(),
+        }
+    }
+
+    /// Stable local folder namespace for this account. Migrated Thunderbird
+    /// accounts use their ImapMail directory name; all others derive one
+    /// from the account id so reordering accounts never moves folders.
+    pub fn folder_prefix(&self) -> String {
+        match self.folder_prefix.as_deref() {
+            Some(p) if !p.trim().is_empty() => sanitize_folder_prefix(p),
+            _ => format!("acc-{}", sanitize_folder_prefix(&self.id)),
         }
     }
 
@@ -721,6 +788,36 @@ pub fn local_folder_for_remote(remote: &str) -> String {
         return FOLDER_INBOX.to_string();
     }
     segs.join("/")
+}
+
+/// Local folder name for an IMAP remote folder inside an account's own
+/// namespace: `<account-prefix>/<remote path>`.
+pub fn account_folder_for_remote(account: &Account, remote: &str) -> String {
+    format!(
+        "{}/{}",
+        account.folder_prefix(),
+        local_folder_for_remote(remote)
+    )
+}
+
+/// Local folder name for a special folder inside an account's namespace.
+pub fn account_special_folder(account: &Account, special: &str) -> String {
+    format!("{}/{}", account.folder_prefix(), special)
+}
+
+/// The same special folder within the account namespace that owns `folder`.
+/// Global folders (no account prefix) keep the plain special name.
+pub fn sibling_special_folder(folder: &str, special: &str) -> String {
+    match folder.split_once('/') {
+        Some((prefix, _)) if !prefix.is_empty() => format!("{}/{}", prefix, special),
+        _ => special.to_string(),
+    }
+}
+
+/// Strip an account folder prefix from a local folder name, if present.
+pub fn strip_account_prefix<'a>(local: &'a str, prefix: &str) -> &'a str {
+    let p = format!("{}/", prefix);
+    local.strip_prefix(&p).unwrap_or(local)
 }
 
 /// Local folder name for each remote IMAP folder of one account, from
@@ -822,25 +919,31 @@ pub fn map_remote_folders(remote: &[(String, String)]) -> Vec<(String, String)> 
         .collect()
 }
 
-/// Profile directory resolution: explicit > $RUSTBIRD_HOME > ~/.rustbird.
+/// Profile directory resolution: explicit > $BLOODBIRD_HOME > $RUSTBIRD_HOME >
+/// %APPDATA%\Bloodbird (Windows) or ~/.bloodbird.
 pub fn resolve_profile_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
+    }
+    if let Ok(p) = std::env::var("BLOODBIRD_HOME") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
     }
     if let Ok(p) = std::env::var("RUSTBIRD_HOME") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
     }
-    // Windows rarely sets HOME: use %APPDATA%\Rustbird (roaming
+    // Windows rarely sets HOME: use %APPDATA%\Bloodbird (roaming
     // profile data, like Thunderbird's %APPDATA%\Thunderbird).
     #[cfg(windows)]
     if let Some(a) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
-        return PathBuf::from(a).join("Rustbird");
+        return PathBuf::from(a).join("Bloodbird");
     }
     match std::env::var_os("HOME") {
-        Some(h) => PathBuf::from(h).join(".rustbird"),
-        None => PathBuf::from(".rustbird"),
+        Some(h) => PathBuf::from(h).join(".bloodbird"),
+        None => PathBuf::from(".bloodbird"),
     }
 }
 
@@ -856,16 +959,56 @@ impl Profile {
     }
     pub fn load(dir: &Path) -> Profile {
         let p = Self::accounts_path(dir);
-        match std::fs::read(&p) {
+        let mut profile: Profile = match secure::read_profile_bytes(dir, &p) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
             Err(_) => Profile::default(),
+        };
+        if profile.ensure_folder_prefixes() {
+            let _ = profile.save(dir);
         }
+        profile
+    }
+
+    /// Fill missing `folder_prefix` values. Accounts that share a mail host
+    /// are numbered in account order (`host`, `host-1`, ...), matching
+    /// Thunderbird's ImapMail directory naming for migrated profiles. Once
+    /// written, prefixes stay stable across reordering.
+    pub fn ensure_folder_prefixes(&mut self) -> bool {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut changed = false;
+        for acc in &mut self.accounts {
+            let host = acc
+                .imap
+                .as_ref()
+                .or(acc.pop3.as_ref())
+                .map(|s| s.host.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let idx = *counts.entry(host.clone()).or_insert(0);
+            *counts.get_mut(&host).unwrap() += 1;
+            if acc.folder_prefix.is_none() {
+                let dir_host = if host.is_empty() {
+                    format!("acc-{}", sanitize_folder_prefix(&acc.id))
+                } else if idx == 0 {
+                    host.clone()
+                } else {
+                    match host.rsplit_once('.') {
+                        Some((base, tld)) => format!("{}-{}.{}", base, idx, tld),
+                        None => format!("{}-{}", host, idx),
+                    }
+                };
+                acc.folder_prefix = Some(sanitize_folder_prefix(&dir_host));
+                changed = true;
+            }
+        }
+        changed
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_atomic(
+        secure::write_profile_bytes(
+            dir,
             &Self::accounts_path(dir),
             &serde_json::to_vec_pretty(self).unwrap(),
+            true,
         )
     }
     pub fn account(&self, id_or_email: &str) -> Option<&Account> {
@@ -880,33 +1023,82 @@ impl Profile {
     /// (`sync/<id>-imap.json`), so a relogin that derives a fresh id
     /// (e.g. from the email local part) would orphan the old map and
     /// re-download the whole mailbox on top of the existing mail.
-    pub fn upsert_account(&mut self, acc: Account) -> String {
+    pub fn upsert_account(&mut self, mut acc: Account) -> String {
         if let Some(e) = self
             .accounts
             .iter_mut()
             .find(|a| a.id == acc.id || a.email.eq_ignore_ascii_case(&acc.email))
         {
             let id = e.id.clone();
+            if acc.folder_prefix.is_none() {
+                acc.folder_prefix = e.folder_prefix.clone();
+            }
             *e = acc;
             e.id = id.clone();
             id
         } else {
             let id = acc.id.clone();
+            if acc.folder_prefix.is_none() {
+                let base = format!("acc-{}", sanitize_folder_prefix(&acc.id));
+                let mut cand = base.clone();
+                let mut n = 2;
+                while self.accounts.iter().any(|a| a.folder_prefix() == cand) {
+                    cand = format!("{}-{}", base, n);
+                    n += 1;
+                }
+                acc.folder_prefix = Some(cand);
+            }
             self.accounts.push(acc);
             id
         }
     }
 }
 
-/// Write via temp file + rename so a crash cannot truncate the profile.
+/// Write via a unique temp file + atomic rename so a crash or concurrent
+/// writer cannot truncate the destination.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
+    let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(tmp, path)
+    // On Windows a concurrent reader/antivirus scan can briefly hold the
+    // destination; retry the atomic replace instead of failing the operation.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 // ---------------------------------------------------------------- search
@@ -926,6 +1118,11 @@ pub enum SearchTerm {
     Read,
     Flagged,
     Deleted,
+    /// Case-insensitive regular expression over subject/from/to/body.
+    Regex(String),
+    FromRegex(String),
+    ToRegex(String),
+    SubjectRegex(String),
     /// `tag:NAME` — a tag keyword (or, before [`SearchQuery::resolve_tags`],
     /// a display name).
     Tag(String),
@@ -981,17 +1178,64 @@ fn addr_contains(addrs: &[MailAddress], needle: &str) -> bool {
     })
 }
 
+/// Case-insensitive regex match; an invalid pattern simply matches nothing.
+fn regex_match(pattern: &str, text: &str) -> bool {
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .map(|re| re.is_match(text))
+        .unwrap_or(false)
+}
+
+fn addr_contains_regex(addrs: &[MailAddress], pattern: &str) -> bool {
+    addrs.iter().any(|a| {
+        regex_match(pattern, &a.email) || a.name.as_deref().is_some_and(|n| regex_match(pattern, n))
+    })
+}
+
+/// Parse a regex term value: `/pattern/` or `regex:pattern`.
+fn parse_regex_value(v: &str) -> Option<String> {
+    if v.len() >= 2 && v.starts_with('/') && v.ends_with('/') {
+        return Some(v[1..v.len() - 1].to_string());
+    }
+    // Use get() rather than slicing at a fixed byte offset: a user search
+    // like "hello\u{e7}" has more than six bytes, but byte 6 falls inside
+    // the two-byte character and would panic. Non-regex words simply fall
+    // through to a plain text term.
+    if let Some(rest) = v.get(..6) {
+        if rest.eq_ignore_ascii_case("regex:") {
+            return Some(v[6..].to_string());
+        }
+    }
+    None
+}
+
 impl SearchQuery {
     pub fn parse(q: &str) -> SearchQuery {
         let mut terms = Vec::new();
         for t in split_terms(q) {
             let lower = t.to_ascii_lowercase();
             if let Some(v) = lower.strip_prefix("from:") {
-                terms.push(SearchTerm::From(v.to_string()));
+                let orig = &t[5..];
+                if let Some(re) = parse_regex_value(orig) {
+                    terms.push(SearchTerm::FromRegex(re));
+                } else {
+                    terms.push(SearchTerm::From(v.to_string()));
+                }
             } else if let Some(v) = lower.strip_prefix("to:") {
-                terms.push(SearchTerm::To(v.to_string()));
+                let orig = &t[3..];
+                if let Some(re) = parse_regex_value(orig) {
+                    terms.push(SearchTerm::ToRegex(re));
+                } else {
+                    terms.push(SearchTerm::To(v.to_string()));
+                }
             } else if let Some(v) = lower.strip_prefix("subject:") {
-                terms.push(SearchTerm::Subject(v.to_string()));
+                let orig = &t[8..];
+                if let Some(re) = parse_regex_value(orig) {
+                    terms.push(SearchTerm::SubjectRegex(re));
+                } else {
+                    terms.push(SearchTerm::Subject(v.to_string()));
+                }
             } else if let Some(v) = lower.strip_prefix("before:") {
                 match parse_ymd(v) {
                     Some(ts) => terms.push(SearchTerm::Before(ts)),
@@ -1014,6 +1258,8 @@ impl SearchQuery {
                 terms.push(SearchTerm::Deleted);
             } else if lower.starts_with("tag:") && t.len() > 4 {
                 terms.push(SearchTerm::Tag(t[4..].to_string()));
+            } else if let Some(re) = parse_regex_value(&t) {
+                terms.push(SearchTerm::Regex(re));
             } else {
                 terms.push(SearchTerm::Text(t));
             }
@@ -1038,9 +1284,12 @@ impl SearchQuery {
     /// True when deciding a match requires the body or real attachment
     /// detection (both unavailable from header-only metadata).
     pub fn needs_body(&self) -> bool {
-        self.terms
-            .iter()
-            .any(|t| matches!(t, SearchTerm::Text(_) | SearchTerm::HasAttachment))
+        self.terms.iter().any(|t| {
+            matches!(
+                t,
+                SearchTerm::Text(_) | SearchTerm::HasAttachment | SearchTerm::Regex(_)
+            )
+        })
     }
 
     /// Header-decidable terms only: `Text` and `HasAttachment` terms are
@@ -1048,10 +1297,13 @@ impl SearchQuery {
     /// parsing bodies. False here means the message cannot match.
     pub fn matches_meta_lenient(&self, m: &MessageMeta) -> bool {
         self.terms.iter().all(|t| match t {
-            SearchTerm::Text(_) | SearchTerm::HasAttachment => true,
+            SearchTerm::Text(_) | SearchTerm::HasAttachment | SearchTerm::Regex(_) => true,
             SearchTerm::From(s) => contains_ci(&m.from, s),
             SearchTerm::To(s) => contains_ci(&m.to, s),
             SearchTerm::Subject(s) => contains_ci(&m.subject, s),
+            SearchTerm::FromRegex(p) => regex_match(p, &m.from),
+            SearchTerm::ToRegex(p) => regex_match(p, &m.to),
+            SearchTerm::SubjectRegex(p) => regex_match(p, &m.subject),
             SearchTerm::Before(ts) => m.effective_date() < *ts,
             SearchTerm::After(ts) => m.effective_date() >= *ts,
             SearchTerm::Unread => m.flags.is_unread(),
@@ -1073,6 +1325,17 @@ impl SearchQuery {
             SearchTerm::From(s) => addr_contains(&m.from, s),
             SearchTerm::To(s) => addr_contains(&m.to, s) || addr_contains(&m.cc, s),
             SearchTerm::Subject(s) => contains_ci(&m.subject, s),
+            SearchTerm::Regex(p) => {
+                regex_match(p, &m.subject)
+                    || addr_contains_regex(&m.from, p)
+                    || addr_contains_regex(&m.to, p)
+                    || regex_match(p, &m.text_body)
+            }
+            SearchTerm::FromRegex(p) => addr_contains_regex(&m.from, p),
+            SearchTerm::ToRegex(p) => {
+                addr_contains_regex(&m.to, p) || addr_contains_regex(&m.cc, p)
+            }
+            SearchTerm::SubjectRegex(p) => regex_match(p, &m.subject),
             SearchTerm::Before(ts) => m.effective_date() < *ts,
             SearchTerm::After(ts) => m.effective_date() >= *ts,
             SearchTerm::HasAttachment => !m.attachments.is_empty(),
@@ -1093,6 +1356,12 @@ impl SearchQuery {
             SearchTerm::From(s) => contains_ci(&m.from, s),
             SearchTerm::To(s) => contains_ci(&m.to, s),
             SearchTerm::Subject(s) => contains_ci(&m.subject, s),
+            SearchTerm::Regex(p) => {
+                regex_match(p, &m.subject) || regex_match(p, &m.from) || regex_match(p, &m.to)
+            }
+            SearchTerm::FromRegex(p) => regex_match(p, &m.from),
+            SearchTerm::ToRegex(p) => regex_match(p, &m.to),
+            SearchTerm::SubjectRegex(p) => regex_match(p, &m.subject),
             SearchTerm::Before(ts) => m.effective_date() < *ts,
             SearchTerm::After(ts) => m.effective_date() >= *ts,
             SearchTerm::HasAttachment => m.has_attachments,
@@ -1103,6 +1372,79 @@ impl SearchQuery {
             SearchTerm::Tag(k) => m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)),
         })
     }
+}
+
+// ---------------------------------------------------------------- Thunderbird profile discovery
+
+/// Locate Thunderbird profile directories containing `Mail`, `ImapMail`,
+/// or `prefs.js` (accounts/signatures live beside `prefs.js`).
+/// Honors `RUSTBIRD_THUNDERBIRD_DIR` (profile dir or Thunderbird data root).
+pub fn discover_thunderbird_profile_dirs() -> Vec<PathBuf> {
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("RUSTBIRD_THUNDERBIRD_DIR") {
+        if !p.is_empty() {
+            bases.push(PathBuf::from(p));
+        }
+    } else if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            bases.push(PathBuf::from(appdata).join("Thunderbird"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            bases.push(
+                PathBuf::from(home)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("Thunderbird"),
+            );
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME") {
+            bases.push(PathBuf::from(home).join("Library").join("Thunderbird"));
+        }
+    } else {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            bases.push(home.join(".thunderbird"));
+            bases.push(home.join("snap/thunderbird/common/.thunderbird"));
+        }
+    }
+    fn collect_profiles(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if !dir.is_dir() {
+            return;
+        }
+        if dir.join("Mail").is_dir()
+            || dir.join("ImapMail").is_dir()
+            || dir.join("prefs.js").is_file()
+        {
+            out.push(dir.to_path_buf());
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_profiles(&p, depth - 1, out);
+            }
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for base in bases {
+        let mut found = Vec::new();
+        collect_profiles(&base, 2, &mut found);
+        for p in found {
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- address book
@@ -1154,16 +1496,18 @@ fn vcard_escape(s: &str) -> String {
 
 impl AddressBook {
     pub fn load(dir: &Path) -> AddressBook {
-        match std::fs::read(dir.join("addressbook.json")) {
+        match secure::read_profile_bytes(dir, &dir.join("addressbook.json")) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
             Err(_) => AddressBook::default(),
         }
     }
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        write_atomic(
+        secure::write_profile_bytes(
+            dir,
             &dir.join("addressbook.json"),
             &serde_json::to_vec_pretty(self).unwrap(),
+            true,
         )
     }
     /// Insert or merge by case-insensitive email; falls back to name match.
@@ -1295,7 +1639,7 @@ pub struct Template {
 }
 
 pub fn load_templates(dir: &Path) -> Vec<Template> {
-    match std::fs::read(dir.join("templates.json")) {
+    match secure::read_profile_bytes(dir, &dir.join("templates.json")) {
         Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
         Err(_) => Vec::new(),
     }
@@ -1303,10 +1647,76 @@ pub fn load_templates(dir: &Path) -> Vec<Template> {
 
 pub fn save_templates(dir: &Path, templates: &[Template]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    write_atomic(
+    secure::write_profile_bytes(
+        dir,
         &dir.join("templates.json"),
         &serde_json::to_vec_pretty(&templates).unwrap(),
+        true,
     )
+}
+
+/// A saved search shown as a virtual folder in the folder pane
+/// (Thunderbird's "Save Search as Virtual Folder"). Stored in
+/// `<profile>/searches.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSearch {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    /// Optional folder scope; `None` searches every folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SavedSearches {
+    #[serde(default)]
+    pub searches: Vec<SavedSearch>,
+}
+
+impl SavedSearches {
+    pub fn load(dir: &Path) -> SavedSearches {
+        match secure::read_profile_bytes(dir, &dir.join("searches.json")) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(_) => SavedSearches::default(),
+        }
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        secure::write_profile_bytes(
+            dir,
+            &dir.join("searches.json"),
+            &serde_json::to_vec_pretty(self).unwrap(),
+            true,
+        )
+    }
+
+    /// Insert or replace a saved search, assigning an id when empty.
+    pub fn upsert(&mut self, mut s: SavedSearch) -> SavedSearch {
+        if s.id.is_empty() {
+            let base = format!("v{}", self.searches.len());
+            let mut id = base.clone();
+            let mut n = 1;
+            while self.searches.iter().any(|x| x.id == id) {
+                id = format!("{base}-{n}");
+                n += 1;
+            }
+            s.id = id;
+        }
+        if let Some(existing) = self.searches.iter_mut().find(|x| x.id == s.id) {
+            *existing = s.clone();
+        } else {
+            self.searches.push(s.clone());
+        }
+        s
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.searches.len();
+        self.searches.retain(|s| s.id != id);
+        self.searches.len() != before
+    }
 }
 
 /// Threading headers for a reply to `msg`: `In-Reply-To` = its
@@ -1375,13 +1785,25 @@ mod tests {
             ..Default::default()
         };
         assert!(q.matches_meta(&m));
-        assert!(!SearchQuery::parse("tag:later").resolve_tags(&TagSet::default()).matches_meta(&m));
+        assert!(!SearchQuery::parse("tag:later")
+            .resolve_tags(&TagSet::default())
+            .matches_meta(&m));
         // A bare `tag:` is plain text, not an empty tag term.
-        assert_eq!(SearchQuery::parse("tag:").terms, vec![SearchTerm::Text("tag:".into())]);
+        assert_eq!(
+            SearchQuery::parse("tag:").terms,
+            vec![SearchTerm::Text("tag:".into())]
+        );
     }
 
     #[test]
     fn search_terms() {
+        // Non-ASCII words must never panic when the parser peeks for a
+        // `regex:` prefix: byte 6 may fall inside a multi-byte character.
+        assert_eq!(SearchQuery::parse("coração").terms.len(), 1);
+        assert_eq!(
+            SearchQuery::parse("regex:ação").terms,
+            vec![SearchTerm::Regex("ação".into())]
+        );
         let q = SearchQuery::parse(
             "from:alice subject:\"hi there\" is:unread before:2025-01-01 has:attachment",
         );
@@ -1403,6 +1825,81 @@ mod tests {
         assert!(q.matches_message(&m));
         m.flags.insert(Flags::SEEN);
         assert!(!q.matches_message(&m));
+    }
+
+    #[test]
+    fn search_regex_terms() {
+        let m = Message {
+            from: vec![MailAddress::named("Alice A", "alice@example.com")],
+            to: vec![MailAddress::named("Bob", "bob@example.org")],
+            subject: "Invoice 2026-0042".into(),
+            text_body: "Please pay by Friday".into(),
+            ..Default::default()
+        };
+        let meta = MessageMeta {
+            id: "m1".into(),
+            folder: "Inbox".into(),
+            flags: Flags::default(),
+            size: 0,
+            internal_date: None,
+            message_id: None,
+            from: "Alice A <alice@example.com>".into(),
+            to: "Bob <bob@example.org>".into(),
+            subject: "Invoice 2026-0042".into(),
+            date: None,
+            has_attachments: false,
+            tags: Vec::new(),
+            references: Vec::new(),
+        };
+        let q = SearchQuery::parse("subject:\"/invoice \\d{4}-\\d{4}/\"");
+        assert!(q.matches_message(&m));
+        assert!(q.matches_meta(&meta));
+        let q = SearchQuery::parse("from:regex:^alice@example\\.com$");
+        assert!(q.matches_message(&m));
+        let q = SearchQuery::parse("to:/example\\.org/ pay");
+        assert!(q.matches_message(&m));
+        assert!(!q.matches_meta(&meta));
+        // Invalid regex matches nothing instead of panicking.
+        let q = SearchQuery::parse("subject:/(unclosed/");
+        assert!(!q.matches_message(&m));
+    }
+
+    #[test]
+    fn saved_searches_upsert_remove_roundtrip() {
+        let dir = std::env::temp_dir().join("rustbird-saved-searches-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ss = SavedSearches::default();
+        let a = ss.upsert(SavedSearch {
+            id: String::new(),
+            name: "Invoices".into(),
+            query: "subject:/invoice/".into(),
+            folder: Some("Inbox".into()),
+        });
+        assert_eq!(a.id, "v0");
+        let b = ss.upsert(SavedSearch {
+            id: String::new(),
+            name: "Flagged".into(),
+            query: "is:flagged".into(),
+            folder: None,
+        });
+        assert_eq!(b.id, "v1");
+        // Same id replaces in place.
+        let a2 = ss.upsert(SavedSearch {
+            id: a.id.clone(),
+            name: "Invoices 2026".into(),
+            query: "subject:/invoice 2026/".into(),
+            folder: None,
+        });
+        assert_eq!(a2.id, "v0");
+        assert_eq!(ss.searches.len(), 2);
+        ss.save(&dir).unwrap();
+        let loaded = SavedSearches::load(&dir);
+        assert_eq!(loaded.searches, ss.searches);
+        assert!(loaded.searches[0].folder.is_none());
+        assert!(ss.remove("v0"));
+        assert!(!ss.remove("v0"));
+        assert_eq!(ss.searches.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1441,6 +1938,12 @@ mod tests {
             Some(SpecialFolder::Sent)
         );
         assert_eq!(special_folder("Spam"), Some(SpecialFolder::Junk));
+        assert_eq!(special_folder("Correio enviado"), Some(SpecialFolder::Sent));
+        assert_eq!(
+            special_folder("[Gmail]/Caixote do Lixo"),
+            Some(SpecialFolder::Trash)
+        );
+        assert_eq!(special_folder("Rascunhos"), Some(SpecialFolder::Drafts));
         assert_eq!(special_folder("Projects/2026"), None);
     }
 
@@ -1488,6 +1991,7 @@ mod tests {
             smtp: None,
             signature: None,
             sync_exclude_folders: vec![],
+            folder_prefix: None,
         }
     }
 

@@ -170,7 +170,7 @@ pub fn build_reply(
     let mut lines: Vec<String> = vec![
         "BEGIN:VCALENDAR".into(),
         "VERSION:2.0".into(),
-        "PRODID:-//Rustbird//Calendar//EN".into(),
+        "PRODID:-//Bloodbird//Calendar//EN".into(),
         "METHOD:REPLY".into(),
         "BEGIN:VEVENT".into(),
         format!("UID:{}", inv.uid),
@@ -262,8 +262,8 @@ impl InviteStore {
 
     pub fn load(profile_dir: &Path) -> Self {
         let mut s = Self::new(profile_dir);
-        if let Ok(txt) = std::fs::read_to_string(&s.path) {
-            if let Ok(map) = serde_json::from_str::<HashMap<String, InviteRecord>>(&txt) {
+        if let Ok(bytes) = rustbird_core::secure::read_profile_bytes(profile_dir, &s.path) {
+            if let Ok(map) = serde_json::from_slice::<HashMap<String, InviteRecord>>(&bytes) {
                 s.records = map;
             }
         }
@@ -292,14 +292,11 @@ impl InviteStore {
     }
 
     fn save(&self) -> Result<(), String> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(
-            &self.path,
-            serde_json::to_string_pretty(&self.records).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
+        let profile = self.path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&self.records).map_err(|e| e.to_string())?;
+        rustbird_core::secure::write_profile_bytes(profile, &self.path, &bytes, true)
+            .map_err(|e| e.to_string())
     }
 }
 

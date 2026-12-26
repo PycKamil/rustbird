@@ -1,0 +1,40 @@
+[package]
+name = "rustbird-design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rustbird Design: Thunderbird design-parity desktop app (GPUI)"
+
+[[bin]]
+name = "rustbird-design"
+path = "src/main.rs"
+
+[dependencies]
+rustbird-core = { path = "../rustbird-core" }
+rustbird-mime = { path = "../rustbird-mime" }
+rustbird-store = { path = "../rustbird-store" }
+rustbird-proto = { path = "../rustbird-proto" }
+rustbird-calendar = { path = "../rustbird-calendar" }
+rustbird-app = { path = "../rustbird-app" }
+rustbird-mcp = { path = "../rustbird-mcp" }
+rustbird-media = { path = "../rustbird-media" }
+gpui-kit = "1"
+gpui-base = "1.0.0"
+rfd = "0.15"
+serde_json.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0"

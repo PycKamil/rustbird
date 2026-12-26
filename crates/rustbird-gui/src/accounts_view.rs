@@ -386,6 +386,7 @@ impl RustbirdApp {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            folder_prefix: None,
         };
         let is_new = existing.is_none();
         let sign_in = f.use_oauth && is_new;
@@ -903,7 +904,7 @@ impl RustbirdApp {
         )));
         if f.use_oauth {
             let desc = format!(
-                "Sign in with {} in your browser. Your password never reaches Rustbird.",
+                "Sign in with {} in your browser. Your password never reaches Bloodbird.",
                 provider
             );
             signin = if editing {
@@ -931,7 +932,7 @@ impl RustbirdApp {
             } else if f.saved_keychain.is_some() {
                 "Saved in the system keychain. Leave blank to keep it.".to_string()
             } else {
-                "Saved in the system keychain, never in Rustbird’s files.".to_string()
+                "Saved in the system keychain, never in Bloodbird’s files.".to_string()
             };
             signin = signin.child(text_field(
                 "Password",
@@ -1110,7 +1111,7 @@ impl RustbirdApp {
             .p_5()
             .text_sm()
             .text_color(p.muted)
-            .child("Rustbird stops syncing and sending from this account. Messages already downloaded stay on this computer, and nothing is deleted from the server.");
+            .child("Bloodbird stops syncing and sending from this account. Messages already downloaded stay on this computer, and nothing is deleted from the server.");
         let footer = div()
             .flex()
             .flex_row()
@@ -1239,6 +1240,7 @@ mod tests {
             smtp: Some(srv("smtp.example.com", 2525, Security::StartTls, "other")),
             signature: Some("Bye\nMe".into()),
             sync_exclude_folders: vec!["Spam".into(), "Old".into()],
+            folder_prefix: None,
         };
         let f = AccountForm::from_account(&a, Path::new("/nonexistent"));
         assert_eq!(f.editing.as_deref(), Some("me"));
@@ -1268,6 +1270,7 @@ mod tests {
             smtp: None,
             signature: None,
             sync_exclude_folders: vec![],
+            folder_prefix: None,
         };
         let f = AccountForm::from_account(&a, Path::new("/nonexistent"));
         assert!(f.incoming_pop3);

@@ -19,7 +19,14 @@
 use rustbird_core::*;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+/// Upper bound for opening a mail server TCP connection (per resolved address).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default socket read/write timeout for mail protocol commands. Individual
+/// operations (e.g. IMAP IDLE) override this while they run.
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub mod caldav;
 pub mod oauth;
@@ -86,10 +93,39 @@ impl Io for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 }
 impl Io for io::Empty {}
 
+/// Connect to `host:port` with a bounded connect timeout (trying each
+/// resolved address) and bounded socket read/write timeouts so a stalled
+/// server cannot block a background worker indefinitely.
+pub(crate) fn connect_tcp(host: &str, port: u16) -> ProtoResult<TcpStream> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("no addresses for {host}:{port}"),
+        )
+        .into());
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT))?;
+                stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT))?;
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| io::Error::other("connect failed"))
+        .into())
+}
+
 /// Connect per server config: TLS (implicit) when security == Tls, plain
-/// otherwise plain (not for starttls configs — use the `connect_*` helpers).
+/// otherwise plain (not for starttls configs - use the `connect_*` helpers).
 pub fn connect(cfg: &ServerConfig) -> ProtoResult<Box<dyn Io>> {
-    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+    let stream = connect_tcp(&cfg.host, cfg.port)?;
     if cfg.security == Security::Tls {
         let connector = native_tls::TlsConnector::new()?;
         let tls = connector.connect(&cfg.host, stream)?;
@@ -177,8 +213,7 @@ fn hs_write<S: Write>(w: &mut S, line: &str) -> ProtoResult<()> {
 }
 
 /// Buffered reader + cloned writer over the same socket for the
-/// plaintext STARTTLS dialogue, so the socket can be extracted for
-/// the TLS wrap afterwards (`BufReader` itself is not `Write`).
+/// STARTTLS upgrade and TLS wrap afterwards (`BufReader` itself is not `Write`).
 struct HsStream {
     reader: io::BufReader<TcpStream>,
     writer: TcpStream,
@@ -208,8 +243,8 @@ impl io::BufRead for HsStream {
     }
 }
 
-/// Plaintext STARTTLS dialogue for `kind`: consume the greeting, check
-/// the upgrade is advertised (IMAP CAPABILITY / SMTP EHLO; POP3 attempts
+/// STARTTLS upgrade for `kind`: consume the greeting, check that the
+/// upgrade is advertised (IMAP CAPABILITY / SMTP EHLO; POP3 attempts
 /// STLS directly), issue the upgrade command, read its OK. Returns the
 /// greeting lines. `io` is buffered by the caller.
 fn starttls_handshake<S: io::BufRead + Write>(
@@ -320,7 +355,9 @@ fn connect_stream_tls(
     kind: ProtoKind,
     tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
 ) -> ProtoResult<ConnectedStream> {
-    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+    // connect_tcp bounds connect and handshake I/O timeouts and disables
+    // Nagle (many small command/response round trips).
+    let stream = connect_tcp(&cfg.host, cfg.port)?;
     match cfg.security {
         Security::Tls => {
             let connector = native_tls::TlsConnector::new()?;
@@ -373,7 +410,16 @@ pub fn authenticate_imap(
 ) -> ProtoResult<()> {
     if cfg.oauth.is_some() {
         let tok = oauth::bearer_token(cfg, profile_dir)?;
-        c.login_xoauth2(&cfg.username, &tok)
+        match c.login_xoauth2(&cfg.username, &tok) {
+            Err(ProtoError::Auth(_)) => {
+                // Cached access tokens can be revoked or rejected before
+                // their recorded expiry; force a refresh-token exchange
+                // and retry once with the fresh token.
+                let tok = oauth::refresh_bearer_token(cfg, profile_dir)?;
+                c.login_xoauth2(&cfg.username, &tok)
+            }
+            other => other,
+        }
     } else {
         c.login(&cfg.username, &cfg.password().unwrap_or_default())
     }
@@ -387,7 +433,13 @@ pub fn authenticate_pop3(
 ) -> ProtoResult<()> {
     if cfg.oauth.is_some() {
         let tok = oauth::bearer_token(cfg, profile_dir)?;
-        c.auth_xoauth2(&cfg.username, &tok)
+        match c.auth_xoauth2(&cfg.username, &tok) {
+            Err(ProtoError::Auth(_)) => {
+                let tok = oauth::refresh_bearer_token(cfg, profile_dir)?;
+                c.auth_xoauth2(&cfg.username, &tok)
+            }
+            other => other,
+        }
     } else {
         c.login(&cfg.username, &cfg.password().unwrap_or_default())
     }
@@ -402,7 +454,13 @@ pub fn authenticate_smtp(
 ) -> ProtoResult<()> {
     if cfg.oauth.is_some() {
         let tok = oauth::bearer_token(cfg, profile_dir)?;
-        c.auth_xoauth2(&cfg.username, &tok)
+        match c.auth_xoauth2(&cfg.username, &tok) {
+            Err(ProtoError::Auth(_)) => {
+                let tok = oauth::refresh_bearer_token(cfg, profile_dir)?;
+                c.auth_xoauth2(&cfg.username, &tok)
+            }
+            other => other,
+        }
     } else {
         c.auth(&cfg.username, &cfg.password().unwrap_or_default())
     }
@@ -518,11 +576,74 @@ impl std::io::Read for LiteralReader<'_> {
     }
 }
 
+/// Extract the mailbox name from the part of a LIST line after the flags:
+/// ` "<delimiter>" <mailbox>`. Accepts a quoted or bare mailbox name.
+fn parse_list_mailbox(rest: &str) -> Option<String> {
+    let mut s = rest.trim_start();
+    // Skip the hierarchy delimiter: quoted string, NIL, or bare atom.
+    if s.starts_with('"') {
+        let mut esc = false;
+        let mut end = s.len();
+        for (i, c) in s.char_indices().skip(1) {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if c == '\\' {
+                esc = true;
+                continue;
+            }
+            if c == '"' {
+                end = i + 1;
+                break;
+            }
+        }
+        s = s[end..].trim_start();
+    } else {
+        s = s
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim_start())
+            .unwrap_or("");
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = s.strip_prefix('"') {
+        let mut name = String::new();
+        let mut esc = false;
+        for c in stripped.chars() {
+            if esc {
+                name.push(c);
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                break;
+            } else {
+                name.push(c);
+            }
+        }
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    } else {
+        let name = s.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+}
+
 fn quote_imap(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Extract all quoted strings from a line (for LIST parsing).
+#[allow(dead_code)]
 fn quoted_strings(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes: Vec<char> = s.chars().collect();
@@ -982,16 +1103,20 @@ impl ImapClient {
         resp.check()?;
         let mut out = Vec::new();
         for line in resp.untagged("LIST") {
-            let qs = quoted_strings(line);
-            // LIST response: last quoted string is the mailbox name
-            // (first is the hierarchy delimiter).
-            if let Some(name) = qs.last() {
-                let flags = line
-                    .split_once('(')
-                    .and_then(|(_, rest)| rest.split_once(')'))
-                    .map(|(f, _)| f.to_string())
-                    .unwrap_or_default();
-                out.push((name.clone(), flags));
+            // Line shape: * LIST (<flags>) "<delim>" <mailbox>
+            // The mailbox name may be quoted or a bare atom (mail.com
+            // sends bare names, e.g. `* LIST (\HasChildren) "/" INBOX`).
+            let flags = line
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(f, _)| f.to_string())
+                .unwrap_or_default();
+            let after_flags = match line.split_once(')') {
+                Some((_, rest)) => rest,
+                None => continue,
+            };
+            if let Some(name) = parse_list_mailbox(after_flags) {
+                out.push((name, flags));
             }
         }
         Ok(out)
@@ -1210,7 +1335,7 @@ impl ImapClient {
                 }
             }
         }
-        let _ = self.ch.set_read_timeout(None);
+        let _ = self.ch.set_read_timeout(Some(DEFAULT_IO_TIMEOUT));
         // Always try to end IDLE cleanly, even after a read error.
         let _ = self.ch.write_line("DONE");
         match result {

@@ -32,7 +32,7 @@ pub struct FetchResult {
 /// Download `urls` (absolute http(s)) with a few workers.
 pub fn fetch_all(urls: Vec<String>) -> FetchResult {
     let client = match reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0 (compatible; Rustbird)")
+        .user_agent("Mozilla/5.0 (compatible; Bloodbird)")
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(5))

@@ -132,11 +132,15 @@ impl ComposeState {
     }
 
     pub fn recipients(&self) -> (Vec<MailAddress>, Vec<MailAddress>, Vec<MailAddress>) {
-        (
-            rustbird_mime::parse_address_list(&self.to),
-            rustbird_mime::parse_address_list(&self.cc),
-            rustbird_mime::parse_address_list(&self.bcc),
-        )
+        let parse = |text: &str| {
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                rustbird_app::compose::parse_recipient_list(text)
+                    .unwrap_or_else(|_| rustbird_mime::parse_address_list(text))
+            }
+        };
+        (parse(&self.to), parse(&self.cc), parse(&self.bcc))
     }
 
     pub fn to_message(&self, account: &Account, store: &Store) -> Result<ComposeMessage, String> {
@@ -352,6 +356,7 @@ mod tests {
             smtp: None,
             signature: None,
             sync_exclude_folders: vec![],
+            folder_prefix: None,
         };
         let msg = s
             .to_message(&acc, &Store::new(std::env::temp_dir()))

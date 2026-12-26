@@ -114,25 +114,13 @@ fn b64url_nopad(data: &[u8]) -> String {
 }
 
 /// PKCE verifier from OS randomness (43 chars, RFC 7636 minimum length).
-fn pkce_verifier() -> String {
+fn pkce_verifier() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
     let mut buf = [0u8; 32];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        // Fallback mixer (still unique-timestamped); /dev/urandom should
-        // exist on every supported platform, incl. Windows via Git Bash —
-        // on native Windows this path is only a best-effort fallback.
-        let seed = now_unix() as u64 ^ (std::process::id() as u64) << 32;
-        let mut x = seed;
-        for b in buf.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x & 0xff) as u8;
-        }
-    }
-    b64url_nopad(&buf)
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| "OS secure random generator unavailable".to_string())?;
+    Ok(b64url_nopad(&buf))
 }
 
 /// PKCE S256 challenge: base64url-nopad(SHA256(verifier)).
@@ -237,34 +225,53 @@ fn key_for(cfg: &ServerConfig) -> String {
 
 impl TokenStore {
     fn load(path: &Path) -> TokenStore {
-        match std::fs::read(path) {
+        let profile = path.parent().unwrap_or_else(|| Path::new("."));
+        match rustbird_core::secure::read_profile_bytes(profile, path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
             Err(_) => TokenStore::default(),
         }
     }
     fn save(&self, path: &Path) -> std::io::Result<()> {
+        let profile = path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            f.write_all(&bytes)?;
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        std::fs::write(path, bytes)
+        rustbird_core::secure::write_profile_bytes(profile, path, &bytes, true)
     }
     pub fn put(&mut self, cfg: &ServerConfig, entry: TokenEntry) {
         self.entries.insert(key_for(cfg), entry);
     }
+}
+
+/// Import/overwrite only the refresh token for `cfg` (used when adopting a
+/// sign-in session from another client); any cached access token is cleared
+/// so the next use refreshes with this token.
+pub fn save_refresh_token(
+    profile_dir: &Path,
+    cfg: &ServerConfig,
+    refresh_token: &str,
+) -> ProtoResult<()> {
+    let path = store_path(profile_dir);
+    let mut store = TokenStore::load(&path);
+    store.entries.insert(
+        key_for(cfg),
+        TokenEntry {
+            refresh_token: refresh_token.to_string(),
+            access_token: None,
+            access_expires_at: 0,
+        },
+    );
+    store.save(&path).map_err(ProtoError::Io)
+}
+
+/// Whether a usable stored OAuth token exists for `cfg` (without refreshing).
+pub fn has_stored_token(profile_dir: &Path, cfg: &ServerConfig) -> bool {
+    let store = TokenStore::load(&store_path(profile_dir));
+    store
+        .entries
+        .get(&key_for(cfg))
+        .is_some_and(|e| !e.refresh_token.is_empty() || e.access_token.is_some())
 }
 
 /// Persist tokens obtained from a completed loopback sign-in.
@@ -353,7 +360,15 @@ fn dotenv_value(profile_dir: Option<&Path>, key: &str) -> Option<String> {
     }
     candidates.push(PathBuf::from(".env"));
     for path in candidates {
-        if let Ok(contents) = std::fs::read_to_string(&path) {
+        let text = match profile_dir {
+            Some(p) if path == p.join(".env") => {
+                rustbird_core::secure::read_profile_bytes(p, &path)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+            }
+            _ => std::fs::read_to_string(&path).ok(),
+        };
+        if let Some(contents) = text {
             if let Some((_, v)) = parse_env_str(&contents).into_iter().find(|(k, _)| k == key) {
                 if !v.is_empty() {
                     return Some(v);
@@ -428,6 +443,21 @@ pub fn resolve_client_secret(
 /// Get a valid bearer token for `cfg`, refreshing if needed.
 /// Errors with a sign-in hint when no refresh token exists yet.
 pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<String> {
+    bearer_token_inner(cfg, profile_dir, false)
+}
+
+/// Force a refresh-token exchange, ignoring any cached access token.
+/// Used when a mail server rejects a cached token before its recorded
+/// expiry (revoked, password changed, or conditional-access reset).
+pub fn refresh_bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<String> {
+    bearer_token_inner(cfg, profile_dir, true)
+}
+
+fn bearer_token_inner(
+    cfg: &ServerConfig,
+    profile_dir: &Path,
+    force_refresh: bool,
+) -> ProtoResult<String> {
     let oauth = cfg
         .oauth
         .as_ref()
@@ -437,15 +467,17 @@ pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<Strin
     let key = key_for(cfg);
     let now = now_unix();
     let entry = store.entries.get(&key).cloned().unwrap_or_default();
+    if !force_refresh {
+        if let Some(tok) = entry.access_valid(now) {
+            return Ok(tok.to_string());
+        }
+    }
     if entry.refresh_token.is_empty() {
         return Err(ProtoError::Auth(format!(
             "no OAuth refresh token for {} — run `rustbird account oauth` (or Sign in with {} in the GUI) first",
             key,
             oauth.provider.label()
         )));
-    }
-    if let Some(tok) = entry.access_valid(now) {
-        return Ok(tok.to_string());
     }
     let secret = client_secret(cfg, Some(profile_dir))?;
     let mut params: Vec<(String, String)> = vec![
@@ -456,11 +488,12 @@ pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<Strin
     if let Some(s) = secret {
         params.push(("client_secret".into(), s));
     }
-    if oauth.provider == OAuthProvider::Microsoft {
-        // v2 endpoint: request the same mail scopes again so the access
-        // token stays audience-bound to outlook.office.com.
-        params.push(("scope".into(), endpoints(oauth.provider).scope.into()));
-    }
+    // Microsoft refresh tokens are bound to the scopes originally granted
+    // (for imported Thunderbird sessions: IMAP/POP/SMTP + offline_access).
+    // Re-requesting our full authorize scope here can include scopes the
+    // original consent did not grant, which fails with AADSTS70000. Omitting
+    // `scope` lets the v2 endpoint issue an access token for the original
+    // grant, matching Thunderbird's own refresh behavior.
     let tokens = post_token(oauth.provider, &params).map_err(|e| match e {
         ProtoError::Auth(m) if m.contains("invalid_grant") => ProtoError::Auth(format!(
             "{} — the sign-in for {} expired or was revoked; sign in with {} again",
@@ -585,7 +618,9 @@ fn post_token(provider: OAuthProvider, params: &[(String, String)]) -> ProtoResu
     let ep = endpoints(provider);
     let body = form_encode(params);
     let connector = native_tls::TlsConnector::new().map_err(|e| ProtoError::Auth(e.to_string()))?;
-    let tcp = std::net::TcpStream::connect((ep.token_host, 443)).map_err(ProtoError::Io)?;
+    let tcp = crate::connect_tcp(ep.token_host, 443)?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
     let mut tls = connector
         .connect(ep.token_host, tcp)
         .map_err(|e| ProtoError::Auth(e.to_string()))?;
@@ -723,8 +758,8 @@ fn bind_loopback() -> Result<(Vec<TcpListener>, u16), String> {
     Ok((listeners, port))
 }
 
-const SIGNIN_OK_PAGE: &str = "<html><body><h2>Rustbird signed in</h2><p>You can close this tab and return to Rustbird.</p></body></html>";
-const SIGNIN_FAIL_PAGE: &str = "<html><body><h2>Rustbird sign-in failed</h2><p>Return to Rustbird for details.</p></body></html>";
+const SIGNIN_OK_PAGE: &str = "<html><body><h2>Bloodbird signed in</h2><p>You can close this tab and return to Bloodbird.</p></body></html>";
+const SIGNIN_FAIL_PAGE: &str = "<html><body><h2>Bloodbird sign-in failed</h2><p>Return to Bloodbird for details.</p></body></html>";
 
 /// Wait for the provider's redirect and return its query string.
 /// Connections that carry neither `code` nor `error` (favicon fetches,
@@ -767,11 +802,17 @@ fn wait_for_redirect(listeners: &[TcpListener], timeout: Duration) -> Result<Str
         let is_code = query_param(query, "code").is_some();
         let is_error = query_param(query, "error").is_some();
         if !is_code && !is_error {
-            conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .ok();
+            conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .ok();
             continue;
         }
-        let page = if is_code { SIGNIN_OK_PAGE } else { SIGNIN_FAIL_PAGE };
+        let page = if is_code {
+            SIGNIN_OK_PAGE
+        } else {
+            SIGNIN_FAIL_PAGE
+        };
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             page.len(),
@@ -798,7 +839,7 @@ pub fn run_loopback_oauth<F: FnOnce(&str)>(
     let name = provider.label();
     let (listeners, port) = bind_loopback()?;
     let redirect_uri = format!("http://{}:{}/", endpoints(provider).redirect_host, port);
-    let verifier = pkce_verifier();
+    let verifier = pkce_verifier()?;
     let url = build_auth_url(
         provider,
         client_id,
@@ -897,7 +938,11 @@ mod tests {
             "{}",
             url
         );
-        assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A53123%2F"), "{}", url);
+        assert!(
+            url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A53123%2F"),
+            "{}",
+            url
+        );
         assert!(url.contains("IMAP.AccessAsUser.All"), "{}", url);
         assert!(url.contains("SMTP.Send"), "{}", url);
         assert!(url.contains("offline_access"), "{}", url);
@@ -939,7 +984,7 @@ mod tests {
         let query = wait_for_redirect(&listeners, Duration::from_secs(10)).unwrap();
         let (stray, real) = client.join().unwrap();
         assert!(stray.starts_with("HTTP/1.1 404"), "{}", stray);
-        assert!(real.contains("Rustbird signed in"), "{}", real);
+        assert!(real.contains("Bloodbird signed in"), "{}", real);
         assert_eq!(query_param(&query, "code").as_deref(), Some("abc/def"));
     }
 
@@ -1002,7 +1047,10 @@ mod tests {
             Some("me@contoso.onmicrosoft.com")
         );
         // A non-address preferred_username (e.g. a phone number) is ignored.
-        let phone = format!("x.{}.y", b64url_nopad(br#"{"preferred_username":"+15550100"}"#));
+        let phone = format!(
+            "x.{}.y",
+            b64url_nopad(br#"{"preferred_username":"+15550100"}"#)
+        );
         assert_eq!(email_from_id_token(&phone), None);
     }
 
@@ -1013,7 +1061,7 @@ mod tests {
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-        let v = pkce_verifier();
+        let v = pkce_verifier().unwrap();
         assert_eq!(v.len(), 43);
         assert!(v
             .bytes()
@@ -1043,7 +1091,9 @@ mod tests {
             }
         };
         assert_eq!(
-            resolve_secret_with(&mk_cfg("own-client"), env).unwrap().as_deref(),
+            resolve_secret_with(&mk_cfg("own-client"), env)
+                .unwrap()
+                .as_deref(),
             Some("my-secret")
         );
         // No env value: hard error, never a built-in fallback secret.
@@ -1132,6 +1182,46 @@ mod tests {
         assert_eq!(e.access_valid(3000), None);
         let e2 = TokenEntry::default();
         assert_eq!(e2.access_valid(0), None);
+    }
+
+    #[test]
+    fn forced_refresh_ignores_cached_access_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustbird-oauth-force-refresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            security: rustbird_core::Security::Tls,
+            username: "me@gmail.com".into(),
+            password_env: None,
+            password_keychain: None,
+            oauth: Some(rustbird_core::OAuthConfig {
+                provider: OAuthProvider::Google,
+                client_id: "cid".into(),
+                client_secret_env: "S".into(),
+            }),
+        };
+        let path = store_path(&dir);
+        let mut store = TokenStore::default();
+        store.put(
+            &cfg,
+            TokenEntry {
+                refresh_token: String::new(),
+                access_token: Some("cached-token".into()),
+                access_expires_at: now_unix() + 3600,
+            },
+        );
+        store.save(&path).unwrap();
+        // Normal lookup accepts the still-valid cached access token.
+        assert_eq!(bearer_token(&cfg, &dir).unwrap(), "cached-token");
+        // A rejected token must bypass the cache and require a refresh token.
+        let err = refresh_bearer_token(&cfg, &dir).unwrap_err();
+        assert!(err.to_string().contains("no OAuth refresh token"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

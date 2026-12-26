@@ -82,6 +82,7 @@ pub(crate) fn sync_account_with_client(
                 id: local_id.clone(),
                 name: remote.display_name.clone(),
                 events: Vec::new(),
+                tasks: Vec::new(),
             });
         if !remote.display_name.is_empty() {
             cal.name = remote.display_name.clone();

@@ -1,394 +1,82 @@
+# Bloodbird
+
 <p align="center">
   <img src="crates/rustbird-gui/assets/icon.png" alt="" width="128" height="128">
 </p>
 
-<h1 align="center">Rustbird</h1>
+**Bloodbird 0.0.1** is a fork of [Rustbird](https://github.com/PycKamil/rustbird):
+a native, Thunderbird-style desktop mail client written in Rust with GPUI.
+It keeps Rustbird's mail engine, local profile/store format, and desktop
+workflow while giving the project its own release line and branding.
 
-<p align="center">
-  An independent mail client written in Rust — a from-scratch
-  reimplementation of the mail-engine core of
-  <a href="https://github.com/thunderbird/thunderbird-desktop">Thunderbird</a>
-  (<code>mailnews/</code>: IMAP, POP3, SMTP, MIME, Maildir/mbox storage, search,
-  address book, compose) without the Gecko/XUL runtime.
-</p>
+## Highlights
 
-<p align="center">
-  <a href="#benchmark">Benchmark</a>
-  &nbsp;·&nbsp;
-  <a href="#coverage">Coverage</a>
-  &nbsp;·&nbsp;
-  <a href="#build--test">Build</a>
-</p>
+- **Native Rust desktop mail client** with a Thunderbird-style three-pane GPUI
+  layout, resizable panes, quick filters, threaded messages and saved searches.
+- **Encrypted local mail store** with Parquet/SQLite/Mbox/CAS storage,
+  Thunderbird profile and sign-in import, and encrypted backups.
+- **Gmail/Outlook OAuth2**, IMAP/POP3/SMTP sync with IDLE, CONDSTORE/QRESYNC
+  and large-mailbox streaming support.
+- **Calendar, contacts, compose, PDF viewer/editor and encrypted backups**,
+  plus a CLI, TUI and read-only MCP server.
 
-![Rustbird promo image: the Rustbird app icon above its three-pane mail window with a welcome message open](crates/rustbird-gui/assets/promo.png)
+Bloodbird is not affiliated with or endorsed by Mozilla. "Thunderbird" is a
+trademark of the Mozilla Foundation, used only to describe compatibility and
+the sources credited in [NOTICE](NOTICE). Rustbird's MPL-2.0 license and
+notices are preserved in [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Thunderbird itself is a ~650 MB C++/JS/XUL codebase on top of Gecko.
-Rustbird re-implements its mail engine as ordinary Rust crates driven by a
-CLI, a terminal UI, and a desktop GUI (GPUI — see below).
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for
-the subsystem mapping and [docs/PARITY.md](docs/PARITY.md) for what is and
-is not ported.
+## Download
 
-**Trademark note:** Rustbird is an independent project and is not affiliated with or endorsed by Mozilla. "Thunderbird" is a trademark of the Mozilla Foundation, used here only to describe compatibility and the `mailnews/` sources credited in [NOTICE](NOTICE).
+Windows x64 build: [Bloodbird 0.0.1 release](https://github.com/ruletz/bloodbird/releases/tag/v0.0.1)
+(`Bloodbird-0.0.1-windows-x64.zip`). Extract and run `bloodbird.exe`.
 
-## Benchmark
+## Build and run
 
-Opening a generated Inbox of 5,000 complex messages (43.6 MiB mbox;
-corpus v2: plain/long quoted-text, HTML multipart/alternative, mixed with
-1,760 attachments, nested multipart, encoded-word/unicode headers) with
-warm caches, median of 5 runs, Rustbird release build vs Thunderbird 162.0,
-each in its own fresh profile. Apple M4 Pro, 48 GB, macOS 27.2.1 (2026-12-15).
-
-| Metric | Rustbird | Thunderbird 162.0 |
-|---|---|---|
-| Window with the Inbox | **0.25 s** | 0.78 s |
-| Ready (CPU settled) | **0.26 s** | 1.75 s |
-| CPU time until ready | **0.67 s** | 2.24 s |
-| Memory when ready (footprint, all processes) | **185 MiB** | 750 MiB |
-| Peak memory (footprint, all processes) | **188 MiB** | 750 MiB |
-| Peak memory (RSS, all processes) | **111 MiB** | 835 MiB |
-| Memory at 90 s (footprint, all processes) | **72 MiB** | 510 MiB |
-| Memory at 90 s (RSS, all processes) | **110 MiB** | 825 MiB |
-| Idle CPU, 60–90 s after launch | **0.1 %** of a core | 0.4 % |
-| Disk written by 90 s | **0.0 MiB** | 1.1 MiB |
-| Processes | **1** | 5 |
-| Quit | **0.03 s** | 0.09 s |
-| App bundle on disk | **20.8 MiB** | 554.8 MiB |
-| Main executable (Thunderbird: + XUL) | **18.2 MiB** | 379.5 MiB |
-| Profile on disk after the runs | **52.9 MiB** | 69.7 MiB |
-
-Both apps are measured the same way from outside by
-[`bench/bench.py`](bench/README.md): the whole process tree is sampled
-with `proc_pid_rusage` every 250 ms, "ready" is the first 2 s after the
-window with < 10 % of a core in use, quit is a quit Apple event to that
-pid. Raw samples: [`bench/results/2026-12-15-1706.md`](bench/results/2026-12-15-1706.md).
-Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
-
-## Coverage
-
-<!-- coverage:start -->
-**41 of 51 items done (80%).** 40 match Thunderbird's behaviour, 1 works with open gaps, and 10 are left out. An item is one row of the ledger in [docs/PARITY.md](docs/PARITY.md): a `mailnews/` subsystem or a user-facing feature. Rustbird ports the mail engine; Thunderbird's Gecko/XUL platform is replaced (GPUI), not ported. One more item, the MCP server, is Rustbird-only and excluded from these totals.
-
-```mermaid
-%%{init: {"theme": "base", "themeVariables": {"pie1": "#2da44e", "pie2": "#d4a72c", "pie3": "#8c959f", "pie4": "#cf222e", "pieStrokeColor": "#ffffff", "pieOuterStrokeColor": "#ffffff", "pieSectionTextColor": "#ffffff", "pieLegendTextColor": "#8c959f", "pieTitleTextColor": "#8c959f"}}}%%
-pie showData
-    "Matches Thunderbird" : 40
-    "Works, with open gaps" : 1
-    "Left out / not yet ported" : 10
-```
-
-<details><summary>By area</summary>
-
-| What | Matches | With gaps | Left out | Done |
-|---|---:|---:|---:|---|
-| Mail accounts & store: Maildir, mbox, folders, search index | 5 | 0 | 1 | `█████████████████░░░` 83% |
-| MIME: parse/build, RFC 2047, HTML→text | 4 | 0 | 0 | `████████████████████` 100% |
-| Wire protocols & sync: IMAP, POP3, SMTP, TLS, OAuth2 | 11 | 0 | 0 | `████████████████████` 100% |
-| Compose & search: editor, drafts/outbox, threading, filters, tags | 6 | 1 | 1 | `██████████████████░░` 88% |
-| Address book & calendar: local contacts, .ics, recurrence | 7 | 0 | 2 | `████████████████░░░░` 78% |
-| Interfaces: GPUI GUI, threads, CLI, TUI, HTML mail | 5 | 0 | 2 | `██████████████░░░░░░` 71% |
-| Security & platform: passwords, encryption, add-ons | 2 | 0 | 4 | `███████░░░░░░░░░░░░░` 33% |
-| Rustbird-only: MCP server for agents | 1 | 0 | 0 | `████████████████████` 100% |
-| **All** | **40** | **1** | **10** | `████████████████░░░░` 80% |
-
-"Done" is implemented (matches + with-gaps) over all items in the area; **All** excludes the Rustbird-only row. One partial item remains: message filters (CLI, GUI editor, applied at sync) support a subset of Thunderbird's conditions and actions — no copy/forward/reply/priority actions or date/status conditions yet (see [docs/PARITY.md](docs/PARITY.md)).
-
-</details>
-<!-- coverage:end -->
-
-Left out on purpose or not yet ported: the Gecko/XUL runtime (replaced by GPUI), Thunderbird profile import, CardDAV/LDAP, tasks/alarms, OpenPGP/S-MIME, add-ons, chat/RSS/NNTP, EWS/MAPI/mobile sync, Fluent localisation, Thunderbird themes, and saved searches/virtual folders — every row is in [docs/PARITY.md](docs/PARITY.md), nothing is stubbed silently.
-
-## Build & test
-```sh
-cargo build --release        # binaries: target/release/rustbird (+ rustbird-gui)
-cargo test --workspace       # unit + mock-server + CLI e2e tests
-```
-
-Requires a stable Rust toolchain. Dependencies: `serde`, `serde_json`,
-`native-tls`, `crossterm`, `gpui-kit`, `rfd`.
-
-## GUI
+Requires a stable Rust toolchain (Rust 1.92 tested). Internal crate and binary
+names remain `rustbird-*` for compatibility with the upstream Rustbird code.
 
 ```sh
-cargo run -p rustbird-gui --release            # or ./target/release/rustbird-gui
-rustbird-gui --profile DIR                     # same profile as the CLI
-```
-On macOS, `gpui-kit` brings the platform backend (including `font-kit`
-text rendering), so building does not require the Metal compiler
-(`metal`/`metallib` from a full Xcode install).
+cargo build --release          # binaries: rustbird, rustbird-gui, rustbird-design
+cargo test --workspace         # unit + mock-server + CLI e2e tests
 
-For a bundled macOS app (Dock/Finder icon from
-`crates/rustbird-gui/assets/icon.icns`, ad-hoc signed):
+# Thunderbird-style design-parity desktop app
+cargo run -p rustbird-design --release
+./target/release/rustbird-design --profile DIR
 
-```sh
-./scripts/build-app.sh   # -> target/release/Rustbird.app
-open target/release/Rustbird.app
+# Functional-parity desktop app
+cargo run -p rustbird-gui --release
+./target/release/rustbird-gui --profile DIR
 ```
 
-Signed and notarized macOS release builds come from
-`scripts/release.sh`; Linux and Windows builds from the GitHub Actions
-release workflow. See [docs/RELEASING.md](docs/RELEASING.md).
+On Windows the desktop apps are GUI-subsystem executables with the Bloodbird
+icon and metadata. On Linux the GPUI/keyring system libraries are required
+(see the upstream build notes in [docs/](docs/)).
 
-Building on Linux needs the GPUI and keyring system libraries, e.g. on
-Debian/Ubuntu: `pkg-config clang libxkbcommon-x11-dev libwayland-dev
-libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev
-libdbus-1-dev` (the full list is in `.github/workflows/release.yml`).
+## Project layout
 
-Regenerate the icon assets from the source artwork with
-`packaging/macos/generate-icons.py`.
-
-Thunderbird-style three-pane mail window (GPUI, no webview).
-
-The GUI is built with [GPUI Kit](https://github.com/longbridge/gpui-kit)
-(`gpui-kit` 1.x: GPUI + styled components + Lucide icons, one dependency):
-kit `Button`/`Avatar`/`Switch`/icons throughout. Appearance (Settings →
-Appearance) is System (follows OS light/dark live) or forced Light/Dark,
-persisted in `settings.json`; brand primary `#0060df` in both modes.
-
-- Navigation rail (Mail / Calendar, Contacts, Accounts, Settings;
-  Cmd+1 / Cmd+2 switch sections, last section is remembered).
-- Mail toolbar (folder search, Get Messages); New message in the folder
-  pane; Reply/Reply All/Forward/Flag/Archive/Junk/Delete in the reading pane.
-- Left folder pane with unread-count badges; centre message list with
-  sender avatars (unread bold + dot, flag marker, attachment `@`);
-  right reading pane (selectable — drag to select, Cmd+C copies; URLs
-  highlighted): the `text/html` part rendered sanitized when present
-  (remote images blocked until requested, `cid:` images inlined) and
-  plain text unchanged for plain-only mail, with a "View as plain text"
-  toggle; full headers, attachment cards (Save…), and collapsible HTML
-  source.
-- Compose dialog: From picker, To/Cc/Bcc, attachments via file picker,
-  Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
-- Account Settings dialog (add/remove accounts, same env-var password
-  rule), Address Book dialog (search/add/import/export vCard).
-- Calendar view (full window): Day / Week / Month layouts with
-  colour-coded events from every visible calendar, an all-day lane,
-  overlapping events side by side, and a now-line; sidebar with a mini
-  month, calendar list (show/hide, per-calendar `.ics` import/export, new
-  calendar). Click an hour slot (or double-click a month cell) to create
-  an event, click an event to edit/move/delete it (all-day,
-  Daily/Weekly/Monthly/Yearly recurrence). Keys: T today, ←/→ navigate,
-  D/W/M view, N new event.
-  Get Messages also syncs Google Calendar into local calendars
-  (read-only CalDAV mirror) for signed-in accounts; CLI equivalent is
-  `rustbird sync --calendar`. Sign-ins granted before the calendar
-  OAuth scope was added must sign in again once.
-- Sync and SMTP send run on background threads; the status bar shows
-  progress and results. All state lives in the same profile/Maildir
-  as the CLI — the two front-ends are interchangeable.
-- Background sync (Settings → General → Background sync): every
-  account is checked on a timer (Off/5/10/15/30/60 min — Thunderbird's
-  biff interval); new mail raises a macOS notification (fixed
-  identifier, so it replaces rather than stacks). IDLE push and the
-  startup sync notify too; the manual Get Messages button stays quiet.
-
-## Quick start
-
-```sh
-export RUSTBIRD_HOME=~/.rustbird          # or pass --profile DIR anywhere
-export MYMAIL_PW='…'                       # password lives in env, never on disk
-
-rustbird init
-rustbird account add --email you@example.com --name "You"
-  --imap mail.example.com:993 --imap-user you --imap-security tls
-  --smtp mail.example.com:465  --smtp-user you  --smtp-security tls
-  --password-env MYMAIL_PW
-
-rustbird sync --imap                     # download new mail (incremental)
-rustbird mail list                       # Inbox
-rustbird mail search from:alice is:unread
-rustbird mail read <id-prefix>
-rustbird compose --to bob@example.com --subject "Hi" --body "Hello"   # sends via SMTP
-rustbird compose --to bob@example.com --subject "Later" --body-file draft.txt --draft
-rustbird tui                             # three-pane terminal UI
-```
-
-## Commands
-
-| Area | Commands |
+| Path | Purpose |
 |---|---|
-| Profile | `init` |
-| Accounts | `account add`, `account list` |
-| Folders | `folder list\|create\|delete` |
-| Mail | `mail list\|read\|search\|flags\|tag\|untag\|delete\|move\|junk\|not-junk`, `compose`, `import-mbox`, `export-mbox` |
-| Tags | `tag list\|add\|rename\|color\|delete` (Thunderbird-compatible; synced as IMAP keywords) |
-| Network | `sync [--imap\|--pop3] [--delete-from-server] [--calendar]` |
-| Address book | `addressbook list\|search\|add\|import\|export` (vCard) |
-| UI | `tui` |
+| `crates/rustbird-core` | accounts, folders, flags, search, address book, dates |
+| `crates/rustbird-mime` | RFC 5322/MIME parsing/building, RFC 2047, HTML to text |
+| `crates/rustbird-store` | encrypted storage backends, Gloda index, mbox import/export |
+| `crates/rustbird-proto` | IMAP4rev1, POP3, SMTP, OAuth and CalDAV clients |
+| `crates/rustbird-app` | account sync, SMTP send/draft/outbox, Gmail provisioning |
+| `crates/rustbird-design` | Thunderbird design-parity GPUI desktop app |
+| `crates/rustbird-gui` | functional-parity GPUI desktop app |
+| `crates/rustbird-cli` | `rustbird` CLI and crossterm TUI |
+| `crates/rustbird-media` | HTML view, remote images, PDF preview/stamping |
+| `crates/rustbird-mcp` | read-only MCP server |
+| `docs/` | architecture, parity ledger, upstream release notes |
 
-Every command accepts `--json` for machine-readable output (list/search/
-account/addressbook). Mail ids may be given as any unique prefix/substring
-of the printed Maildir key.
+## Fork notes
 
-Search syntax (whitespace = AND): bare words match subject/from/to/body;
-`from:`, `to:`, `subject:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`,
-`has:attachment`, `is:unread|read|flagged|deleted`, `tag:NAME` (`tag:"to do"`); `"quoted phrases"` work.
-
-## Profile layout
-
-```
-$RUSTBIRD_HOME/
-  accounts.json      accounts + server settings (password = env-var/keychain *name* only)
-  addressbook.json   local contacts
-  templates.json     compose templates (CLI `template` commands)
-  spam.json          junk-filter training counts (tokens)
-  tags.json          tag definitions: name, color, IMAP keyword (default: Thunderbird's five)
-  gloda.sqlite3      full-text search index (rebuilt/reconciled on search)
-  Calendars/<id>.ics   local calendars (iCalendar, one file per calendar)
-  sync/<acct>-imap.json, <acct>-pop3.json, <acct>-condstore.json   server UID/UIDL/modseq maps
-  Mail/
-    message-tags.json   tag keywords per message key (follow moves)
-    Inbox/{cur,new,tmp}
-    .Sent/{cur,new,tmp}   .Drafts/  .Trash/  .Archive/  .Junk/  .Outbox/
-    .A.B.C/{cur,new,tmp}   nested folder A/B/C (Maildir++ '.' separator)
-```
-
-Mail is stored as a standard [Maildir](https://en.wikipedia.org/wiki/Maildir):
-flags live in filenames (`:2,SF`), so other Maildir tools (Dovecot, mutt)
-can read the same store. mbox import/export is supported for migration
-from Thunderbird's default mbox folders.
-
-## Security notes
-
-- Passwords are **never written to the profile**: accounts reference
-  them by environment-variable name (`--password-env VAR`, checked
-  first) or by OS keychain item name (`--password-keychain ACCT`
-  in the CLI, keychain fields in GUI Account Settings; service
-  `rustbird`): the macOS Keychain via the `security` tool, the Secret
-  Service (GNOME Keyring / KWallet) on Linux, Credential Manager on
-  Windows.
-- Implicit TLS (ports 993/995/465) via `native-tls`; STARTTLS
-  (`starttls` security) upgrades the plain connection after the
-  greeting via `rustls` (IMAP CAPABILITY / POP3 STLS / SMTP EHLO
-  checks; refuses to downgrade when not advertised).
-- No message encryption/signing (OpenPGP/S-MIME) yet — see PARITY.md.
-- **OAuth2 (Gmail/Google Workspace):** Rustbird ships **no** OAuth client.
-  Register your own Google Cloud OAuth client (type **Desktop app**:
-  console.cloud.google.com → APIs & Services → Credentials → Create OAuth
-  client ID) and supply its ID/secret via the environment: exported vars,
-  a `<profile>/.env` file (mode 0600; template: `.env.example` at the repo
-  root), or `./.env`. Flow is loopback + PKCE like upstream Thunderbird.
-
-  Fastest path — one-click Gmail sign-in once `GOOGLE_OAUTH_CLIENT_ID` and
-  `GOOGLE_OAUTH_SECRET` are set (env or `<profile>/.env`): in the GUI press
-  **Add Gmail (one click)** in Account Settings (or CLI:
-  `rustbird account gmail`). Browser sign-in only; the account is created
-  from the signed-in email (ID token) with Gmail hosts and
-  `[Gmail]/All Mail` excluded:
-
-  ```sh
-  rustbird account gmail        # or the GUI one-click button
-  rustbird sync --imap          # XOAUTH2 from now on
-  ```
-
-  Manual equivalent:
-
-  ```sh
-  rustbird account add --email you@gmail.com --name You \
-    --imap imap.gmail.com:993 --imap-user you@gmail.com --imap-security tls \
-    --smtp smtp.gmail.com:465 --smtp-user you@gmail.com --smtp-security tls \
-    --oauth-client-id "$GOOGLE_OAUTH_CLIENT_ID" \
-    --oauth-client-secret-env GOOGLE_OAUTH_SECRET \
-    --exclude-folder '[Gmail]/All Mail'
-  rustbird account oauth                 # browser sign-in (loopback + PKCE)
-  ```
-
-  Or pass your own client explicitly (`--oauth-client-id … --oauth-client-secret-env VAR`,
-  secret read from the named env var / `.env`, never stored in the profile).
-  Profiles created with older Rustbird builds used a built-in client that no
-  longer ships: re-run sign-in (`rustbird account oauth` / GUI "Sign in with
-  Google") with your own client to replace the stored refresh token.
-
-  Refresh/access tokens live in `<profile>/oauth.json` (mode 0600).
-  `--exclude-folder` (repeatable, `*` = prefix) skips remote folders at
-  sync time — recommended for `[Gmail]/All Mail`, which would otherwise
-  duplicate every message. The GUI also provides the manual fields and
-  a "Sign in with Google" button in Account Settings (blank OAuth fields =
-  `GOOGLE_OAUTH_CLIENT_ID`/`GOOGLE_OAUTH_SECRET` from env or `<profile>/.env`).
-
-- **OAuth2 (Microsoft 365 / Outlook.com / Hotmail):** Microsoft has turned
-  off password login for these accounts; sign in with Microsoft instead.
-  In the GUI press **Add Microsoft 365 / Outlook (one click)** in Account
-  Settings, or:
-
-  ```sh
-  rustbird account outlook      # browser sign-in, account auto-created
-  rustbird sync --imap
-  ```
-
-  The account uses `outlook.office365.com` (IMAP 993 / POP3 995) and
-  `smtp.office365.com:587` (STARTTLS) with XOAUTH2. Mail only: Microsoft
-  365 has no CalDAV, so calendars are not synced for these accounts.
-
-  The Microsoft client is a *public* client (no secret). Release builds
-  bake its ID in via `RUSTBIRD_MICROSOFT_CLIENT_ID=<id> cargo build …`;
-  otherwise set `MICROSOFT_OAUTH_CLIENT_ID` (env or `<profile>/.env`). To
-  register one: Microsoft Entra admin center → App registrations → New
-  registration; supported account types "Accounts in any organizational
-  directory and personal Microsoft accounts"; platform **Mobile and desktop
-  applications** with redirect URI `http://localhost`; enable "Allow
-  public client flows"; API permissions (Office 365 Exchange Online, or
-  search "outlook.office.com"): `IMAP.AccessAsUser.All`,
-  `POP.AccessAsUser.All`, `SMTP.Send`, plus `offline_access`, `openid`,
-  `email`. Work/school tenants may require admin consent unless the app's
-  publisher is verified, and tenant admins can disable IMAP/POP/SMTP AUTH
-  per mailbox.
-
-
-## MCP server (agents)
-
-Rustbird can serve [MCP](https://modelcontextprotocol.io) tools so an AI
-agent can look up mail and calendar events. **Read-only** and **off by
-default**. Tools: `list_accounts`, `list_folders`, `list_mail`,
-`search_mail`, `get_message`, `list_calendars`, `list_events`
-(recurring events expanded; body text capped, no attachment contents).
-
-Two transports, same profile data:
-
-- **GUI Settings → Agent access (MCP) → Enable MCP server**: serves
-  Streamable HTTP on `http://127.0.0.1:8787/mcp` while the app runs
-  (loopback only; change `mcp_port` in `<profile>/settings.json`).
-- **CLI stdio** (for clients that spawn a command):
-
-  ```sh
-  rustbird mcp [--profile DIR]            # stdio
-  rustbird mcp --http [--port N]          # loopback HTTP, foreground
-  ```
-
-  Claude Desktop-style config:
-
-  ```json
-  {
-    "mcpServers": {
-      "rustbird": {
-        "command": "/absolute/path/to/rustbird",
-        "args": ["--profile", "/path/to/profile", "mcp"]
-      }
-    }
-  }
-  ```
-
-  HTTP clients point at `http://127.0.0.1:8787/mcp` with the GUI
-  toggle on. `search_mail` accepts the CLI search syntax (`from:X`,
-  `is:unread`, `before:YYYY-MM-DD`, …); `list_events` accepts
-  `from`/`to` as ISO dates or epoch seconds.
-
-## Crates
-
-| Crate | Role |
-|---|---|
-| `rustbird-core` | domain model: accounts, folders, flags, search queries, address book, dates |
-| `rustbird-mime` | RFC 5322/MIME parse+build, RFC 2047, base64/QP, HTML→text |
-| `rustbird-store` | Maildir storage, mbox import/export, incremental-sync UID maps |
-| `rustbird-proto` | IMAP4rev1 / POP3 / SMTP clients over any `Read+Write` stream |
-| `rustbird-calendar` | iCalendar (RFC 5545) parse/build, RRULE expansion, `.ics` calendar storage |
-| `rustbird-app` | use-case layer shared by every frontend: account sync (per-account lock), SMTP send / draft / outbox, Gmail provisioning |
-| `rustbird-cli` | the `rustbird` binary: CLI + crossterm TUI |
-| `rustbird-gui` | the `rustbird-gui` binary: desktop GUI (mail and calendar views, compose/event/account/address-book dialogs) |
-| `rustbird-mcp` | MCP server: read-only mail/calendar tools over stdio or loopback HTTP |
-
-## License
-
-MPL-2.0 — see [LICENSE](LICENSE); every Rust source file carries the MPL Exhibit A notice. Mail-engine behaviour modelled on Mozilla Thunderbird's `mailnews/` subsystems (also MPL-2.0) is credited in each file's header and listed in [NOTICE](NOTICE).
-
-Rustbird is not affiliated with or endorsed by Mozilla; "Thunderbird" is a trademark of the Mozilla Foundation.
+- Upstream Rustbird: https://github.com/PycKamil/rustbird
+- Bloodbird repository: https://github.com/ruletz/bloodbird
+- Bloodbird keeps upstream's internal `rustbird` crate, binary and
+  `.rustbird-key` profile names so existing Rustbird profiles remain readable.
+- The default profile is `%APPDATA%\Bloodbird` on Windows and `~/.bloodbird`
+  on Unix; override it with `BLOODBIRD_HOME` (or `RUSTBIRD_HOME`). Automatic
+  Thunderbird migration on first launch is off; use **Settings → Backup →
+  Import Thunderbird** explicitly.
+- User-facing branding, window titles, tray labels, About text and Windows
+  version metadata use **Bloodbird 0.0.1**.

@@ -8,15 +8,17 @@ members = [
     "crates/rustbird-cli",
     "crates/rustbird-calendar",
     "crates/rustbird-gui",
+    "crates/rustbird-design",
+    "crates/rustbird-media",
     "crates/rustbird-mcp",
     "crates/rustbird-app",
 ]
 
 [workspace.package]
 edition = "2021"
-version = "0.4.0"
+version = "0.0.1"
 license = "MPL-2.0"
-description = "Rustbird: an independent Rust mail client (mail engine core)"
+description = "Bloodbird: a Rustbird fork - independent Rust mail client (mail engine core)"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive", "alloc", "rc"] }

@@ -15,8 +15,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
-        res.set("ProductName", "Rustbird");
-        res.set("FileDescription", "Rustbird");
+        res.set("ProductName", "Bloodbird");
+        res.set("FileDescription", "Bloodbird");
         res.compile().expect("embed Windows resources");
     }
 }

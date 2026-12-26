@@ -241,7 +241,7 @@ fn render(app: &mut App, store: &Store) -> String {
     let mut out = String::from("\x1b[H\x1b[2J");
 
     // Header
-    let title = format!("Rustbird  {}  ", app.current_folder().unwrap_or("-"));
+    let title = format!("Bloodbird  {}  ", app.current_folder().unwrap_or("-"));
     out.push_str(&format!(
         "\x1b[1m\x1b[7m{}{}\x1b[0m\r\n",
         pad(&title, w),

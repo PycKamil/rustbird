@@ -1,0 +1,29 @@
+{
+  "app": "Hyperbox 0.1.72 (Windows x64 release installer)",
+  "installed_sha256": "6e319922a6db39667f11645f98cfa873ae594cdc697494d143fddc4032d9accb",
+  "date": "2026-12-21",
+  "mode": "demo, isolated HYPERBOX_HOME, HYPERBOX_NO_ANALYTICS=1",
+  "interactive_demo_copies": 1,
+  "interactive_threads": 16,
+  "results": {
+    "window_ms": [1179, 807, 805],
+    "idle_private_mb": 286.5,
+    "idle_rss_mb": 342.7,
+    "rest_private_mb": 336.7,
+    "rest_rss_mb": 400.8,
+    "open_ms": [88.0, 114.2, 98.2, 234.9],
+    "open_median_ms": 106.2,
+    "read20_ms": [110.2, 130.5, 132.8, 202.6, 175.3, 103.8, 187.7, 179.3, 198.3, 163.6, 270.3, 203.2, 197.9, 198.6, 179.3],
+    "read20_median_ms": 179.3,
+    "search_ms": 71.8,
+    "resize_ms": 100.9
+  },
+  "scale_demo_copies": [
+    {"copies": 1, "threads": 16, "private_mb_5s": 306.9, "rss_mb_5s": 362.1, "cpu_s": 3.50},
+    {"copies": 50, "threads": 800, "private_mb_5s": 393.5, "rss_mb_5s": 432.5, "cpu_s": 4.02},
+    {"copies": 100, "threads": 1600, "private_mb_5s": 471.8, "rss_mb_5s": 492.5, "cpu_s": 4.41},
+    {"copies": 200, "threads": 3200, "private_mb_5s": 569.5, "rss_mb_5s": 554.6, "cpu_s": 5.03},
+    {"copies": 300, "threads": 4800, "private_mb_5s": 652.8, "rss_mb_5s": 601.9, "cpu_s": 5.47}
+  ],
+  "caveat": "Hyperbox demo mail is lighter than the generated 5,000-message Rustbird corpus; Rustbird interactive numbers come from bench/results/aspects-2026-12-21-1236.md."
+}
