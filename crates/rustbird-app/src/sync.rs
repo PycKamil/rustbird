@@ -932,6 +932,31 @@ pub fn watch_imap_cancellable(
     tx: std::sync::mpsc::Sender<()>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    watch_imap_cancellable_with(profile, cancel, |acc, cancel| {
+        let tx = tx.clone();
+        watch_imap_account_with(profile_dir, acc, cancel, |_| tx.send(()).is_ok())
+    });
+}
+
+/// Account-aware variant used by the design app: reports the account whose
+/// INBOX changed so only that account needs an immediate incremental sync.
+pub fn watch_imap_cancellable_accounts(
+    profile_dir: &Path,
+    profile: &Profile,
+    tx: std::sync::mpsc::Sender<String>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    watch_imap_cancellable_with(profile, cancel, |acc, cancel| {
+        let tx = tx.clone();
+        watch_imap_account_with(profile_dir, acc, cancel, |id| tx.send(id.to_string()).is_ok())
+    });
+}
+
+fn watch_imap_cancellable_with(
+    profile: &Profile,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    spawn_one: impl Fn(&Account, std::sync::Arc<std::sync::atomic::AtomicBool>) + Sync + Send,
+) {
     let accounts: Vec<Account> = profile
         .accounts
         .iter()
@@ -941,20 +966,20 @@ pub fn watch_imap_cancellable(
     if accounts.is_empty() {
         return;
     }
+    let spawn_one = &spawn_one;
     std::thread::scope(|scope| {
         for acc in &accounts {
-            let tx = tx.clone();
             let cancel = cancel.clone();
-            scope.spawn(move || watch_imap_account(profile_dir, acc, tx, cancel));
+            scope.spawn(move || spawn_one(acc, cancel));
         }
     });
 }
 
-fn watch_imap_account(
+fn watch_imap_account_with(
     profile_dir: &Path,
     acc: &Account,
-    tx: std::sync::mpsc::Sender<()>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: impl Fn(&str) -> bool,
 ) {
     use std::sync::atomic::Ordering;
     let Some(cfg) = &acc.imap else {
@@ -969,13 +994,12 @@ fn watch_imap_account(
             Ok(mut client) => {
                 if authenticate_imap(&mut client, cfg, profile_dir).is_ok() {
                     let caps = client.capabilities().unwrap_or_default();
-                    if caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE"))
-                        && client.select("INBOX").is_ok()
-                    {
+                    let selected = client.select("INBOX").ok();
+                    if caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) && selected.is_some() {
                         match client.idle(std::time::Duration::from_secs(25 * 60)) {
                             Ok(lines) if !lines.is_empty() => {
                                 let _ = client.logout();
-                                if tx.send(()).is_err() {
+                                if !notify(&acc.id) {
                                     return;
                                 }
                                 continue;
@@ -988,6 +1012,35 @@ fn watch_imap_account(
                                 backoff = true;
                             }
                         }
+                    } else if let Some(mut info) = selected {
+                        // Fallback for servers without IDLE: poll INBOX
+                        // existence on the live connection instead of
+                        // waiting for the 10-minute full-sync timer.
+                        loop {
+                            for _ in 0..40 {
+                                if cancel.load(Ordering::Relaxed) {
+                                    let _ = client.logout();
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                            }
+                            match client.select("INBOX") {
+                                Ok(next) => {
+                                    if next.exists != info.exists {
+                                        info = next;
+                                        if !notify(&acc.id) {
+                                            let _ = client.logout();
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    backoff = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = client.logout();
                     } else {
                         let _ = client.logout();
                         backoff = true;

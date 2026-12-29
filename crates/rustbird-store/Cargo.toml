@@ -17,6 +17,7 @@ serde_json.workspace = true
 rusqlite = { version = "0.41", features = ["bundled"] }
 # Parquet message storage: low-level writer/reader only (no arrow).
 parquet = { version = "55", default-features = false, features = ["snap", "flate2"] }
+bytes = "1"
 # Stored-mail key generation and at-rest AES-256-GCM (obfuscation, not a
 # user-password vault: the key lives beside the profile).
 ring = "0.17"

@@ -216,7 +216,7 @@ impl DesignApp {
             .map(|m| special_folder(&m.folder) == Some(SpecialFolder::Junk))
             .unwrap_or(false);
         let (junk_label, junk_op) = if in_junk {
-            ("Mark Not Junk", "notjunk")
+            ("Move back to Inbox", "notjunk")
         } else {
             ("Mark as Junk", "junk")
         };
@@ -311,7 +311,13 @@ impl DesignApp {
                 junk_label,
                 has_msg,
                 cx,
-                move |app, cx| app.act_selected(junk_op, cx),
+                move |app, cx| {
+                    if junk_op == "notjunk" {
+                        app.move_back_to_inbox();
+                    } else {
+                        app.act_selected(junk_op, cx);
+                    }
+                },
             ))
             .child(self.icon_button(
                 "tb-read",
@@ -2410,7 +2416,7 @@ impl DesignApp {
         }
         let in_junk = special_folder(&msg.folder) == Some(SpecialFolder::Junk);
         let (junk_label, junk_op) = if in_junk {
-            ("Mark Not Junk", "notjunk")
+            ("Move back to Inbox", "notjunk")
         } else {
             ("Mark as Junk", "junk")
         };
@@ -2465,7 +2471,13 @@ impl DesignApp {
                 junk_label,
                 true,
                 cx,
-                move |app, cx| app.act_selected(junk_op, cx),
+                move |app, cx| {
+                    if junk_op == "notjunk" {
+                        app.move_back_to_inbox();
+                    } else {
+                        app.act_selected(junk_op, cx);
+                    }
+                },
             ))
             .child(self.icon_button(
                 "rp-move",

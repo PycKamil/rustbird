@@ -16,12 +16,14 @@
 //! Legacy Maildir folders (`cur/` + `new/`) are migrated on `init()`
 //! and kept aside as `*.maildir-backup`.
 
+use bytes::Bytes;
 use parquet::basic::Compression;
 use parquet::column::reader::{get_typed_column_reader, ColumnReader};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
-use parquet::file::reader::{FileReader, RowGroupReader, SerializedFileReader};
+use parquet::file::reader::{ChunkReader, FileReader, Length, RowGroupReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
@@ -105,12 +107,24 @@ const ROTATION_META_FILE: &str = ".rustbird-rotation.json";
 const PARQUET_ROW_GROUP_ROWS: usize = 64;
 const PARQUET_PAGE_BYTES: usize = 128 * 1024;
 const PARQUET_WRITE_BATCH: usize = 16;
+/// Keep parsed Parquet readers (footer metadata + key index) for the folders
+/// currently being browsed. Re-parsing a footer per message is the difference
+/// between instant paging and a visible stall on multi-GB mailboxes.
+const PARQUET_READER_CACHE_CAP: usize = 8;
 
 fn parquet_writer_properties() -> WriterProperties {
     WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .set_data_page_size_limit(PARQUET_PAGE_BYTES)
         .set_write_batch_size(PARQUET_WRITE_BATCH)
+        // The key index is built by the store itself, so Parquet predicate
+        // metadata is not needed.  In particular, plain min/max statistics on
+        // the encrypted `raw` column would copy the smallest and largest whole
+        // messages into every row group's footer (tens of MB for a large
+        // mailbox), making every new reader parse megabytes of metadata.
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .set_offset_index_disabled(true)
         .build()
 }
 
@@ -822,6 +836,13 @@ fn read_parquet_string_columns(
 ) -> StoreResult<Option<Vec<Vec<String>>>> {
     let file = std::fs::File::open(path)?;
     let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+    read_parquet_string_columns_from(&reader, columns)
+}
+
+fn read_parquet_string_columns_from<R: ChunkReader + 'static>(
+    reader: &SerializedFileReader<R>,
+    columns: &[&str],
+) -> StoreResult<Option<Vec<Vec<String>>>> {
     let schema = reader.metadata().file_metadata().schema_descr();
     let mut indices = Vec::with_capacity(columns.len());
     for want in columns {
@@ -890,6 +911,97 @@ fn read_parquet_message_ids_stream(
     Ok(out)
 }
 
+/// Positional file reader for cached Parquet readers.  The parquet crate's
+/// `File` implementation clones the OS handle, so concurrent reads share one
+/// file cursor; `seek_read`/`read_at` keeps every reader independent.
+#[derive(Clone)]
+struct SafeFileReader {
+    file: Arc<std::fs::File>,
+    len: u64,
+}
+
+impl SafeFileReader {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self {
+            file: Arc::new(file),
+            len,
+        })
+    }
+}
+
+struct SafeFileCursor {
+    file: Arc<std::fs::File>,
+    pos: u64,
+    len: u64,
+}
+
+impl Read for SafeFileCursor {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf.len().min((self.len - self.pos) as usize);
+        let n = read_file_at(&self.file, &mut buf[..want], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Length for SafeFileReader {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl ChunkReader for SafeFileReader {
+    type T = SafeFileCursor;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(SafeFileCursor {
+            file: Arc::clone(&self.file),
+            pos: start,
+            len: self.len,
+        })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let mut buf = vec![0u8; length];
+        let mut filled = 0usize;
+        while filled < length {
+            let n = read_file_at(
+                &self.file,
+                &mut buf[filled..],
+                start + filled as u64,
+            )
+            .map_err(|e| ParquetError::External(Box::new(e)))?;
+            if n == 0 {
+                return Err(ParquetError::EOF(format!(
+                    "Expected to read {} bytes at offset {}, read only {}",
+                    length, start, filled
+                )));
+            }
+            filled += n;
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+#[cfg(windows)]
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(not(windows))]
+fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+type CachedParquetReader = SerializedFileReader<SafeFileReader>;
+
 const STREAMING_PARQUET_THRESHOLD: u64 = 64 * 1024 * 1024;
 
 fn parquet_is_large(path: &Path) -> bool {
@@ -899,9 +1011,10 @@ fn parquet_is_large(path: &Path) -> bool {
 }
 
 /// Read only requested INT64 columns (row group by row group).
-fn read_parquet_i64_columns(path: &Path, columns: &[&str]) -> StoreResult<Option<Vec<Vec<i64>>>> {
-    let file = std::fs::File::open(path)?;
-    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+fn read_parquet_i64_columns_from<R: ChunkReader + 'static>(
+    reader: &SerializedFileReader<R>,
+    columns: &[&str],
+) -> StoreResult<Option<Vec<Vec<i64>>>> {
     let schema = reader.metadata().file_metadata().schema_descr();
     let mut indices = Vec::with_capacity(columns.len());
     for want in columns {
@@ -936,9 +1049,12 @@ fn read_parquet_i64_columns(path: &Path, columns: &[&str]) -> StoreResult<Option
 
 /// Build listing metadata from ZeroDuck header columns without loading raw
 /// bodies. Used for multi-GB folders so the UI can open them safely.
-fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<MessageMeta>>> {
-    let Some(mut scols) = read_parquet_string_columns(
-        path,
+fn read_parquet_meta_fast<R: ChunkReader + 'static>(
+    reader: &SerializedFileReader<R>,
+    folder: &str,
+) -> StoreResult<Option<Vec<MessageMeta>>> {
+    let Some(mut scols) = read_parquet_string_columns_from(
+        reader,
         &[
             "key",
             "flags",
@@ -951,7 +1067,8 @@ fn read_parquet_meta_fast(path: &Path, folder: &str) -> StoreResult<Option<Vec<M
     else {
         return Ok(None);
     };
-    let Some(mut icols) = read_parquet_i64_columns(path, &["date", "internal_date"])? else {
+    let Some(mut icols) = read_parquet_i64_columns_from(reader, &["date", "internal_date"])?
+    else {
         return Ok(None);
     };
     let internal_dates = icols.pop().unwrap_or_default();
@@ -1052,9 +1169,9 @@ fn read_parquet_i64_at(
 }
 
 /// Build key -> (row group, row in group) without reading the raw column.
-fn read_parquet_key_index(path: &Path) -> StoreResult<HashMap<String, (usize, usize)>> {
-    let file = std::fs::File::open(path)?;
-    let reader = SerializedFileReader::new(file).map_err(pq_err)?;
+fn read_parquet_key_index<R: ChunkReader + 'static>(
+    reader: &SerializedFileReader<R>,
+) -> StoreResult<HashMap<String, (usize, usize)>> {
     let schema = reader.metadata().file_metadata().schema_descr();
     let key_idx = parquet_column_index(schema, "key")
         .ok_or_else(|| StoreError::Invalid("parquet key column missing".into()))?;
@@ -1087,11 +1204,26 @@ fn read_parquet_key_index(path: &Path) -> StoreResult<HashMap<String, (usize, us
 
 /// Base flags column for a Parquet folder (key -> flags), no raw reads.
 fn read_parquet_flags_map(path: &Path) -> StoreResult<HashMap<String, Flags>> {
-    let Some(mut cols) = read_parquet_string_columns(path, &["key", "flags"])? else {
+    let Some(cols) = read_parquet_string_columns(path, &["key", "flags"])? else {
         return Err(StoreError::Invalid(
             "parquet key/flags columns missing".into(),
         ));
     };
+    flags_map_from_columns(cols)
+}
+
+fn read_parquet_flags_map_from<R: ChunkReader + 'static>(
+    reader: &SerializedFileReader<R>,
+) -> StoreResult<HashMap<String, Flags>> {
+    let Some(cols) = read_parquet_string_columns_from(reader, &["key", "flags"])? else {
+        return Err(StoreError::Invalid(
+            "parquet key/flags columns missing".into(),
+        ));
+    };
+    flags_map_from_columns(cols)
+}
+
+fn flags_map_from_columns(mut cols: Vec<Vec<String>>) -> StoreResult<HashMap<String, Flags>> {
     let flags = cols.pop().unwrap_or_default();
     let keys = cols.pop().unwrap_or_default();
     let mut out = HashMap::with_capacity(keys.len());
@@ -2344,10 +2476,19 @@ struct CachedFolder {
     metas: Arc<Vec<MessageMeta>>,
 }
 
-#[derive(Debug, Clone)]
 struct CachedParquetIndex {
     fingerprint: FolderFingerprint,
     by_key: Arc<HashMap<String, (usize, usize)>>,
+    reader: Arc<CachedParquetReader>,
+}
+
+impl std::fmt::Debug for CachedParquetIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedParquetIndex")
+            .field("fingerprint", &self.fingerprint)
+            .field("key_count", &self.by_key.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3477,25 +3618,40 @@ impl Store {
         folder: &str,
         path: &Path,
         fp: &FolderFingerprint,
-    ) -> StoreResult<Arc<HashMap<String, (usize, usize)>>> {
+    ) -> StoreResult<(
+        Arc<HashMap<String, (usize, usize)>>,
+        Arc<CachedParquetReader>,
+    )> {
         {
             let index = self.parquet_index.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = index.get(folder) {
                 if &cached.fingerprint == fp {
-                    return Ok(Arc::clone(&cached.by_key));
+                    return Ok((Arc::clone(&cached.by_key), Arc::clone(&cached.reader)));
                 }
             }
         }
-        let built = Arc::new(read_parquet_key_index(path)?);
+        let file = SafeFileReader::open(path)?;
+        let reader = Arc::new(SerializedFileReader::new(file).map_err(pq_err)?);
+        let built = Arc::new(read_parquet_key_index(&reader)?);
         let mut index = self.parquet_index.lock().unwrap_or_else(|p| p.into_inner());
+        if index.len() >= PARQUET_READER_CACHE_CAP {
+            if let Some(evict) = index
+                .keys()
+                .find(|existing| existing.as_str() != folder)
+                .cloned()
+            {
+                index.remove(&evict);
+            }
+        }
         index.insert(
             folder.to_string(),
             CachedParquetIndex {
                 fingerprint: fp.clone(),
                 by_key: Arc::clone(&built),
+                reader: Arc::clone(&reader),
             },
         );
-        Ok(built)
+        Ok((built, reader))
     }
 
     /// Read one Parquet row by key without materialising or decrypting any
@@ -3507,14 +3663,16 @@ impl Store {
         id: &str,
         with_raw: bool,
     ) -> StoreResult<Option<StoredMessage>> {
+        // Keep the read lock for the whole read so a concurrent archive
+        // rewrite cannot swap the file under a cached reader.  The next read
+        // sees the new fingerprint and reopens the cached reader.
+        let _guard = self.io_lock.read().unwrap_or_else(|p| p.into_inner());
         let fp = Self::fingerprint(path)
             .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
-        let index = self.parquet_index_for(folder, path, &fp)?;
+        let (index, reader) = self.parquet_index_for(folder, path, &fp)?;
         let Some(&(rg_idx, row_idx)) = index.get(id) else {
             return Ok(None);
         };
-        let file = std::fs::File::open(path)?;
-        let reader = SerializedFileReader::new(file).map_err(pq_err)?;
         let schema = reader.metadata().file_metadata().schema_descr();
         let flags_idx = parquet_column_index(schema, "flags")
             .ok_or_else(|| StoreError::Invalid("parquet flags column missing".into()))?;
@@ -4400,7 +4558,7 @@ impl Store {
         ) {
             let fp = Self::fingerprint(&path)
                 .ok_or_else(|| StoreError::NotFound(format!("folder {}", folder)))?;
-            let index = self.parquet_index_for(folder, &path, &fp)?;
+            let (index, _reader) = self.parquet_index_for(folder, &path, &fp)?;
             let (delta, _) = self.delta_snapshot();
             let removed = delta.removed.get(folder);
             let mut keys: Vec<String> = index
@@ -4684,7 +4842,10 @@ impl Store {
             StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) && parquet_is_large(&path)
         {
-            read_parquet_meta_fast(&path, folder)?
+            // Reuse the cached reader here so opening the folder also warms
+            // single-message reads instead of parsing the footer again.
+            let (_index, reader) = self.parquet_index_for(folder, &path, &fp)?;
+            read_parquet_meta_fast(&reader, folder)?
         } else {
             None
         };
@@ -5273,7 +5434,11 @@ impl Store {
             format,
             StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
-            if let Ok(mut map) = read_parquet_flags_map(&path) {
+            let map = Self::fingerprint(&path)
+                .and_then(|fp| self.parquet_index_for(folder, &path, &fp).ok())
+                .and_then(|(_index, reader)| read_parquet_flags_map_from(&reader).ok())
+                .or_else(|| read_parquet_flags_map(&path).ok());
+            if let Some(mut map) = map {
                 let (overlay, _) = self.flag_overlay_snapshot();
                 if let Some(overrides) = overlay.get(folder) {
                     for (key, flags) in overrides {
@@ -5311,9 +5476,18 @@ impl Store {
             format,
             StorageFormat::Parquet | StorageFormat::ParquetZeroDuck
         ) {
-            let mut out = if let Some(mut cols) =
-                read_parquet_string_columns(&path, &["key", "message_id"])?
-            {
+            let cached_cols = Self::fingerprint(&path)
+                .and_then(|fp| self.parquet_index_for(folder, &path, &fp).ok())
+                .map(|(_index, reader)| {
+                    read_parquet_string_columns_from(&reader, &["key", "message_id"])
+                })
+                .transpose()?
+                .flatten();
+            let cols = match cached_cols {
+                Some(cols) => Some(cols),
+                None => read_parquet_string_columns(&path, &["key", "message_id"])?,
+            };
+            let mut out = if let Some(mut cols) = cols {
                 let mids = cols.pop().unwrap_or_default();
                 let keys = cols.pop().unwrap_or_default();
                 keys.into_iter().zip(mids).collect::<Vec<_>>()
@@ -8132,6 +8306,111 @@ mod tests {
             .collect();
         assert_eq!(s3.delete_messages(&exp).unwrap().len(), 2);
         assert!(s3.list_messages("Trash").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_messages_routes_each_account_row_to_its_own_trash() {
+        let root = temp_root("multi-account-delete");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_storage_format(StorageFormat::ParquetZeroDuck);
+        for account in ["acc-a", "acc-b"] {
+            s.create_folder(&format!("{account}/Inbox")).unwrap();
+        }
+        let ka = s
+            .add_message("acc-a/Inbox", &raw("alpha", "a@example.com"), Flags::SEEN)
+            .unwrap();
+        let kb = s
+            .add_message("acc-b/Inbox", &raw("beta", "b@example.com"), Flags::default())
+            .unwrap();
+        // The merged All accounts list is built from each row's real folder.
+        let mut targets = Vec::new();
+        for folder in ["acc-a/Inbox", "acc-b/Inbox"] {
+            for meta in s.list_messages(folder).unwrap() {
+                assert_eq!(meta.folder.as_ref(), folder);
+                targets.push((meta.folder.to_string(), meta.id));
+            }
+        }
+        assert_eq!(targets.len(), 2);
+        let deleted = s.delete_messages(&targets).unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(s.list_messages("acc-a/Inbox").unwrap().is_empty());
+        assert!(s.list_messages("acc-b/Inbox").unwrap().is_empty());
+        // Each account's Trash was created in that account's namespace and
+        // received only that account's message.
+        let trash_a = s.list_messages("acc-a/Trash").unwrap();
+        let trash_b = s.list_messages("acc-b/Trash").unwrap();
+        assert_eq!(trash_a.len(), 1);
+        assert_eq!(trash_b.len(), 1);
+        assert_eq!(trash_a[0].id, ka);
+        assert_eq!(trash_b[0].id, kb);
+        assert_eq!(trash_a[0].folder.as_ref(), "acc-a/Trash");
+        assert_eq!(trash_b[0].folder.as_ref(), "acc-b/Trash");
+        // The outbound journal carries the real per-account source and
+        // destination folders so sync moves the right account's message.
+        let ops = s.journal_ops();
+        for (key, from, to) in [
+            (ka.as_str(), "acc-a/Inbox", "acc-a/Trash"),
+            (kb.as_str(), "acc-b/Inbox", "acc-b/Trash"),
+        ] {
+            assert!(ops.iter().any(|e| matches!(
+                &e.op,
+                OutboundOp::Move { key: k, from: f, to: t }
+                    if k == key && f == from && t == to
+            )));
+        }
+        // Deleting from the merged Trash expunges each message in its own
+        // account's Trash.
+        let mut trashed = Vec::new();
+        for folder in ["acc-a/Trash", "acc-b/Trash"] {
+            for meta in s.list_messages(folder).unwrap() {
+                trashed.push((meta.folder.to_string(), meta.id));
+            }
+        }
+        assert_eq!(s.delete_messages(&trashed).unwrap().len(), 2);
+        assert!(s.list_messages("acc-a/Trash").unwrap().is_empty());
+        assert!(s.list_messages("acc-b/Trash").unwrap().is_empty());
+        assert!(s.read_message("acc-a/Trash", &ka).is_err());
+        assert!(s.read_message("acc-b/Trash", &kb).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parquet_writer_keeps_metadata_footer_compact() {
+        let root = temp_root("parquet-footer");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.set_storage_format(StorageFormat::ParquetZeroDuck);
+        let mut keys = Vec::new();
+        for i in 0..10 {
+            let mut raw = raw(&format!("compact {i}"), "a@example.com");
+            // Distinct large bodies make raw min/max statistics huge if the
+            // writer accidentally enables them.
+            raw.extend(std::iter::repeat_n((i as u8).wrapping_mul(17), 150_000));
+            keys.push(s.add_message("Inbox", &raw, Flags::SEEN).unwrap());
+        }
+        let path = root.join("Inbox.parquet");
+        let len = std::fs::metadata(&path).unwrap().len();
+        let mut file = std::fs::File::open(&path).unwrap();
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::End(-8)).unwrap();
+        let mut tail = [0u8; 8];
+        file.read_exact(&mut tail).unwrap();
+        let footer_len = u32::from_le_bytes(tail[..4].try_into().unwrap()) as u64;
+        assert!(len > 1_000_000);
+        assert!(
+            footer_len < 16 * 1024,
+            "footer should stay tiny, got {footer_len} bytes"
+        );
+        let s2 = Store::new(&root);
+        s2.init().unwrap();
+        s2.set_storage_format(StorageFormat::ParquetZeroDuck);
+        for (i, key) in keys.iter().enumerate() {
+            let m = s2.read_message("Inbox", key).unwrap();
+            assert_eq!(m.subject, format!("compact {i}"));
+            assert_eq!(s2.read_raw("Inbox", key).unwrap().len(), 150_000 + raw(&format!("compact {i}"), "a@example.com").len());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

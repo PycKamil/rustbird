@@ -477,6 +477,37 @@ pub struct FolderMenuState {
     pub name: String,
 }
 
+const UNDO_STACK_CAP: usize = 100;
+
+#[derive(Clone)]
+struct UndoMove {
+    id: String,
+    from: String,
+    to: String,
+}
+
+#[derive(Clone)]
+struct UndoRestore {
+    folder: String,
+    raw: Vec<u8>,
+    flags: Flags,
+}
+
+#[derive(Clone)]
+struct UndoFlag {
+    folder: String,
+    id: String,
+    old: Flags,
+}
+
+#[derive(Clone, Default)]
+struct UndoEntry {
+    label: String,
+    moves: Vec<UndoMove>,
+    restores: Vec<UndoRestore>,
+    flags: Vec<UndoFlag>,
+}
+
 pub struct DesignApp {
     pub profile_dir: PathBuf,
     pub store: Store,
@@ -495,6 +526,8 @@ pub struct DesignApp {
     /// Extra rows selected with Ctrl/Shift-click or Ctrl+A.
     pub multi_selected: HashSet<String>,
     pub selection_anchor: Option<String>,
+    /// Message operations that can be rolled back with Ctrl+Z, newest last.
+    undo_stack: Vec<UndoEntry>,
     pub message: Option<Message>,
     pub search: String,
     pub quick_filter: String,
@@ -594,8 +627,10 @@ pub struct DesignApp {
     pub startup_notice: Option<String>,
     pub pending_storage_format: Option<StorageFormat>,
     pub layout_dirty: bool,
-    pub idle_rx: Option<Receiver<()>>,
+    pub idle_rx: Option<Receiver<String>>,
     pub idle_cancel: Option<Arc<AtomicBool>>,
+    /// Accounts reported by push mail while another sync is running.
+    pub idle_pending_accounts: HashSet<String>,
     pub startup_rx: Option<Receiver<StartupData>>,
     pub message_rx: Option<Receiver<LoadedMessage>>,
     pub first_frame_rendered: bool,
@@ -713,6 +748,7 @@ impl DesignApp {
             selected_id: None,
             multi_selected: HashSet::new(),
             selection_anchor: None,
+            undo_stack: Vec::new(),
             message: None,
             search: String::new(),
             quick_filter: String::new(),
@@ -809,6 +845,7 @@ impl DesignApp {
             layout_dirty: false,
             idle_rx: None,
             idle_cancel: None,
+            idle_pending_accounts: HashSet::new(),
             startup_rx: None,
             message_rx: None,
             first_frame_rendered: false,
@@ -911,7 +948,12 @@ impl DesignApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_for_thread = cancel.clone();
         thread::spawn(move || {
-            rustbird_app::sync::watch_imap_cancellable(&dir, &profile, tx, cancel_for_thread)
+            rustbird_app::sync::watch_imap_cancellable_accounts(
+                &dir,
+                &profile,
+                tx,
+                cancel_for_thread,
+            )
         });
         self.idle_rx = Some(rx);
         self.idle_cancel = Some(cancel);
@@ -1539,26 +1581,182 @@ impl DesignApp {
     }
 
     pub fn move_selected_to(&mut self, target: &str) {
-        let Some(id) = self.selected_id.clone() else {
-            return;
-        };
-        let folder = self.selected_message_folder();
-        if folder == target {
-            self.show_move_menu = false;
+        let targets = self.selected_targets();
+        if targets.is_empty() {
             return;
         }
-        match self.store.move_message(&folder, &id, target) {
-            Ok(()) => {
-                self.show_move_menu = false;
-                self.selected_id = None;
-                self.message = None;
-                self.reading_cache = None;
-                self.set_status(format!("Moved to {}", target));
-                self.refresh_folders();
-                self.refresh_messages();
+        let target_display = self.folder_display_path(target);
+        let target_special = special_folder(target);
+        let prefix_of = |folder: &str| folder.split_once('/').map(|(p, _)| p.to_string());
+        let target_prefix = prefix_of(target);
+        let mut undo = UndoEntry::default();
+        let mut moved = 0usize;
+        let mut skipped = 0usize;
+        let mut last_err: Option<String> = None;
+        for (folder, id) in &targets {
+            // A special destination follows each row into its own account
+            // (Move To > Inbox moves every account's row to its own Inbox).
+            let dest = if let Some(sp) = target_special {
+                sibling_special_folder(folder, canonical_special_folder(sp))
+            } else if folder == target {
+                continue;
+            } else if prefix_of(folder) == target_prefix {
+                target.to_string()
+            } else {
+                skipped += 1;
+                continue;
+            };
+            if &dest == folder {
+                continue;
             }
-            Err(e) => self.set_status(format!("Move failed: {}", e)),
+            if !self.store.folder_exists(&dest) {
+                if let Err(e) = self.store.create_folder(&dest) {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            }
+            match self.store.move_message(folder, id, &dest) {
+                Ok(()) => {
+                    moved += 1;
+                    undo.moves.push(UndoMove {
+                        id: id.clone(),
+                        from: folder.clone(),
+                        to: dest,
+                    });
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
         }
+        self.show_move_menu = false;
+        if moved > 0 {
+            undo.label = format!("Move to {}", folder_leaf(target));
+            self.push_undo(undo);
+            self.selected_id = None;
+            self.multi_selected.clear();
+            self.selection_anchor = None;
+            self.message = None;
+            self.reading_cache = None;
+            self.set_status(format!(
+                "Moved {} message(s) to {}{}",
+                moved,
+                target_display,
+                if skipped > 0 {
+                    format!("; {} skipped (other account)", skipped)
+                } else {
+                    String::new()
+                }
+            ));
+            self.refresh_folders();
+            self.refresh_messages();
+        } else if let Some(e) = last_err {
+            self.set_status(format!("Move failed: {}", e));
+        } else if skipped > 0 {
+            self.set_status("Cannot move messages to another account's folder");
+        }
+    }
+
+    /// Move the selected message(s) into their own account's Inbox and add
+    /// each sender to the address book so future mail from that sender is
+    /// never filtered as junk.
+    pub fn move_back_to_inbox(&mut self) {
+        let targets = self.selected_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let mut undo = UndoEntry::default();
+        let mut moved = 0usize;
+        let mut already_inbox = 0usize;
+        let mut failed = 0usize;
+        let mut trusted = 0usize;
+        for (folder, id) in &targets {
+            let source_msg = self
+                .message
+                .as_ref()
+                .filter(|m| m.id == *id && m.folder == *folder)
+                .cloned()
+                .or_else(|| self.store.read_message(folder, id).ok());
+            let inbox = sibling_special_folder(folder, FOLDER_INBOX);
+            if folder != &inbox {
+                let result = if special_folder(folder) == Some(SpecialFolder::Junk) {
+                    self.store
+                        .mark_not_junk(&self.profile_dir, folder, id)
+                        .map(|_| ())
+                } else {
+                    if !self.store.folder_exists(&inbox) {
+                        let _ = self.store.create_folder(&inbox);
+                    }
+                    self.store.move_message(folder, id, &inbox)
+                };
+                match result {
+                    Ok(()) => {
+                        moved += 1;
+                        undo.moves.push(UndoMove {
+                            id: id.clone(),
+                            from: folder.clone(),
+                            to: inbox,
+                        });
+                    }
+                    Err(_) => failed += 1,
+                }
+            } else {
+                already_inbox += 1;
+            }
+            if let Some(msg) = source_msg {
+                for addr in &msg.from {
+                    let email = addr.email.trim();
+                    if email.is_empty() {
+                        continue;
+                    }
+                    let known = self.address_book.contacts.iter().any(|c| {
+                        c.emails.iter().any(|e| e.eq_ignore_ascii_case(email))
+                    });
+                    let name = addr
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| email.to_string());
+                    self.address_book.upsert(Contact {
+                        id: String::new(),
+                        name,
+                        emails: vec![email.to_string()],
+                        phones: Vec::new(),
+                        org: None,
+                        notes: None,
+                    });
+                    if !known {
+                        trusted += 1;
+                    }
+                }
+            }
+        }
+        if trusted > 0 {
+            let _ = self.address_book.save(&self.profile_dir);
+        }
+        self.show_move_menu = false;
+        if moved > 0 {
+            undo.label = "Move back to Inbox".to_string();
+            self.push_undo(undo);
+        }
+        if moved > 0 || trusted > 0 || failed > 0 {
+            self.selected_id = None;
+            self.multi_selected.clear();
+            self.selection_anchor = None;
+            self.message = None;
+            self.reading_cache = None;
+            self.refresh_folders();
+            self.refresh_messages();
+        }
+        let mut status = format!(
+            "Moved {} message(s) back to Inbox",
+            moved + already_inbox
+        );
+        if trusted > 0 {
+            status.push_str(&format!("; {} sender(s) trusted", trusted));
+        }
+        if failed > 0 {
+            status.push_str(&format!("; {} failed", failed));
+        }
+        self.set_status(status);
     }
 
     pub fn save_message_eml(&mut self, cx: &mut Context<Self>) {
@@ -1842,14 +2040,16 @@ impl DesignApp {
             Vec::new()
         };
         ids.into_iter()
-            .map(|id| {
-                let folder = self
-                    .metas
-                    .iter()
-                    .find(|m| m.id == id)
-                    .map(|m| m.folder.to_string())
-                    .unwrap_or_else(|| self.selected_message_folder());
-                (folder, id)
+            .filter_map(|id| {
+                // Every row in a merged All accounts view carries the real
+                // store folder it came from.  Never fall back to the virtual
+                // `__all_accounts__/...` name: the move/delete and its
+                // outbound sync operation must target that account's folder.
+                if let Some(meta) = self.metas.iter().find(|m| m.id == id) {
+                    return Some((meta.folder.to_string(), id));
+                }
+                (!is_all_accounts_folder(&self.selected_folder))
+                    .then(|| (self.selected_folder.clone(), id))
             })
             .collect()
     }
@@ -1913,6 +2113,7 @@ impl DesignApp {
         let mut ok_ids: Vec<String> = Vec::new();
         let mut last_err: Option<String> = None;
         let mut training: Option<(u32, u32)> = None;
+        let mut undo = UndoEntry::default();
 
         if op == "flag" || op == "read" {
             let mask = if op == "flag" {
@@ -1921,8 +2122,22 @@ impl DesignApp {
                 Flags::SEEN
             };
             for (folder, id) in &targets {
+                let old = self
+                    .metas
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .map(|m| m.flags);
                 match self.store.toggle_flags(folder, id, mask) {
-                    Ok(_) => ok_ids.push(id.clone()),
+                    Ok(_) => {
+                        ok_ids.push(id.clone());
+                        if let Some(old) = old {
+                            undo.flags.push(UndoFlag {
+                                folder: folder.clone(),
+                                id: id.clone(),
+                                old,
+                            });
+                        }
+                    }
                     Err(e) => last_err = Some(e.to_string()),
                 }
             }
@@ -1942,9 +2157,33 @@ impl DesignApp {
                 if op == "read" {
                     self.refresh_folders();
                 }
+                undo.label = if op == "flag" {
+                    "Star".to_string()
+                } else {
+                    "Read state".to_string()
+                };
+                self.push_undo(undo);
             }
         } else {
+            // Expunging from Trash is irreversible in the store, so keep the
+            // raw message in the undo entry before deleting it.
+            let mut restore_data: HashMap<(String, String), (Vec<u8>, Flags)> = HashMap::new();
             if op == "delete" {
+                for (folder, id) in &targets {
+                    if special_folder(folder) != Some(SpecialFolder::Trash) {
+                        continue;
+                    }
+                    if let Ok(raw) = self.store.read_raw(folder, id) {
+                        let flags = self
+                            .metas
+                            .iter()
+                            .find(|m| m.id == *id)
+                            .map(|m| m.flags)
+                            .or_else(|| self.store.read_message(folder, id).ok().map(|m| m.flags))
+                            .unwrap_or_default();
+                        restore_data.insert((folder.clone(), id.clone()), (raw, flags));
+                    }
+                }
                 match self.store.delete_messages(&targets) {
                     Ok(ids) => ok_ids = ids,
                     Err(e) => last_err = Some(e.to_string()),
@@ -1982,6 +2221,11 @@ impl DesignApp {
             }
             if !ok_ids.is_empty() {
                 let done: HashSet<&str> = ok_ids.iter().map(|s| s.as_str()).collect();
+                let done_targets: HashSet<(String, String)> = targets
+                    .iter()
+                    .filter(|(_, id)| done.contains(id.as_str()))
+                    .cloned()
+                    .collect();
                 let mut missing_folder = false;
                 for (folder, id) in &targets {
                     if !done.contains(id.as_str()) {
@@ -2006,6 +2250,23 @@ impl DesignApp {
                         "notjunk" => Some(sibling_special_folder(folder, FOLDER_INBOX)),
                         _ => None,
                     };
+                    if op == "delete" && special_folder(folder) == Some(SpecialFolder::Trash) {
+                        if let Some((raw, flags)) =
+                            restore_data.get(&(folder.clone(), id.clone())).cloned()
+                        {
+                            undo.restores.push(UndoRestore {
+                                folder: folder.clone(),
+                                raw,
+                                flags,
+                            });
+                        }
+                    } else if let Some(dest) = &dest {
+                        undo.moves.push(UndoMove {
+                            id: id.clone(),
+                            from: folder.clone(),
+                            to: dest.clone(),
+                        });
+                    }
                     if let Some(dest) = dest {
                         if let Some(info) = self.folders.iter_mut().find(|f| f.name == dest) {
                             info.total += 1;
@@ -2017,7 +2278,9 @@ impl DesignApp {
                         }
                     }
                 }
-                self.metas.retain(|m| !done.contains(m.id.as_str()));
+                self.metas.retain(|m| {
+                    !done_targets.contains(&(m.folder.to_string(), m.id.clone()))
+                });
                 self.metas_rev = self.metas_rev.wrapping_add(1);
                 self.multi_selected.clear();
                 self.selection_anchor = None;
@@ -2066,6 +2329,15 @@ impl DesignApp {
                 if missing_folder {
                     self.refresh_folders();
                 }
+                undo.label = match op {
+                    "delete" => "Delete",
+                    "archive" => "Archive",
+                    "junk" => "Mark as Junk",
+                    "notjunk" => "Move back to Inbox",
+                    other => other,
+                }
+                .to_string();
+                self.push_undo(undo);
             }
         }
 
@@ -2092,6 +2364,87 @@ impl DesignApp {
                 suffix
             ));
         }
+    }
+
+    fn push_undo(&mut self, entry: UndoEntry) {
+        if entry.moves.is_empty() && entry.restores.is_empty() && entry.flags.is_empty() {
+            return;
+        }
+        if self.undo_stack.len() >= UNDO_STACK_CAP {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(entry);
+    }
+
+    /// Roll back the newest message operation. Repeating Ctrl+Z walks the
+    /// stack in reverse order, including moves, deletes, expunges from Trash,
+    /// and flag/read toggles.
+    pub fn undo_last(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.undo_stack.pop() else {
+            self.set_status("Nothing to undo");
+            return;
+        };
+        let mut touched = 0usize;
+        let mut failed = 0usize;
+        let mut restored_ids: Vec<String> = Vec::new();
+        for mv in &entry.moves {
+            if !self.store.folder_exists(&mv.from) {
+                let _ = self.store.create_folder(&mv.from);
+            }
+            match self.store.move_message(&mv.to, &mv.id, &mv.from) {
+                Ok(()) => {
+                    touched += 1;
+                    restored_ids.push(mv.id.clone());
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        for restore in &entry.restores {
+            if !self.store.folder_exists(&restore.folder) {
+                let _ = self.store.create_folder(&restore.folder);
+            }
+            match self
+                .store
+                .add_message(&restore.folder, &restore.raw, restore.flags)
+            {
+                Ok(id) => {
+                    touched += 1;
+                    restored_ids.push(id);
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        for flag in &entry.flags {
+            match self.store.set_flags(&flag.folder, &flag.id, flag.old) {
+                Ok(()) => {
+                    touched += 1;
+                    restored_ids.push(flag.id.clone());
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        self.multi_selected.clear();
+        self.selection_anchor = None;
+        let wanted = restored_ids.first().cloned();
+        self.selected_id = wanted.clone();
+        self.message = None;
+        self.reading_cache = None;
+        self.refresh_folders();
+        self.refresh_messages();
+        if let Some(id) = wanted.filter(|id| self.metas.iter().any(|m| &m.id == id)) {
+            self.selected_id = Some(id);
+            self.selection_anchor = self.selected_id.clone();
+            self.load_selected_async(cx);
+        }
+        let mut status = if touched > 0 {
+            format!("Undo {}: {} message(s)", entry.label.to_lowercase(), touched)
+        } else {
+            format!("Could not undo {}", entry.label.to_lowercase())
+        };
+        if failed > 0 {
+            status.push_str(&format!(" ({} failed)", failed));
+        }
+        self.set_status(status);
     }
 
     pub fn default_account_id(&self) -> String {
@@ -2776,16 +3129,33 @@ impl DesignApp {
     }
 
     pub fn poll_pending(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut idle_hit = false;
+        let mut idle_accounts: Vec<String> = Vec::new();
+        let mut idle_disconnected = false;
         if let Some(rx) = &self.idle_rx {
-            match rx.try_recv() {
-                Ok(()) => idle_hit = true,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.idle_rx = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            loop {
+                match rx.try_recv() {
+                    Ok(account) => {
+                        if !idle_accounts.contains(&account) {
+                            idle_accounts.push(account);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        idle_disconnected = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
             }
         }
-        if idle_hit {
-            self.start_sync(cx, true);
+        if idle_disconnected {
+            self.idle_rx = None;
+        }
+        if !idle_accounts.is_empty() {
+            if self.pending.is_none() {
+                self.start_sync_for(Some(idle_accounts), cx, true);
+            } else {
+                self.idle_pending_accounts.extend(idle_accounts);
+            }
             return true;
         }
         let mut startup_hit = None;
@@ -3094,6 +3464,10 @@ impl DesignApp {
                     if let Some(account_id) = res.sync_account {
                         self.start_sync_for(Some(vec![account_id]), cx, false);
                     }
+                }
+                if self.pending.is_none() && !self.idle_pending_accounts.is_empty() {
+                    let queued: Vec<String> = self.idle_pending_accounts.drain().collect();
+                    self.start_sync_for(Some(queued), cx, true);
                 }
                 true
             }
@@ -3903,7 +4277,16 @@ impl DesignApp {
                     return;
                 }
                 "j" if self.view == AppView::Mail => {
-                    self.act_selected(if mods.shift { "notjunk" } else { "junk" }, cx);
+                    if mods.shift {
+                        self.move_back_to_inbox();
+                    } else {
+                        self.act_selected("junk", cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "z" if self.view == AppView::Mail && !mods.shift => {
+                    self.undo_last(cx);
                     cx.notify();
                     return;
                 }
@@ -4071,7 +4454,7 @@ impl DesignApp {
                     cx.notify();
                 }
                 "j" if mods.shift => {
-                    self.act_selected("notjunk", cx);
+                    self.move_back_to_inbox();
                     cx.notify();
                 }
                 "j" => {
@@ -5716,7 +6099,7 @@ impl DesignApp {
                     .pb(px(6.0))
                     .text_xs()
                     .text_color(p.muted)
-                    .child("Move selected message to folder"),
+                    .child("Move selected message(s) to folder"),
             )
             .children(rows);
         self.overlay_shell("Move To", 380.0, 460.0, cx, body.into_any_element())
@@ -5762,6 +6145,9 @@ impl DesignApp {
             .map(|m| m.flags.contains(Flags::FLAGGED))
             .unwrap_or(false);
         let unread = selected_meta.map(|m| m.is_unread()).unwrap_or(false);
+        let not_inbox = selected_meta
+            .map(|m| special_folder(&m.folder) != Some(SpecialFolder::Inbox))
+            .unwrap_or(false);
         let sep = || {
             div()
                 .h(px(1.0))
@@ -5840,6 +6226,15 @@ impl DesignApp {
                     app.show_move_menu = true
                 }),
             )
+            .when(not_inbox, |d| {
+                d.child(self.ctx_item(
+                    "ctx-move-back-inbox",
+                    KitIcon::Inbox,
+                    "Move back to Inbox",
+                    cx,
+                    |app, _cx| app.move_back_to_inbox(),
+                ))
+            })
             .child(self.ctx_item(
                 "ctx-save-eml",
                 KitIcon::Download,

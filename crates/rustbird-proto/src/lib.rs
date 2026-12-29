@@ -1004,10 +1004,10 @@ impl ImapClient {
     }
 
     pub fn capabilities(&mut self) -> ProtoResult<Vec<String>> {
-        if let Some(c) = self.greeting_capabilities() {
-            self.capabilities = c;
-            return Ok(self.capabilities.clone());
-        }
+        // Always ask after authentication as well: the greeting's
+        // `[CAPABILITY ...]` list predates login and some servers (notably
+        // Outlook.com) only advertise IDLE/CONDSTORE in the authenticated
+        // CAPABILITY response.
         let resp = self.command("CAPABILITY")?;
         resp.check()?;
         if let Some(line) = resp.untagged("CAPABILITY").first() {

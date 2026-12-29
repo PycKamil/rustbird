@@ -160,6 +160,20 @@ pub fn all_accounts_merged_folder(special: SpecialFolder) -> Option<String> {
     all_accounts_special_name(special).map(|s| format!("{}/{}", ALL_ACCOUNTS_PREFIX, s))
 }
 
+/// Canonical local leaf name for a special folder, used when mapping a move
+/// target onto each message's own account namespace.
+pub fn canonical_special_folder(special: SpecialFolder) -> &'static str {
+    match special {
+        SpecialFolder::Inbox => FOLDER_INBOX,
+        SpecialFolder::Sent => FOLDER_SENT,
+        SpecialFolder::Drafts => FOLDER_DRAFTS,
+        SpecialFolder::Trash => FOLDER_TRASH,
+        SpecialFolder::Archive => FOLDER_ARCHIVE,
+        SpecialFolder::Junk => FOLDER_JUNK,
+        SpecialFolder::Outbox => FOLDER_OUTBOX,
+    }
+}
+
 pub fn all_accounts_custom_virtual(actual: &str) -> String {
     format!("{}{}", ALL_ACCOUNTS_CUSTOM_PREFIX, actual)
 }
